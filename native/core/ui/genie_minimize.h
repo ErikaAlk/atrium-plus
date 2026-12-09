@@ -69,6 +69,8 @@ private:
     void Launch(Flight f);
     bool SourceFor(Flight& flight);
     void CaptureThumbnail(Flight& flight); // a picture of the whole thumbnail, for the rest of the flight
+    bool OpenHost(HWND window, GenieThumbnails& t); // 屏幕外窗口显示完整缩略图并请求截图；false：没有缩略图
+    void Warm(); // 没有动画时，给一个缺少图片的最小化窗口截取缩略图
     bool TakeHostPicture(WindowSnapshots::Result& result); // true: it was one of those
     void RunPending();            // the bar's minimize, its picture taken (or not in time)
     void RunRestores();           // flights out of the icon that have landed
@@ -87,6 +89,10 @@ private:
     HWND front_ = nullptr, held_ = nullptr; // the window in front; the one whose animations are off
     std::unordered_map<HWND, Picture> pictures_;
     std::unordered_set<HWND> armed_;
+    std::vector<HWND> minimized_; // Dock 上已最小化的窗口
+    std::shared_ptr<GenieThumbnails> warm_; // 正在截取的最小化窗口缩略图
+    HWND warmWindow_ = nullptr;
+    std::unordered_map<HWND, ULONGLONG> warmTried_; // 截取失败的时间，过一段时间再试
     std::vector<Flight> flights_;
     std::optional<Flight> prepared_;
     unsigned flightGen_ = 0;

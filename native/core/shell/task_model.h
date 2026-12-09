@@ -129,7 +129,9 @@ bool ProcessRuns(const std::wstring& exe);
 std::optional<LaunchPlan> BuildLaunchPlan(const PinnedApp* pin, const std::wstring& aumid, const std::wstring& exePath, const std::wstring& key);
 bool OpenFilesWithTaskApp(const std::wstring& desktopExe, const std::wstring& aumid, const std::vector<std::wstring>& files);
 bool SendTaskSysCommand(HWND h, WPARAM command);
-void RaiseTaskWindow(HWND h, HWND ui, UINT restoreMsg, const std::function<void(HWND)>& deferActivate, const std::function<bool(HWND)>& isPending);
+// postRestore：还原命令只投递不等待，调用线程不被目标程序阻塞（神奇效果正在绘制时）。
+void RaiseTaskWindow(HWND h, HWND ui, UINT restoreMsg, const std::function<void(HWND)>& deferActivate, const std::function<bool(HWND)>& isPending,
+                     bool postRestore);
 
 } // namespace detail
 

@@ -413,7 +413,8 @@ bool SendTaskSysCommand(HWND h, WPARAM command)
     return false;
 }
 
-void RaiseTaskWindow(HWND h, HWND ui, UINT restoreMsg, const std::function<void(HWND)>& deferActivate, const std::function<bool(HWND)>& isPending)
+void RaiseTaskWindow(HWND h, HWND ui, UINT restoreMsg, const std::function<void(HWND)>& deferActivate, const std::function<bool(HWND)>& isPending,
+                     bool postRestore)
 {
     const bool onUi = ui && GetWindowThreadProcessId(ui, nullptr) == GetCurrentThreadId();
     if (IsIconic(h)) {
@@ -430,7 +431,12 @@ void RaiseTaskWindow(HWND h, HWND ui, UINT restoreMsg, const std::function<void(
         }
         switch (DecideWindowRestoreMethod(true, enabled, IsHungAppWindow(h) != FALSE, restoreToMaximized)) {
         case WindowRestoreMethod::None: break;
-        case WindowRestoreMethod::SysCommand: SendTaskSysCommand(h, SC_RESTORE); break;
+        case WindowRestoreMethod::SysCommand:
+            if (postRestore)
+                PostMessageW(h, WM_SYSCOMMAND, SC_RESTORE, 0);
+            else
+                SendTaskSysCommand(h, SC_RESTORE);
+            break;
         case WindowRestoreMethod::AsyncRestore: ShowWindowAsync(h, SW_RESTORE); break;
         case WindowRestoreMethod::AsyncShowMaximized: ShowWindowAsync(h, SW_SHOWMAXIMIZED); break;
         }
