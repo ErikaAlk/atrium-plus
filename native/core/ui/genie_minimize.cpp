@@ -60,6 +60,8 @@ constexpr UINT kFreshMs = 180;           // the bar's minimize waits at most thi
 constexpr double kFlightMs = 560;
 constexpr double kHoldMs = 90, kDissolveMs = 160; // out of the icon: the picture over the window, then fading
 constexpr int kRows = 64;                // the picture poured as this many slices
+constexpr ULONGLONG kWarmWaitMs = 3000;   // 最小化窗口的缩略图截取最多等待这么久
+constexpr ULONGLONG kWarmRetryMs = 60000; // 截取失败的窗口隔这么久再试
 
 GenieMinimize* g_genie = nullptr; // the one effect, for its hook
 
@@ -91,6 +93,23 @@ float SmoothStep(float a, float b, float x)
 }
 
 float Lerp(float a, float b, float t) { return a + (b - a) * t; }
+
+// 最小化窗口还原后的位置（屏幕像素）；取不到时为空矩形。
+RECT RestoredFrame(HWND window)
+{
+    WINDOWPLACEMENT placement{sizeof(placement)};
+    if (!GetWindowPlacement(window, &placement))
+        return {};
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor))
+        return {};
+    RECT frame = placement.rcNormalPosition;
+    if (placement.flags & WPF_RESTORETOMAXIMIZED)
+        frame = monitor.rcWork;
+    else if (!(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
+        OffsetRect(&frame, monitor.rcWork.left - monitor.rcMonitor.left, monitor.rcWork.top - monitor.rcMonitor.top);
+    return frame;
+}
 
 } // namespace
 
@@ -142,6 +161,7 @@ GenieMinimize::GenieMinimize(HINSTANCE instance, std::function<std::optional<REC
             DiscardPrepared();
         } else if (m == WM_TIMER && w == kWatchTimer) {
             Watch();
+            Warm();
         } else if (m == WM_TIMER && w == kIdleTimer) {
             KillTimer(surface_.Hwnd(), kIdleTimer);
             if (flights_.empty() && !prepared_)
@@ -202,6 +222,10 @@ void GenieMinimize::Shutdown()
     }
     flights_.clear();
     pictures_.clear();
+    warm_.reset();
+    warmWindow_ = nullptr;
+    warmTried_.clear();
+    minimized_.clear();
     front_ = nullptr;
     surface_.SetRegionNone();
     surface_.Hide(false);
@@ -249,8 +273,11 @@ void GenieMinimize::UpdateTasks(const std::vector<TaskItem>& items)
     if (!enabled_)
         return;
     std::unordered_set<HWND> next;
+    minimized_.clear();
     for (const TaskItem& item : items)
         for (HWND h : item.windows) {
+            if (IsWindow(h) && IsIconic(h) && !(skip_ && skip_(h)) && target_(h) && !IsGameWindow(h))
+                minimized_.push_back(h);
             if (!Minimizable(h) || (skip_ && skip_(h)) || !target_(h) || IsGameWindow(h))
                 continue;
             next.insert(h);
@@ -502,19 +529,8 @@ bool GenieMinimize::SourceFor(Flight& f)
         f.from = it->second.frame;
         f.picture = it->second.large;
     }
-    if (IsRectEmpty(&f.from)) {
-        WINDOWPLACEMENT placement{sizeof(placement)};
-        if (!GetWindowPlacement(f.window, &placement))
-            return false;
-        MONITORINFO monitor{sizeof(monitor)};
-        if (!GetMonitorInfoW(MonitorFromWindow(f.window, MONITOR_DEFAULTTONEAREST), &monitor))
-            return false;
-        f.from = placement.rcNormalPosition;
-        if (placement.flags & WPF_RESTORETOMAXIMIZED)
-            f.from = monitor.rcWork;
-        else if (!(GetWindowLongPtrW(f.window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
-            OffsetRect(&f.from, monitor.rcWork.left - monitor.rcMonitor.left, monitor.rcWork.top - monitor.rcMonitor.top);
-    }
+    if (IsRectEmpty(&f.from))
+        f.from = RestoredFrame(f.window);
     if (IsRectEmpty(&f.from))
         return false;
     if (f.picture)
@@ -540,34 +556,98 @@ bool GenieMinimize::SourceFor(Flight& f)
 
 void GenieMinimize::CaptureThumbnail(Flight& f)
 {
-    GenieThumbnails& t = *f.thumbnails;
-    // Left of and above every screen: composed, and captured, but never seen.
-    const int x = GetSystemMetrics(SM_XVIRTUALSCREEN) - t.size.cx - 64, y = GetSystemMetrics(SM_YVIRTUALSCREEN) - t.size.cy - 64;
-    t.host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kHostClass, L"", WS_POPUP, x, y, t.size.cx, t.size.cy, nullptr, nullptr, instance_, nullptr);
+    if (!OpenHost(f.window, *f.thumbnails))
+        Log(L"genie: no thumbnail of the window for its picture");
+}
+
+bool GenieMinimize::OpenHost(HWND window, GenieThumbnails& t)
+{
+    t.host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kHostClass, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance_, nullptr);
     if (!t.host)
         winrt::throw_last_error();
+    const HRESULT hr = DwmRegisterThumbnail(t.host, window, &t.hostThumbnail);
+    SIZE size{};
+    if (FAILED(hr) || FAILED(DwmQueryThumbnailSourceSize(t.hostThumbnail, &size)) || size.cx <= 0 || size.cy <= 0) {
+        if (FAILED(hr))
+            t.hostThumbnail = nullptr;
+        t.ReleaseHost();
+        return false;
+    }
+    // Left of and above every screen: composed, and captured, but never seen.
+    const int x = GetSystemMetrics(SM_XVIRTUALSCREEN) - size.cx - 64, y = GetSystemMetrics(SM_YVIRTUALSCREEN) - size.cy - 64;
+    SetWindowPos(t.host, nullptr, x, y, size.cx, size.cy, SWP_NOZORDER | SWP_NOACTIVATE);
     // The picture's corners are the window's own: the capture rounds them as the host's.
     DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_DEFAULT;
     WINDOWPLACEMENT placement{sizeof(placement)};
-    if (GetWindowPlacement(f.window, &placement) && (placement.flags & WPF_RESTORETOMAXIMIZED))
+    if (GetWindowPlacement(window, &placement) && (placement.flags & WPF_RESTORETOMAXIMIZED))
         corner = DWMWCP_DONOTROUND;
     else
-        DwmGetWindowAttribute(f.window, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+        DwmGetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
     DwmSetWindowAttribute(t.host, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
-    winrt::check_hresult(DwmRegisterThumbnail(t.host, f.window, &t.hostThumbnail));
     DWM_THUMBNAIL_PROPERTIES whole{};
     whole.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE;
-    whole.rcDestination = {0, 0, t.size.cx, t.size.cy};
+    whole.rcDestination = {0, 0, size.cx, size.cy};
     whole.opacity = 255;
     whole.fVisible = TRUE;
     winrt::check_hresult(DwmUpdateThumbnailProperties(t.hostThumbnail, &whole));
     ShowWindow(t.host, SW_SHOWNOACTIVATE);
     t.asked = GetTickCount64();
     snapshots_.Request(t.host, 64, 64, 0, kLargeMax);
+    return true;
+}
+
+// Atrium 启动前就已最小化的窗口没有图片：没有动画时逐个从缩略图截取，还原时直接用图片绘制。
+void GenieMinimize::Warm()
+{
+    const ULONGLONG now = GetTickCount64();
+    if (warm_) {
+        if (now - warm_->asked < kWarmWaitMs)
+            return;
+        Log(L"genie: no picture of a minimized window from its thumbnail in %llu ms", now - warm_->asked);
+        warmTried_[warmWindow_] = now;
+        warm_.reset();
+        warmWindow_ = nullptr;
+    }
+    if (!flights_.empty() || prepared_ || pending_)
+        return;
+    std::erase_if(warmTried_, [](const auto& kv) { return !IsWindow(kv.first); });
+    for (HWND h : minimized_) {
+        if (!IsWindow(h) || !IsIconic(h))
+            continue;
+        if (const auto it = pictures_.find(h); it != pictures_.end() && it->second.large)
+            continue;
+        if (const auto it = warmTried_.find(h); it != warmTried_.end() && now - it->second < kWarmRetryMs)
+            continue;
+        auto t = std::make_shared<GenieThumbnails>();
+        if (!OpenHost(h, *t)) {
+            warmTried_[h] = now;
+            continue;
+        }
+        warm_ = std::move(t);
+        warmWindow_ = h;
+        return;
+    }
 }
 
 bool GenieMinimize::TakeHostPicture(WindowSnapshots::Result& r)
 {
+    if (warm_ && warm_->host == r.window) {
+        const HWND window = std::exchange(warmWindow_, nullptr);
+        const ULONGLONG ms = GetTickCount64() - warm_->asked;
+        warm_.reset();
+        if (!r.large.ok || !IsWindow(window) || !IsIconic(window)) {
+            warmTried_[window] = GetTickCount64();
+            Log(L"genie: no picture of a minimized window from its thumbnail (%llu ms)", ms);
+            return true;
+        }
+        Picture& p = pictures_[window];
+        if (!p.large) {
+            p.large = std::make_shared<const WindowPicture>(std::move(r.large));
+            p.frame = RestoredFrame(window);
+        }
+        Log(L"genie: picture of a minimized window from its thumbnail in %llu ms (%dx%d)", ms, p.large->width, p.large->height);
+        return true;
+    }
     const auto it = std::ranges::find_if(flights_, [&](const Flight& f) { return f.thumbnails && f.thumbnails->host == r.window; });
     if (it == flights_.end())
         return false;
@@ -634,7 +714,10 @@ void GenieMinimize::RunRestores()
     for (Due& d : due) {
         if (IsWindow(d.window))
             Transitions(d.window, false);
+        const double began = ClockMs();
         d.restore();
+        if (const double took = ClockMs() - began; took > 8)
+            Log(L"genie: restoring the window held the effect up %.0f ms", took);
     }
 }
 

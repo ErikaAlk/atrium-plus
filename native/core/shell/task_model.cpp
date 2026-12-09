@@ -1275,7 +1275,7 @@ struct TaskModel::Impl {
         // A closed-to-tray window must be restored by its app, not by the task switcher.
         if (!IsWindowVisible(h))
             return;
-        if (allowStep && IsIconic(h) && g_restoring && g_restoring(h, [h] { Raise(h); }))
+        if (allowStep && IsIconic(h) && g_restoring && g_restoring(h, [h] { Raise(h, true); }))
             return;
         Raise(h);
     }
@@ -1301,7 +1301,7 @@ struct TaskModel::Impl {
             Raise(h);
     }
 
-    static void Raise(HWND h)
+    static void Raise(HWND h, bool postRestore = false)
     {
         Impl* self = g_self;
         detail::RaiseTaskWindow(
@@ -1312,7 +1312,8 @@ struct TaskModel::Impl {
             },
             [self](HWND target) {
                 return self && std::ranges::any_of(self->pendingRestores, [target](const PendingRestore& p) { return p.window == target; });
-            });
+            },
+            postRestore);
     }
 
     void Activate(const std::wstring& key, HMONITOR monitor)
