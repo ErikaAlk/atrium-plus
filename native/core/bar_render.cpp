@@ -502,8 +502,9 @@ struct BarRender {
         const PanelGlassHost::RenderResult pr =
             panelHost.Render(snap.panels, snap.settings, snap.monitor, snap.scale, source.get(), tick, capture.KeepsOwnWindowsOut());
         panelsMoving = pr.moving;
+        const double panelsTook = ElapsedMs(t0) - p0;
         if (!snap.panels.empty())
-            stats.panelsMs.push_back(ElapsedMs(t0) - p0);
+            stats.panelsMs.push_back(panelsTook);
         source = nullptr;
         gpu.context->Flush(); // the panels' copies and comparisons start now, in one submission
         capture.Release();    // after the Flush (see above)
@@ -513,9 +514,16 @@ struct BarRender {
             stop = ToSessionEnd(pr.status);
             return false;
         }
+        const double p1 = ElapsedMs(t0);
         if (CheckBlackBackdrop(renderer) || !DrawBarFrame(renderer, painter, panelHost, forceGlass, hadBackdrop, t0)) {
             stop = Bar::SessionEnd::Retry;
             return false;
+        }
+        // 一帧拖住渲染线程时记下各阶段耗时，限频。
+        if (const double total = ElapsedMs(t0); total > 24 && ClockMs() - slowFrameLoggedMs > 2000) {
+            slowFrameLoggedMs = ClockMs();
+            Log(L"render: a frame held the thread %.1f ms (capture and backdrop %.1f, popups and widgets %.1f, flush %.1f, the bar %.1f)", total, p0,
+                panelsTook, p1 - p0 - panelsTook, total - p1);
         }
         return true;
     }
@@ -568,6 +576,7 @@ struct BarRender {
     ULONGLONG lastPresent = 0;
     double lastPresentMs = 0;
     const double sessionStartMs = ClockMs();
+    double slowFrameLoggedMs = -1e9;
     RECT backdropAt{};
     bool missedFrame = false;
     bool panelsMoving = false, barOwed = false, paused = false;

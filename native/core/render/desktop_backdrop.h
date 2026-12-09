@@ -112,7 +112,7 @@ private:
         Wallpaper(const Wallpaper&) = delete;
         Wallpaper& operator=(const Wallpaper&) = delete;
         ~Wallpaper();
-        HANDLE stop = nullptr, done = nullptr, wake = nullptr; // wake: the frame event, its own copy
+        HANDLE stop = nullptr, wake = nullptr; // wake: the frame event, its own copy
         std::mutex lock;
         std::unique_ptr<Picture> picture; // new, not yet taken
     };

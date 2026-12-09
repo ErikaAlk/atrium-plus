@@ -506,8 +506,10 @@ PanelGlassHost::RenderResult PanelGlassHost::Render(const std::vector<GlassPanel
                                                     ID3D11Texture2D* source, uint64_t tick, bool barKeepsOwnWindowsOut)
 {
     inkDue_ = false;
+    const double began = ClockMs();
     if (const StepResult cap = SyncPanelCaptures(panels, barKeepsOwnWindowsOut); cap != StepResult::Ok)
         return {cap, false};
+    const double captured = ClockMs();
     for (auto it = panels_.begin(); it != panels_.end();) {
         const bool listed = std::ranges::any_of(panels, [&](const GlassPanel& p) { return p.hwnd == it->first; });
         if (!listed)
@@ -519,12 +521,29 @@ PanelGlassHost::RenderResult PanelGlassHost::Render(const std::vector<GlassPanel
     // new picture of it (or a move) draws their glass again.
     const bool widgets = std::ranges::any_of(panels, [](const GlassPanel& p) { return p.desktop && p.visible; });
     desktop_.Update(widgets ? settings.widgetBackdrop : std::wstring(L"off"));
+    const double desktopDone = ClockMs();
     FlushIdleBursts(now);
     bool moving = false;
+    double slowest = 0;
+    HWND slowestPanel = nullptr;
     for (const GlassPanel& p : panels) {
+        const double t = ClockMs();
         const StepResult res = RenderSinglePanel(p, settings, monitorRect, barScale, source, tick, now, moving);
+        if (const double took = ClockMs() - t; took > slowest) {
+            slowest = took;
+            slowestPanel = p.hwnd;
+        }
         if (res != StepResult::Ok)
             return {res, moving};
+    }
+    // 玻璃拖住渲染线程（Dock 同时停帧）时记下各阶段耗时，限频。
+    if (const double total = ClockMs() - began; total > 24 && ClockMs() - heldLogged_ > 2000) {
+        heldLogged_ = ClockMs();
+        wchar_t title[64] = {};
+        if (slowestPanel)
+            InternalGetWindowText(slowestPanel, title, 64);
+        Log(L"render: popups and widgets held the thread %.1f ms (other displays' captures %.1f, desktop backdrop %.1f, slowest panel %s %.1f)", total,
+            captured - began, desktopDone - captured, title[0] ? title : L"-", slowest);
     }
     return {StepResult::Ok, moving};
 }
