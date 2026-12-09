@@ -106,7 +106,12 @@ private:
     void QueuePrefetch(); // under mutex_
     void PruneIcons(); // under mutex_
     bool QueueIcon(const std::pair<std::wstring, int>& key, bool prefetch);
-    void RefreshStartLayout(bool force); // worker only
+    bool RefreshStartLayout(bool force); // worker only; whether the layout was read again
+    // Worker only: whether the apps may have changed since the last enumeration (start menu shortcuts
+    // added, removed or edited, packages installed or removed for this user); clears the mark.
+    bool TakeAppsChanged();
+    void WatchApps();   // worker only: arms the watches below
+    void UnwatchApps(); // worker only
     std::vector<CatalogApp> ResolveStartLayoutPins(const std::vector<CatalogApp>& apps, std::vector<CatalogFolder>& pinGroups) const;
     void RunRefresh(bool forceLayout);
     void RunIconJob(const std::pair<std::wstring, int>& job);
@@ -125,6 +130,11 @@ private:
     std::array<std::set<std::pair<std::wstring, int>>, 2> visibleIcons_;
     std::set<std::wstring> liveIds_, startIds_;
     uint64_t iconUse_ = 0;
+    // Worker only: the start menu folders' and the user's packages' change notifications.
+    std::vector<HANDLE> programsChanges_;
+    HKEY packagesKey_ = nullptr;
+    HANDLE packagesChange_ = nullptr;
+    bool appsDirty_ = true;
     std::thread thread_;
 };
 

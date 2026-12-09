@@ -517,18 +517,18 @@ std::vector<CatalogFolder> ReadStartMenuFolders(const std::vector<CatalogApp>& a
 
 bool AppCatalog::StartMenuUsesXml() const { return !IsWindows11(); }
 
-void AppCatalog::RefreshStartLayout(bool force)
+bool AppCatalog::RefreshStartLayout(bool force)
 {
     const bool win11 = IsWindows11();
     FILETIME stamp{};
     const bool hasStamp = StartLayoutStamp(win11, stamp);
     if (layoutLoaded_ && !force && (!hasStamp || CompareFileTime(&stamp, &layoutTime_) == 0))
-        return;
+        return false;
     const ULONGLONG t1 = GetTickCount64();
     bool cancelled = false;
     const std::wstring text = ExportStartLayout(stopEvent_, !win11, &cancelled);
     if (cancelled)
-        return;
+        return false;
     if (text.find(win11 ? L"\"pinnedList\"" : L"LayoutModificationTemplate") != std::wstring::npos) {
         if (win11)
             layout_ = JsonStringPairs(text);
@@ -538,6 +538,7 @@ void AppCatalog::RefreshStartLayout(bool force)
         layoutLoaded_ = true;
     }
     Log(L"catalog: start layout exported (%zu entries) in %llu ms", win11 ? layout_.size() : xmlLayout_.size(), GetTickCount64() - t1);
+    return true;
 }
 
 std::vector<CatalogApp> AppCatalog::ResolveStartLayoutPins(const std::vector<CatalogApp>& apps, std::vector<CatalogFolder>& pinGroups) const

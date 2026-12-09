@@ -7,6 +7,7 @@
 #include "ui/finder_minimize_message.h"
 
 #include <dwmapi.h>
+#include <winrt/base.h>
 
 #include <algorithm>
 #include <array>
@@ -15,11 +16,28 @@
 
 namespace atrium {
 
+// A window with no picture of its own (minimized before it was in front, or before Atrium started) pours as
+// slices of its compositor thumbnail at first. The compositor redraws each slice from the whole window, so these
+// frames come slowly; meanwhile one whole thumbnail in a window off the screen is captured, and the flight goes on
+// with that picture.
 struct GenieThumbnails {
     std::vector<HTHUMBNAIL> rows;
     SIZE size{};
+    HWND host = nullptr;          // off the screen: the whole thumbnail, to be captured
+    HTHUMBNAIL hostThumbnail = nullptr;
+    ULONGLONG asked = 0;          // when its capture was asked for
+    void ReleaseHost()
+    {
+        if (hostThumbnail)
+            DwmUnregisterThumbnail(hostThumbnail);
+        if (host)
+            DestroyWindow(host);
+        hostThumbnail = nullptr;
+        host = nullptr;
+    }
     ~GenieThumbnails()
     {
+        ReleaseHost();
         for (HTHUMBNAIL row : rows)
             DwmUnregisterThumbnail(row);
     }
@@ -30,6 +48,7 @@ namespace {
 constexpr UINT WM_GENIE_PICTURE = WM_APP + 0x5E, WM_GENIE_RESTORE = WM_APP + 0x5F;
 constexpr UINT_PTR kWatchTimer = 0x4751, kIdleTimer = 0x4752, kFreshTimer = 0x4753;
 constexpr UINT_PTR kButtonTimer = 0x4754;
+constexpr wchar_t kHostClass[] = L"AtriumGenieThumbnailHost";
 constexpr UINT kWatchMs = 300;
 constexpr ULONGLONG kRetryMs = 500;
 constexpr size_t kBackgroundPictures = 8;
@@ -79,8 +98,15 @@ GenieMinimize::GenieMinimize(HINSTANCE instance, std::function<std::optional<REC
     : surface_(instance, L"Atrium Genie", false, 0, false, true),
       snapshots_(surface_.Hwnd(), WM_GENIE_PICTURE, WindowSnapshots::Source::Compositor),
       target_(std::move(target)),
-      skip_(std::move(skip))
+      skip_(std::move(skip)),
+      instance_(instance)
 {
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = instance;
+    wc.lpszClassName = kHostClass;
+    if (!RegisterClassExW(&wc))
+        winrt::throw_last_error();
     surface_.SetGlassless(true);
     surface_.SetRegionNone(); // over everything and out of the way until something pours
     surface_.paint = [this](Canvas& c) { Paint(c); };
@@ -126,7 +152,9 @@ GenieMinimize::GenieMinimize(HINSTANCE instance, std::function<std::optional<REC
             RunRestores();
         } else if (m == WM_GENIE_PICTURE) {
             for (WindowSnapshots::Result& r : snapshots_.Take())
-                if (r.large.ok && pictures_.contains(r.window)) {
+                if (TakeHostPicture(r)) {
+                    continue;
+                } else if (r.large.ok && pictures_.contains(r.window)) {
                     pictures_[r.window].large = std::make_shared<const WindowPicture>(std::move(r.large));
                     if (r.window == pending_)
                         RunPending();
@@ -506,6 +534,56 @@ bool GenieMinimize::SourceFor(Flight& f)
             return false;
     }
     Log(L"genie: compositor thumbnail %ldx%ld", f.thumbnails->size.cx, f.thumbnails->size.cy);
+    CaptureThumbnail(f);
+    return true;
+}
+
+void GenieMinimize::CaptureThumbnail(Flight& f)
+{
+    GenieThumbnails& t = *f.thumbnails;
+    // Left of and above every screen: composed, and captured, but never seen.
+    const int x = GetSystemMetrics(SM_XVIRTUALSCREEN) - t.size.cx - 64, y = GetSystemMetrics(SM_YVIRTUALSCREEN) - t.size.cy - 64;
+    t.host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kHostClass, L"", WS_POPUP, x, y, t.size.cx, t.size.cy, nullptr, nullptr, instance_, nullptr);
+    if (!t.host)
+        winrt::throw_last_error();
+    // The picture's corners are the window's own: the capture rounds them as the host's.
+    DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_DEFAULT;
+    WINDOWPLACEMENT placement{sizeof(placement)};
+    if (GetWindowPlacement(f.window, &placement) && (placement.flags & WPF_RESTORETOMAXIMIZED))
+        corner = DWMWCP_DONOTROUND;
+    else
+        DwmGetWindowAttribute(f.window, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+    DwmSetWindowAttribute(t.host, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+    winrt::check_hresult(DwmRegisterThumbnail(t.host, f.window, &t.hostThumbnail));
+    DWM_THUMBNAIL_PROPERTIES whole{};
+    whole.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE;
+    whole.rcDestination = {0, 0, t.size.cx, t.size.cy};
+    whole.opacity = 255;
+    whole.fVisible = TRUE;
+    winrt::check_hresult(DwmUpdateThumbnailProperties(t.hostThumbnail, &whole));
+    ShowWindow(t.host, SW_SHOWNOACTIVATE);
+    t.asked = GetTickCount64();
+    snapshots_.Request(t.host, 64, 64, 0, kLargeMax);
+}
+
+bool GenieMinimize::TakeHostPicture(WindowSnapshots::Result& r)
+{
+    const auto it = std::ranges::find_if(flights_, [&](const Flight& f) { return f.thumbnails && f.thumbnails->host == r.window; });
+    if (it == flights_.end())
+        return false;
+    Flight& f = *it;
+    const ULONGLONG ms = GetTickCount64() - f.thumbnails->asked;
+    f.thumbnails->ReleaseHost();
+    if (!r.large.ok) {
+        Log(L"genie: the thumbnail's capture failed after %llu ms", ms);
+        return true;
+    }
+    f.picture = std::make_shared<const WindowPicture>(std::move(r.large));
+    // Kept like a picture taken in front: the window's next flight has it from the start.
+    Picture& p = pictures_[f.window];
+    p.large = f.picture;
+    p.frame = f.from;
+    Log(L"genie: picture from the thumbnail in %llu ms", ms);
     return true;
 }
 
@@ -588,6 +666,11 @@ void GenieMinimize::Paint(Canvas& c)
 // over the restored window while it draws, then fading into it.
 bool GenieMinimize::PaintOne(Canvas& c, Flight& f)
 {
+    // The picture is drawn with the slices for one frame, then the slices go.
+    if (f.pictureShown && f.thumbnails)
+        f.thumbnails.reset();
+    if (f.picture && f.thumbnails)
+        f.pictureShown = true;
     if (f.startMs <= 0) {
         f.startMs = c.now; // time runs from the first frame on screen: no jump at the start
         Log(L"genie: %s, first frame %.0f ms after it began", f.restore ? L"restore" : L"minimize", c.now - eventMs_);
@@ -640,18 +723,20 @@ void GenieMinimize::PaintFlight(Canvas& c, const Flight& f, float t, float alpha
         hi = Lerp(b1, iconMid + iconHalf, k);
     };
     const float opacity = alpha;
-    if (opacity <= 0.002f && f.picture)
+    if (opacity <= 0.002f && f.picture && !f.thumbnails)
         return;
-    const float pw = float(f.picture ? f.picture->width : f.thumbnails->size.cx);
-    const float ph = float(f.picture ? f.picture->height : f.thumbnails->size.cy);
-    const float pad = f.picture ? float(kPicturePad) : 0.f;
     POINT clientOrigin{origin.left, origin.top};
     if (f.thumbnails)
         ScreenToClient(surface_.Hwnd(), &clientOrigin);
+    // The rows from s0 to s1 (0 the source's top or left) of a source pw x ph, pad px in.
+    auto source = [&](float pw, float ph, float pad, float s0, float s1) {
+        return vertical ? D2D1::RectF(pad, pad + s0 * ph, pad + pw, pad + s1 * ph) : D2D1::RectF(pad + s0 * pw, pad, pad + s1 * pw, pad + ph);
+    };
     for (int i = 0; i < kRows; ++i) {
         const float v0 = float(i) / kRows, v1 = float(i + 1) / kRows;
         const float p0 = along(v0), p1 = along(v1) + 0.5f; // a hair over the next: no seams
-        if (p1 - p0 < 0.55f && f.picture)
+        const bool shown = p1 - p0 >= 0.55f;
+        if (!shown && !f.thumbnails)
             continue;
         float lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
         sides(p0, lo0, hi0);
@@ -660,21 +745,18 @@ void GenieMinimize::PaintFlight(Canvas& c, const Flight& f, float t, float alpha
         // left; its source rows (far side v = 0) in the picture.
         const float s0 = sign > 0 ? v0 : 1 - v1, s1 = sign > 0 ? v1 : 1 - v0;
         const float y0 = sign * p0, y1 = sign * p1; // the far end and the near end, on the screen's axis
+        // The source's top is the slice's far end when the icon is below (or right), its near end when above.
         std::array<D2D1_POINT_2F, 4> quad{};
-        D2D1_RECT_F src{};
-        if (vertical) {
-            // The source's top is the slice's far end when the icon is below, its near end when above.
+        if (vertical)
             quad = sign > 0 ? std::array{D2D1::Point2F(lo0, y0), D2D1::Point2F(hi0, y0), D2D1::Point2F(hi1, y1), D2D1::Point2F(lo1, y1)} :
                               std::array{D2D1::Point2F(lo1, y1), D2D1::Point2F(hi1, y1), D2D1::Point2F(hi0, y0), D2D1::Point2F(lo0, y0)};
-            src = D2D1::RectF(pad, pad + s0 * ph, pad + pw, pad + s1 * ph);
-        } else {
+        else
             quad = sign > 0 ? std::array{D2D1::Point2F(y0, lo0), D2D1::Point2F(y1, lo1), D2D1::Point2F(y1, hi1), D2D1::Point2F(y0, hi0)} :
                               std::array{D2D1::Point2F(y1, lo1), D2D1::Point2F(y0, lo0), D2D1::Point2F(y0, hi0), D2D1::Point2F(y1, hi1)};
-            src = D2D1::RectF(pad + s0 * pw, pad, pad + s1 * pw, pad + ph);
-        }
-        if (f.picture) {
-            c.ImageQuad(f.key, f.picture->image, src, quad, opacity);
-        } else {
+        if (f.picture && shown)
+            c.ImageQuad(f.key, f.picture->image, source(float(f.picture->width), float(f.picture->height), float(kPicturePad), s0, s1), quad, opacity);
+        if (f.thumbnails) {
+            const D2D1_RECT_F src = source(float(f.thumbnails->size.cx), float(f.thumbnails->size.cy), 0, s0, s1);
             DWM_THUMBNAIL_PROPERTIES part{};
             part.dwFlags = DWM_TNP_RECTSOURCE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE;
             part.rcSource = {LONG(std::lround(src.left)), LONG(std::lround(src.top)),
@@ -683,7 +765,7 @@ void GenieMinimize::PaintFlight(Canvas& c, const Flight& f, float t, float alpha
                                   LONG(std::lround(quad[2].x * c.scale)), LONG(std::lround(quad[2].y * c.scale))};
             OffsetRect(&part.rcDestination, clientOrigin.x, clientOrigin.y);
             part.opacity = BYTE(std::lround(255 * opacity));
-            part.fVisible = p1 - p0 >= 0.55f && part.opacity && !IsRectEmpty(&part.rcDestination) && !IsRectEmpty(&part.rcSource);
+            part.fVisible = shown && part.opacity && !IsRectEmpty(&part.rcDestination) && !IsRectEmpty(&part.rcSource);
             if (!part.fVisible)
                 part.dwFlags = DWM_TNP_VISIBLE;
             DwmUpdateThumbnailProperties(f.thumbnails->rows[i], &part);
