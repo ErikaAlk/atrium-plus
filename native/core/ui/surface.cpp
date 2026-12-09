@@ -20,6 +20,10 @@ constexpr wchar_t kClass[] = L"AtriumSurface";
 constexpr UINT_PTR kHideTimer = 0x5A01, kGlassWaitTimer = 0x5A03;
 constexpr UINT kHideMs = 140;        // the closing pop (PopVisual) lasts 130 ms
 constexpr double kGlassWaitMs = 300; // then a plain panel stands in for missing glass
+// What the shared Direct2D device may keep in its caches (layers, effects' intermediates, glyph atlases;
+// system memory on WARP) before it purges them. Its default follows the adapter's memory, and with the
+// desktop widgets keeping the device alive the caches grew by megabytes for each popup opened.
+constexpr UINT64 kTextureCacheBytes = 32ull << 20;
 
 GlassHost* g_host = nullptr;
 bool g_capturable = false, g_captureVisible = false;
@@ -43,6 +47,12 @@ struct Surface::Shared {
     {
         if (d2d)
             ForgetContinuousMaskDomain(d2d.as<IUnknown>().get());
+    }
+    // Gives back what a closed popup left behind: the device's cached textures and the driver's scratch memory.
+    void Trim() const
+    {
+        d2d->ClearResources();
+        d3d.as<IDXGIDevice3>()->Trim();
     }
 };
 
@@ -71,6 +81,7 @@ std::shared_ptr<Surface::Shared> Surface::SharedDevice()
         Log(L"surface: device setup failed");
         return nullptr;
     }
+    s->d2d->SetMaximumTextureMemory(kTextureCacheBytes);
     cache = s;
     return s;
 }
@@ -540,7 +551,11 @@ void Surface::FinishHide()
     glassReady_ = false;
     ShowWindow(hwnd_, SW_HIDE);
     PublishPanel(); // not visible: the glass layer goes too
-    ResetDevice();  // the swap chain is recreated on the next Show
+    const std::shared_ptr<Shared> shared = shared_;
+    ResetDevice(); // the swap chain is recreated on the next Show
+    // Not while another popup is between BeginDraw and EndDraw on the same device (a paint that hides one).
+    if (shared && std::ranges::none_of(g_all, [](const Surface* s) { return s->painting_; }))
+        shared->Trim();
 }
 
 void Surface::SetInk(bool dark, const InkGrid& grid)

@@ -56,6 +56,7 @@ private:
         std::function<void()> restore; // set: out of the icon, then this
         bool restoreDue = false;
         bool restoreTransitions = false;
+        bool pictureShown = false; // the picture taken from the thumbnail drawn once: the slices can go
     };
     void Watch();                                              // kWatchTimer: the window in front, its picture, its animations
     void Release(HWND window, bool restoreTransitions = true); // its own animations back (unless another owner took it)
@@ -67,6 +68,8 @@ private:
     void Shutdown();
     void Launch(Flight f);
     bool SourceFor(Flight& flight);
+    void CaptureThumbnail(Flight& flight); // a picture of the whole thumbnail, for the rest of the flight
+    bool TakeHostPicture(WindowSnapshots::Result& result); // true: it was one of those
     void RunPending();            // the bar's minimize, its picture taken (or not in time)
     void RunRestores();           // flights out of the icon that have landed
     void Paint(Canvas& c);
@@ -77,6 +80,7 @@ private:
     WindowSnapshots snapshots_;
     std::function<std::optional<RECT>(HWND)> target_;
     std::function<bool(HWND)> skip_;
+    HINSTANCE instance_ = nullptr;
     bool enabled_ = false;
     HWINEVENTHOOK hook_ = nullptr;
     HWINEVENTHOOK foregroundHook_ = nullptr;

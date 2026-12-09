@@ -104,6 +104,15 @@ bool ByMaker(const std::wstring& folded)
     return std::ranges::any_of(kMakers, [&](const wchar_t* m) { return folded.find(m) != std::wstring::npos; });
 }
 
+// The packages registered for this user: a key for each (its full name), so installing, updating or
+// removing one adds or removes a key here.
+constexpr wchar_t kPackagesKey[] = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+
+void ArmPackagesWatch(HKEY key, HANDLE change)
+{
+    winrt::check_win32(RegNotifyChangeKeyValue(key, TRUE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC, change, TRUE));
+}
+
 int64_t Ticks(const FILETIME& t) { return int64_t((uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime); }
 
 int64_t Created(const std::wstring& path)
@@ -459,17 +468,80 @@ void AppCatalog::PruneIcons()
     }
 }
 
+void AppCatalog::WatchApps()
+{
+    for (const KNOWNFOLDERID* id : {&FOLDERID_Programs, &FOLDERID_CommonPrograms}) {
+        PWSTR path = nullptr;
+        const HRESULT hr = SHGetKnownFolderPath(*id, KF_FLAG_DEFAULT, nullptr, &path);
+        const std::wstring folder = SUCCEEDED(hr) ? path : L"";
+        CoTaskMemFree(path);
+        winrt::check_hresult(hr);
+        const HANDLE change =
+            FindFirstChangeNotificationW(folder.c_str(), TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        if (change == INVALID_HANDLE_VALUE)
+            winrt::throw_last_error();
+        programsChanges_.push_back(change);
+    }
+    winrt::check_win32(RegOpenKeyExW(HKEY_CURRENT_USER, kPackagesKey, 0, KEY_NOTIFY, &packagesKey_));
+    packagesChange_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!packagesChange_)
+        winrt::throw_last_error();
+    ArmPackagesWatch(packagesKey_, packagesChange_);
+}
+
+void AppCatalog::UnwatchApps()
+{
+    for (HANDLE change : programsChanges_)
+        FindCloseChangeNotification(change);
+    programsChanges_.clear();
+    if (packagesKey_)
+        RegCloseKey(packagesKey_);
+    if (packagesChange_)
+        CloseHandle(packagesChange_);
+    packagesKey_ = nullptr;
+    packagesChange_ = nullptr;
+}
+
+bool AppCatalog::TakeAppsChanged()
+{
+    // Armed again before the enumeration: what changes while it runs marks the next refresh.
+    bool changed = std::exchange(appsDirty_, false);
+    for (HANDLE change : programsChanges_)
+        if (WaitForSingleObject(change, 0) == WAIT_OBJECT_0) {
+            changed = true;
+            if (!FindNextChangeNotification(change))
+                winrt::throw_last_error();
+        }
+    if (WaitForSingleObject(packagesChange_, 0) == WAIT_OBJECT_0) {
+        changed = true;
+        ArmPackagesWatch(packagesKey_, packagesChange_);
+    }
+    return changed;
+}
+
 void AppCatalog::RunRefresh(bool forceLayout)
 {
-    const ULONGLONG t0 = GetTickCount64();
-    std::vector<CatalogApp> apps = Enumerate();
-    StampInstalled(apps);
-    Log(L"catalog: %zu apps in %llu ms", apps.size(), GetTickCount64() - t0);
-
-    RefreshStartLayout(forceLayout);
+    const bool appsChanged = TakeAppsChanged();
+    const bool layoutChanged = RefreshStartLayout(forceLayout);
+    // Nothing installed, removed or pinned since the last time: the lists stand. A forced read
+    // (syncing from Windows) is answered all the same, the start menu waits for it.
+    if (!appsChanged && !layoutChanged && !forceLayout)
+        return;
+    std::vector<CatalogApp> apps;
+    std::vector<CatalogFolder> folders;
+    if (appsChanged) {
+        const ULONGLONG t0 = GetTickCount64();
+        apps = Enumerate();
+        StampInstalled(apps);
+        Log(L"catalog: %zu apps in %llu ms", apps.size(), GetTickCount64() - t0);
+        folders = ReadStartMenuFolders(apps);
+    } else {
+        std::lock_guard g(mutex_);
+        apps = apps_;
+        folders = startFolders_;
+    }
     std::vector<CatalogFolder> pinGroups;
     std::vector<CatalogApp> pins = ResolveStartLayoutPins(apps, pinGroups);
-    std::vector<CatalogFolder> folders = ReadStartMenuFolders(apps);
     {
         std::lock_guard g(mutex_);
         apps_ = std::move(apps);
@@ -518,6 +590,7 @@ void AppCatalog::Worker()
 {
     // STA: shell item image factories of some handlers need it.
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    WatchApps();
     for (;;) {
         bool refresh = false, forceLayout = false;
         std::pair<std::wstring, int> job;
@@ -543,6 +616,7 @@ void AppCatalog::Worker()
         else
             RunIconJob(job);
     }
+    UnwatchApps();
     winrt::uninit_apartment();
 }
 
