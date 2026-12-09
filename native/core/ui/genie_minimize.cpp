@@ -627,6 +627,47 @@ void GenieMinimize::Warm()
         warmWindow_ = h;
         return;
     }
+    WarmBackground(now);
+}
+
+// 从未到过前台的后台窗口没有图片，被最小化时只能用 64 条 DWM 缩略图绘制（首帧晚约 20 ms，期间掉帧）。
+// 没有动画时逐个给这些窗口截图；已有图片的后台窗口跟随当前位置，尺寸变了就重新截图。后台图片总数仍以
+// kBackgroundPictures 为上限。
+void GenieMinimize::WarmBackground(ULONGLONG now)
+{
+    size_t background = 0;
+    for (const auto& [h, p] : pictures_)
+        if (h != front_ && IsWindow(h) && !IsIconic(h))
+            ++background;
+    HWND next = nullptr;
+    for (HWND h : armed_) {
+        if (h == front_ || !IsWindow(h) || IsIconic(h) || !IsWindowVisible(h))
+            continue;
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
+            continue;
+        const auto it = pictures_.find(h);
+        if (it != pictures_.end() && it->second.large) {
+            Picture& p = it->second;
+            const RECT frame = Frame(h);
+            const bool resized = frame.right - frame.left != p.frame.right - p.frame.left || frame.bottom - frame.top != p.frame.bottom - p.frame.top;
+            if (!resized)
+                p.frame = frame;
+            else if (!next && now - p.taken >= kRetryMs)
+                next = h; // 截图请求时记下新位置
+            continue;
+        }
+        if (it != pictures_.end() ? (it->second.taken && now - it->second.taken < kWarmRetryMs) : background >= kBackgroundPictures)
+            continue;
+        if (!next)
+            next = h;
+    }
+    if (!next)
+        return;
+    Picture& p = pictures_[next];
+    p.taken = now;
+    p.frame = Frame(next);
+    snapshots_.Request(next, 64, 64, 0, kLargeMax);
 }
 
 bool GenieMinimize::TakeHostPicture(WindowSnapshots::Result& r)

@@ -71,6 +71,7 @@ private:
     void CaptureThumbnail(Flight& flight); // a picture of the whole thumbnail, for the rest of the flight
     bool OpenHost(HWND window, GenieThumbnails& t); // 屏幕外窗口显示完整缩略图并请求截图；false：没有缩略图
     void Warm(); // 没有动画时，给一个缺少图片的最小化窗口截取缩略图
+    void WarmBackground(ULONGLONG now); // 没有动画时，给一个缺少图片的后台窗口截图
     bool TakeHostPicture(WindowSnapshots::Result& result); // true: it was one of those
     void RunPending();            // the bar's minimize, its picture taken (or not in time)
     void RunRestores();           // flights out of the icon that have landed

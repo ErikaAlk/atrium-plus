@@ -22,6 +22,8 @@ namespace {
 
 constexpr double kRetryMs = 2000;   // the desktop window is gone (Explorer restarting)
 constexpr DWORD kWallpaperPollMs = 3000;
+// 桌面窗口的捕获通常 60 ms 内就绪；超过这么久仍未就绪，才合成壁纸先顶上。
+constexpr double kWallpaperFallbackMs = 400;
 
 std::wstring TranscodedWallpaper()
 {
@@ -187,8 +189,9 @@ void DesktopBackdrop::Update(const std::wstring& mode)
             } else {
                 if (wasStarting && !starting_ && retryMs_ < ClockMs())
                     retryMs_ = ClockMs() + kRetryMs; // it failed: again in a while
-                if (!worker_.joinable())
-                    StartWallpaper(); // meanwhile, the wallpaper files
+                // 捕获失败或迟迟未就绪时，先用壁纸文件。
+                if (!starting_ || ClockMs() - startingSince_ >= kWallpaperFallbackMs)
+                    StartWallpaper();
             }
         }
         if (session_) {
@@ -375,14 +378,14 @@ void DesktopBackdrop::Store(ID3D11Texture2D* frame)
     ++version_;
 }
 
-DesktopBackdrop::Wallpaper::Wallpaper(HANDLE frameEvent) : stop(CreateEventW(nullptr, TRUE, FALSE, nullptr)), done(CreateEventW(nullptr, TRUE, FALSE, nullptr))
+DesktopBackdrop::Wallpaper::Wallpaper(HANDLE frameEvent) : stop(CreateEventW(nullptr, TRUE, FALSE, nullptr))
 {
     DuplicateHandle(GetCurrentProcess(), frameEvent, GetCurrentProcess(), &wake, 0, FALSE, DUPLICATE_SAME_ACCESS);
 }
 
 DesktopBackdrop::Wallpaper::~Wallpaper()
 {
-    for (HANDLE h : {stop, done, wake})
+    for (HANDLE h : {stop, wake})
         if (h)
             CloseHandle(h);
 }
@@ -392,10 +395,7 @@ void DesktopBackdrop::StartWallpaper()
     if (wallpaper_)
         return;
     wallpaper_ = std::make_shared<Wallpaper>(frameEvent_);
-    worker_ = std::thread([work = wallpaper_] {
-        WallpaperLoop(*work);
-        SetEvent(work->done);
-    });
+    worker_ = std::thread([work = wallpaper_] { WallpaperLoop(*work); });
     Log(L"render: widgets' backdrop: the wallpaper");
 }
 
@@ -407,17 +407,13 @@ std::unique_ptr<DesktopBackdrop::Picture> DesktopBackdrop::TakePicture()
     return std::move(wallpaper_->picture);
 }
 
+// 渲染线程不等待壁纸线程：它可能正在解码大图或等待 Explorer，收到停止信号后自行结束，共享状态随它释放。
 void DesktopBackdrop::StopWallpaper()
 {
     if (!wallpaper_)
         return;
     SetEvent(wallpaper_->stop);
-    if (WaitForSingleObject(wallpaper_->done, 1000) == WAIT_OBJECT_0) {
-        worker_.join();
-    } else {
-        Log(L"render: the wallpaper worker waits on Explorer; it ends on its own");
-        worker_.detach();
-    }
+    worker_.detach();
     wallpaper_.reset();
 }
 
@@ -466,7 +462,7 @@ void DesktopBackdrop::WallpaperLoop(Wallpaper& work)
         for (const Screen& s : screens)
             sig += L"|" + std::to_wstring(s.rect.left) + L"," + std::to_wstring(s.rect.top) + L"," + std::to_wstring(s.rect.right) + L"," +
                    std::to_wstring(s.rect.bottom) + L":" + s.path + L"@" + FileStamp(s.path);
-        if (sig == composed)
+        if (sig == composed || WaitForSingleObject(work.stop, 0) != WAIT_TIMEOUT)
             continue;
         auto pic = std::make_unique<Picture>();
         pic->width = virt.right - virt.left;
@@ -496,7 +492,10 @@ void DesktopBackdrop::WallpaperLoop(Wallpaper& work)
             ok = place(screens[0].path, local(virt));
         else
             for (const Screen& s : screens)
-                ok &= place(s.path, local(s.rect));
+                if (WaitForSingleObject(work.stop, 0) == WAIT_TIMEOUT)
+                    ok &= place(s.path, local(s.rect));
+        if (WaitForSingleObject(work.stop, 0) != WAIT_TIMEOUT)
+            continue;
         if (!ok && composedOnce) {
             Log(L"render: a wallpaper could not be read; the last picture stays");
             composed = sig;

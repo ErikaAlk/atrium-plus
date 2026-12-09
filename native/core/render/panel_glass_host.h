@@ -132,6 +132,7 @@ private:
     double panelMovedMs_ = -1e9;
     double keptMs_ = -1e9;
     double slowLogged_ = -1e9;
+    double heldLogged_ = -1e9;
     bool inkDue_ = false;
     unsigned backupCopyCount_ = 0;
     std::vector<GlassParams> gp_;
