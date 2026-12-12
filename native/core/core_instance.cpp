@@ -6,46 +6,44 @@
 #include "log.h"
 #include "win32_path.h"
 
-#include <winrt/base.h>
-
 namespace atrium {
 
-HANDLE AcquireInstanceMutex(int& exitCode)
+winrt::handle AcquireInstanceMutex(int& exitCode)
 {
     constexpr wchar_t instanceMutex[] = L"Local\\Atrium.Core";
     winrt::handle mutex{CreateMutexW(nullptr, TRUE, instanceMutex)};
     if (!mutex) {
         exitCode = 1;
-        return nullptr;
+        return {};
     }
     if (GetLastError() != ERROR_ALREADY_EXISTS)
-        return mutex.detach();
+        return mutex;
 
     exitCode = 0;
     HWND other = FindWindowW(kHostClass, nullptr);
     if (!other)
-        return nullptr;
+        return {};
     if (SameExecutableWindow(other)) {
         PostMessageW(other, WM_OPEN_SETTINGS, 0, 0);
-        return nullptr;
+        return {};
     }
     DWORD pid = 0;
     GetWindowThreadProcessId(other, &pid);
     winrt::handle process{OpenProcess(SYNCHRONIZE, FALSE, pid)};
     if (!process || MessageBoxW(nullptr, Tr(L"Atrium Plus is running from another location. Quit it and use the version in this folder?"), L"Atrium Plus",
                                 MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) != IDYES)
-        return nullptr;
+        return {};
     DWORD currentPid = 0;
     GetWindowThreadProcessId(other, &currentPid);
     if (currentPid != pid || !PostMessageW(other, WM_CLOSE, 0, 0) || WaitForSingleObject(process.get(), 15000) != WAIT_OBJECT_0)
-        return nullptr;
+        return {};
     WaitForGuard();
     mutex.close();
     winrt::handle replacement{CreateMutexW(nullptr, TRUE, instanceMutex)};
     if (!replacement || GetLastError() == ERROR_ALREADY_EXISTS)
-        return nullptr;
+        return {};
     Log(L"core: took over from the copy at another location");
-    return replacement.detach();
+    return replacement;
 }
 
 std::optional<Settings> ReadStartupSettings()

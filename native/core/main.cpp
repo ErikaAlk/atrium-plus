@@ -1369,7 +1369,6 @@ void ShutdownApp(HANDLE mutex, std::thread& startupThread)
     Log(L"core: exited");
     ShutdownLog();
     ReleaseMutex(mutex);
-    CloseHandle(mutex);
 }
 
 // Launchpad, the now-playing entry and the folder stack: theirs the bars' extra entries and popups.
@@ -1399,7 +1398,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     if (const std::optional<int> code = HandleLaunchCommand(launch))
         return *code;
     int instanceExit = 0;
-    HANDLE mutex = AcquireInstanceMutex(instanceExit);
+    winrt::handle mutex = AcquireInstanceMutex(instanceExit);
     if (!mutex)
         return instanceExit;
 
@@ -1413,8 +1412,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         if (g_readyEvent.empty())
             MessageBoxW(nullptr, Tr(L"Could not read the settings file. The original file was kept. Please try again."), L"Atrium Plus", MB_OK | MB_ICONERROR);
         ShutdownLog();
-        ReleaseMutex(mutex);
-        CloseHandle(mutex);
+        ReleaseMutex(mutex.get());
         return 1;
     }
     if (LowIntegrity())
@@ -1471,6 +1469,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    ShutdownApp(mutex, startupThread);
+    ShutdownApp(mutex.get(), startupThread);
     return 0;
 }
