@@ -1,7 +1,13 @@
 #include "ui/launchpad_model.h"
 #include "app_menus.h"
+#include "shell/shell_icon.h"
 
+#include <shobjidl.h>
+#include <winrt/base.h>
+
+#include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -88,6 +94,66 @@ void TestAppSearch()
     Check(AppQuery(L"calculator").Matches(calc) && AppQuery(L"app.exe").Matches(calc), "match app id or executable");
     Check(!AppQuery(L"mi").Matches(calc) && !AppQuery(L"tools").Matches(calc), "ignore short id queries and parent directories");
     Check(AppQuery(L"").Matches(calc), "empty query matches any app");
+}
+
+void TestCatalogRefresh()
+{
+    namespace fs = std::filesystem;
+    const auto dir = fs::current_path() / (L"catalog-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    if (!fs::create_directory(dir))
+        std::terminate();
+    wchar_t system[MAX_PATH]{};
+    winrt::check_bool(GetSystemDirectoryW(system, ARRAYSIZE(system)));
+    const auto program = fs::path(system) / L"notepad.exe";
+    const auto icons = fs::path(system) / L"shell32.dll";
+    auto save = [&](const fs::path& path, int icon) {
+        winrt::com_ptr<IShellLinkW> link;
+        winrt::check_hresult(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(link.put())));
+        winrt::check_hresult(link->SetPath(program.c_str()));
+        winrt::check_hresult(link->SetIconLocation(icons.c_str(), icon));
+        winrt::check_hresult(link.as<IPersistFile>()->Save(path.c_str(), TRUE));
+    };
+    const auto a = dir / L"记事本 A.lnk", b = dir / L"记事本 B.lnk", c = dir / L"记事本 C.lnk";
+    save(a, 0);
+    save(b, 0);
+    CatalogSnapshot first;
+    first.apps = {{L"记事本 A", a.wstring()}, {L"记事本 B", b.wstring()}};
+    first.IndexIcons();
+    CatalogBitmaps cached;
+    cached.Remember(L"a32", a.wstring());
+    cached.Remember(L"b32", b.wstring());
+    cached.Remember(L"b64", b.wstring());
+    IconImage before, after;
+    Check(LoadShellImage(b.wstring(), 32, before), "read shortcut icon");
+    auto layout = first;
+    layout.pins.push_back(first.apps.front());
+    layout.IndexIcons();
+    int page = 0;
+    const auto selected = first.apps[1].id;
+    Check(RestoreLaunchpadSelection(layout.apps, selected, 2, page) == 1 && page == 0, "layout change keeps second search result selected");
+    Check(cached.Expired(first, layout).empty(), "pinning keeps existing bitmaps");
+    CatalogSnapshot custom;
+    custom.IndexIcons({b.wstring()});
+    Check(!custom.ShortcutsChanged({b.wstring()}), "unchanged pinned link outside Programs");
+
+    save(c, 0);
+    save(b, 3);
+    fs::last_write_time(b, fs::last_write_time(b) + std::chrono::seconds(2));
+    Check(custom.ShortcutsChanged({b.wstring()}), "changed pinned link outside Programs");
+    Check(LoadShellImage(b.wstring(), 32, after) && before.bgra != after.bgra, "same shortcut can change its icon");
+    auto updated = layout;
+    updated.apps.insert(updated.apps.begin(), CatalogApp{L"记事本 C", c.wstring()});
+    updated.IndexIcons();
+    Check(RestoreLaunchpadSelection(updated.apps, selected, 2, page) == 2 && page == 1, "selected app stays visible after moving to next page");
+    Check(updated.IconChanged(layout, selected) && !updated.IconChanged(layout, a.wstring()), "invalidate only changed shortcut pixels");
+    Check(cached.Expired(layout, updated) == std::vector<std::wstring>{L"b32", L"b64"}, "release all old sizes of changed shortcut");
+    cached.Remember(L"b32", selected);
+    auto removed = updated;
+    removed.apps.pop_back();
+    removed.IndexIcons();
+    Check(RestoreLaunchpadSelection(removed.apps, selected, 2, page) == -1 && page == 0, "Enter cannot open another app after removal");
+    Check(cached.Expired(updated, removed) == std::vector<std::wstring>{L"b32"}, "release removed shortcut bitmap");
+    Check(fs::remove(a) && fs::remove(b) && fs::remove(c) && fs::remove(dir), "remove test shortcuts");
 }
 
 void TestMoveSelection()
@@ -195,6 +261,9 @@ void TestTileMutations()
 
 int main()
 {
+    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    TestCatalogRefresh();
+    winrt::uninit_apartment();
     TestGridLayout();
     TestPaging();
     TestPageIcons();

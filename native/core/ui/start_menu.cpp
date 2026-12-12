@@ -426,7 +426,7 @@ void StartMenu::Open(RECT bar, RECT logo, HWND previous)
     drag_ = {};
     sizing_ = false;
     tilePos_.clear();
-    view_ = catalog_.Snapshot();
+    UpdateCatalog();
     stale_ = false;
     Rebuild();
     catalog_.Refresh(); // new installs and pins since last time; the menu updates when ready
@@ -487,6 +487,17 @@ void StartMenu::SetStatus(const SystemStatus& status)
     }
 }
 
+bool StartMenu::UpdateCatalog()
+{
+    auto next = catalog_.Snapshot();
+    if (next == view_)
+        return false;
+    for (const auto& key : bitmaps_.Expired(*view_, *next))
+        surface_.ForgetImage(key);
+    view_ = std::move(next);
+    return true;
+}
+
 void StartMenu::Refresh(bool listChanged, bool syncComplete)
 {
     if (!listChanged) {
@@ -496,15 +507,14 @@ void StartMenu::Refresh(bool listChanged, bool syncComplete)
     }
     if (syncComplete && pendingSync_.on)
         pendingSync_.ready = true;
-    if (!surface_.Visible() && !pendingSync_.ready)
-        return;
     if (drag_.on || drag_.armed) {
         stale_ = true;
         return;
     }
-    const auto next = catalog_.Snapshot();
-    if (view_ != next) {
-        view_ = next;
+    const bool changed = UpdateCatalog();
+    if (!surface_.Visible() && !pendingSync_.ready)
+        return;
+    if (changed) {
         if (pressed_.starts_with(L"row:"))
             pressed_.clear();
         Rebuild();
@@ -1056,6 +1066,8 @@ void StartMenu::DrawIcon(Canvas& c, const std::wstring& id, int px, D2D1_RECT_F 
         fetched = catalog_.Icon(id, px);
     const IconImage& icon = cached ? kNone : fetched;
     if (cached || !icon.Empty()) {
+        if (!cached)
+            bitmaps_.Remember(cacheKey, id);
         c.Image(cacheKey, icon, r);
         return;
     }
@@ -1918,7 +1930,7 @@ void StartMenu::EndDrag(bool commit)
         ReleaseCapture();
     if (stale_) {
         stale_ = false;
-        view_ = catalog_.Snapshot();
+        UpdateCatalog();
         Rebuild();
     }
     if (d.on && commit) {

@@ -256,6 +256,8 @@ private:
     AppCatalog& catalog_;
     StartLayout layout_;
     std::shared_ptr<const CatalogSnapshot> view_;
+    CatalogBitmaps bitmaps_;
+    bool UpdateCatalog();
     int cols_ = 0, rows_ = 0;   // the grid shown (layout_.size, unless the screen is too small)
     int grid_ = 0, room_ = 0;   // the menu's size; the largest that fits (the window's)
     float panelW_ = 0, panelV_ = 0, mainH_ = 0, mainV_ = 0; // the panel's width and height, springing (DIP, DIP/s)

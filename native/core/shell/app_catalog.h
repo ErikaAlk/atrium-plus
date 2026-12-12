@@ -33,6 +33,7 @@ struct CatalogApp {
     std::wstring args;    // the link's arguments (a browser's --app=..., a profile)
     int64_t installed = 0; // when it came (FILETIME ticks): a package's install, a shortcut's creation; 0 unknown
     bool system = false;   // Windows' own (shipped with it or by Microsoft's packages), not an app the user installed
+    int64_t shortcutModified = 0;
 };
 
 // A folder of the Windows start menu's All apps list (a folder of shortcuts under Start Menu\Programs,
@@ -61,10 +62,34 @@ private:
 // 每次刷新完成后统一发布，面板在拖动期间可以继续使用原来的次序。
 struct CatalogSnapshot {
     bool loaded = false, syncSucceeded = false;
+    uint64_t appsRevision = 0;
     std::vector<CatalogApp> apps, pins;
     std::vector<CatalogFolder> pinGroups, folders;
     std::vector<AppSearchKey> search;
     std::vector<size_t> launchable;
+
+    void IndexIcons(const std::vector<std::wstring>& shortcuts = {});
+    bool ShortcutsChanged(const std::vector<std::wstring>& shortcuts) const;
+    bool IconChanged(const CatalogSnapshot& previous, const std::wstring& id) const;
+    bool ContainsIcon(const std::wstring& id) const { return iconSources_.contains(id); }
+
+private:
+    struct IconSource {
+        std::wstring target, aumid;
+        int64_t installed, modified;
+        bool operator==(const IconSource&) const = default;
+    };
+    std::map<std::wstring, IconSource> iconSources_;
+};
+
+// 同一个应用可能已经在面板上绘制过多种尺寸的位图。
+class CatalogBitmaps {
+public:
+    void Remember(const std::wstring& key, const std::wstring& id) { ids_.try_emplace(key, id); }
+    std::vector<std::wstring> Expired(const CatalogSnapshot& previous, const CatalogSnapshot& next);
+
+private:
+    std::map<std::wstring, std::wstring> ids_;
 };
 
 enum class VisibleIconsOwner { Start, Launchpad };
@@ -129,7 +154,7 @@ private:
     bool refresh_ = false, forceLayout_ = false, stop_ = false;
     int prefetchPx_ = 0;
     void QueuePrefetch(); // under mutex_
-    void PruneIcons(bool discardStale = false); // under mutex_
+    void PruneIcons(const CatalogSnapshot* previous = nullptr); // under mutex_
     bool QueueIcon(const std::pair<std::wstring, int>& key, bool prefetch);
     bool RefreshStartLayout(bool force); // worker only; whether the layout was read again
     // Worker only: whether the apps may have changed since the last enumeration (start menu shortcuts
@@ -153,7 +178,7 @@ private:
     std::map<std::pair<std::wstring, int>, FailedIcon> failed_;
     std::set<std::pair<std::wstring, int>> requested_, foreground_;
     std::array<std::set<std::pair<std::wstring, int>>, 2> visibleIcons_;
-    std::set<std::wstring> liveIds_, startIds_;
+    std::set<std::wstring> startIds_;
     uint64_t iconUse_ = 0;
     size_t iconBytes_ = 0;
     // Worker only: the start menu folders' and the user's packages' change notifications.

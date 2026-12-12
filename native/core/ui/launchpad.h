@@ -65,6 +65,7 @@ private:
     void PaintIcon(Canvas& c, const Theme& t, const std::wstring& id, D2D1_RECT_F r); // an app's icon, a quiet square until read
     void PaintFolder(Canvas& c, const Theme& t, D2D1_RECT_F r);                       // the system folder: its first nine apps
     void Split();
+    bool UpdateCatalog(std::shared_ptr<const CatalogSnapshot> next);
     void ShowFolder(bool open);
     std::vector<std::wstring> PageIds(int page) const;
     int IconPx(RECT work) const;
@@ -104,7 +105,7 @@ private:
     void PlaceIme();
 
     void Finish();          // the closing has played: the window goes, the focus goes back
-    void Filter();
+    void Filter(bool resetSelection = true);
     int Pages() const;
     const std::vector<CatalogApp>& Shown() const { return !query_.empty() ? shown_ : folderOpen_ ? system_ : tiles_; }
 
@@ -112,6 +113,7 @@ private:
     AppCatalog& catalog_;
     static constexpr const wchar_t* kFolderId = L"#system"; // the system folder's tile among tiles_
     std::shared_ptr<const CatalogSnapshot> view_;
+    CatalogBitmaps bitmaps_;
     std::vector<CatalogApp> shown_;
     std::vector<CatalogApp> tiles_, system_; // the pages, the system folder's apps
     bool folderOpen_ = false;

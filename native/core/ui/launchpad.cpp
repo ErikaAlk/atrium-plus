@@ -46,9 +46,7 @@ void Launchpad::Open(RECT work, HWND previous)
     lifted_ = -1;
     stale_ = false;
     tilePos_.clear();
-    auto next = catalog_.Snapshot();
-    if (next != view_ || order != order_) {
-        view_ = std::move(next);
+    if (UpdateCatalog(catalog_.Snapshot()) || order != order_) {
         order_ = std::move(order);
         Split();
     } else if (auto folder = std::ranges::find(tiles_, std::wstring_view(kFolderId), &CatalogApp::id); folder != tiles_.end()) {
@@ -124,10 +122,10 @@ void Launchpad::Prewarm(RECT work)
         return;
     Size(work);
     const int px = IconPx(work);
-    if (prewarmedPx_ == px && view_ == next)
+    const bool changed = UpdateCatalog(std::move(next));
+    if (prewarmedPx_ == px && !changed)
         return;
-    if (view_ != next) {
-        view_ = std::move(next);
+    if (changed) {
         order_ = LoadLaunchpadOrder();
         Split();
     }
@@ -171,10 +169,28 @@ void Launchpad::Finish()
     }
 }
 
+bool Launchpad::UpdateCatalog(std::shared_ptr<const CatalogSnapshot> next)
+{
+    if (next == view_)
+        return false;
+    const bool changed = !view_ || view_->appsRevision != next->appsRevision;
+    if (view_)
+        for (const auto& key : bitmaps_.Expired(*view_, *next))
+            surface_.ForgetImage(key);
+    view_ = std::move(next);
+    return changed;
+}
+
 void Launchpad::Refresh(bool listChanged)
 {
-    if (!surface_.Visible() || closing_)
+    if (!surface_.Visible() || closing_) {
+        if (listChanged && view_) {
+            const auto next = catalog_.Snapshot();
+            for (const auto& key : bitmaps_.Expired(*view_, *next))
+                surface_.ForgetImage(key);
+        }
         return;
+    }
     if (!listChanged) {
         FramePump::Get().Want(surface_.Hwnd());
         return;
@@ -183,23 +199,35 @@ void Launchpad::Refresh(bool listChanged)
         stale_ = true;
         return;
     }
-    auto next = catalog_.Snapshot();
-    if (view_ != next) {
-        view_ = std::move(next);
+    const bool initial = !view_->loaded;
+    if (UpdateCatalog(catalog_.Snapshot())) {
+        const auto& shown = Shown();
+        const std::wstring selected = sel_ >= 0 && size_t(sel_) < shown.size() ? shown[size_t(sel_)].id : L"";
         Split();
         requestedPage_ = -1;
         prewarmedPx_ = 0;
-        sel_ = hover_ = pressed_ = -1;
+        hover_ = pressed_ = -1;
+        hoverAnim_.clear();
         if (system_.empty())
             folderOpen_ = false;
         if (!query_.empty())
-            Filter();
-        page_ = std::min(page_, Pages() - 1);
+            Filter(initial);
+        else if (!selected.empty() && selected != kFolderId) {
+            if (std::ranges::find(system_, selected, &CatalogApp::id) != system_.end())
+                folderOpen_ = true;
+            else if (std::ranges::find(tiles_, selected, &CatalogApp::id) != tiles_.end())
+                folderOpen_ = false;
+        }
+        if (!initial) {
+            sel_ = RestoreLaunchpadSelection(Shown(), selected, grid_.perPage, page_);
+            pageShown_ = float(page_);
+            pageSpeed_ = 0;
+        }
     }
     surface_.Invalidate();
 }
 
-void Launchpad::Filter()
+void Launchpad::Filter(bool resetSelection)
 {
     shown_.clear();
     requestedPage_ = -1;
@@ -209,6 +237,8 @@ void Launchpad::Filter()
             if (query.Matches(view_->search[i]))
                 shown_.push_back(view_->apps[i]);
     }
+    if (!resetSelection)
+        return;
     page_ = 0;
     pageShown_ = pageSpeed_ = 0;
     sel_ = query_.empty() || shown_.empty() ? -1 : 0; // Enter opens the best match
@@ -444,9 +474,10 @@ void Launchpad::PaintIcon(Canvas& c, const Theme& t, const std::wstring& id, D2D
     visibleIcons_.emplace_back(id, px);
     if (c.Cached(key))
         c.Image(key, IconImage{}, r);
-    else if (IconImage image = catalog_.Icon(id, px); !image.Empty())
+    else if (IconImage image = catalog_.Icon(id, px); !image.Empty()) {
+        bitmaps_.Remember(key, id);
         c.Image(key, image, r);
-    else
+    } else
         c.Fill(r, (r.right - r.left) * 0.22f, Alpha(t.hover, 1.4f));
 }
 

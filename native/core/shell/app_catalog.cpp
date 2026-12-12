@@ -123,10 +123,14 @@ void ArmPackagesWatch(HKEY key, HANDLE change)
 
 int64_t Ticks(const FILETIME& t) { return int64_t((uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime); }
 
-int64_t Created(const std::wstring& path)
+int64_t Created(const std::wstring& path, int64_t* modified = nullptr)
 {
     WIN32_FILE_ATTRIBUTE_DATA fa{};
-    return !path.empty() && GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) ? Ticks(fa.ftCreationTime) : 0;
+    if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa))
+        return 0;
+    if (modified)
+        *modified = Ticks(fa.ftLastWriteTime);
+    return Ticks(fa.ftCreationTime);
 }
 
 struct PackageInfo {
@@ -157,6 +161,7 @@ std::map<std::wstring, PackageInfo> CollectInstalledPackages()
 struct ShortcutIndex {
     std::map<std::wstring, int64_t> byTarget;
     std::map<std::wstring, int64_t> byName;
+    std::map<std::pair<std::wstring, std::wstring>, int64_t> modified;
     std::set<std::wstring> systemTargets;
     std::set<std::wstring> systemNames;
 };
@@ -191,7 +196,8 @@ void IndexProgramsFolderLinks(const KNOWNFOLDERID& id, ShortcutIndex& index)
     CollectStartLinks(programs, links);
     CoTaskMemFree(root);
     for (const auto& [_, link] : links) {
-        const int64_t t = Created(link);
+        int64_t modified = 0;
+        const int64_t t = Created(link, &modified);
         const std::wstring file = link.substr(link.find_last_of(L'\\') + 1);
         const std::wstring name = Fold(file.substr(0, file.size() - 4));
         const std::wstring within = Fold(link.substr(std::min(link.size(), programs.size() + 1)));
@@ -204,6 +210,7 @@ void IndexProgramsFolderLinks(const KNOWNFOLDERID& id, ShortcutIndex& index)
         if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(shell.put()))) &&
             SUCCEEDED(shell.as<IPersistFile>()->Load(link.c_str(), STGM_READ)) && SUCCEEDED(shell->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH))) {
             const std::wstring folded = Fold(ExpandKnownEnvFolders(target));
+            index.modified[{folded, name}] = modified;
             RecordEarliest(index.byTarget, folded, t);
             if (inSystem)
                 index.systemTargets.insert(folded);
@@ -240,10 +247,12 @@ void StampApp(CatalogApp& app, const std::map<std::wstring, PackageInfo>& packag
     app.system = (target.starts_with(windowsDir) && exe != L"explorer.exe") || index.systemTargets.contains(target) ||
                  index.systemNames.contains(Fold(app.name)) || (id.starts_with(L"microsoft.windows.") && id != L"microsoft.windows.explorer") ||
                  id.starts_with(L"::{") || ByMaker(ProgramFilesVendor(target));
-    if (IsPath(app.id) && Fold(app.id).ends_with(L".lnk")) {
+    if (IsPath(app.id) && id.ends_with(L".lnk")) {
         app.installed = Created(app.id);
         return;
     }
+    if (auto link = index.modified.find({target, Fold(app.name)}); link != index.modified.end())
+        app.shortcutModified = link->second;
     if (auto it = index.byTarget.find(target); !app.target.empty() && it != index.byTarget.end())
         app.installed = it->second;
     else if (auto named = index.byName.find(Fold(app.name)); named != index.byName.end())
@@ -268,6 +277,58 @@ void StampInstalled(std::vector<CatalogApp>& apps)
 }
 
 } // namespace
+
+void CatalogSnapshot::IndexIcons(const std::vector<std::wstring>& shortcuts)
+{
+    iconSources_.clear();
+    auto add = [&](const CatalogApp& app) {
+        auto [it, added] = iconSources_.try_emplace(app.id, app.target, app.aumid, app.installed, app.shortcutModified);
+        if (added && IsPath(app.id))
+            Created(app.id, &it->second.modified);
+    };
+    for (const auto& app : apps)
+        add(app);
+    for (const auto& app : pins)
+        add(app);
+    for (const auto& folder : folders)
+        for (const auto& app : folder.apps)
+            add(app);
+    for (const auto& id : shortcuts)
+        if (!iconSources_.contains(id))
+            add(CatalogApp{.id = id});
+}
+
+bool CatalogSnapshot::ShortcutsChanged(const std::vector<std::wstring>& shortcuts) const
+{
+    for (const auto& id : shortcuts) {
+        const auto known = iconSources_.find(id);
+        int64_t modified = 0;
+        Created(id, &modified);
+        if (known == iconSources_.end() || known->second.modified != modified)
+            return true;
+    }
+    return false;
+}
+
+bool CatalogSnapshot::IconChanged(const CatalogSnapshot& previous, const std::wstring& id) const
+{
+    const auto before = previous.iconSources_.find(id), after = iconSources_.find(id);
+    if (before == previous.iconSources_.end())
+        return after != iconSources_.end();
+    return after == iconSources_.end() || before->second != after->second;
+}
+
+std::vector<std::wstring> CatalogBitmaps::Expired(const CatalogSnapshot& previous, const CatalogSnapshot& next)
+{
+    std::vector<std::wstring> removed;
+    std::erase_if(ids_, [&](const auto& entry) {
+        if (!next.IconChanged(previous, entry.second))
+            return false;
+        removed.push_back(entry.first);
+        return true;
+    });
+    return removed;
+}
 
 bool AppCatalog::IsLaunchable(const CatalogApp& app)
 {
@@ -388,8 +449,11 @@ bool AppCatalog::QueueIcon(const std::pair<std::wstring, int>& key, bool prefetc
         }
         return false;
     }
-    if (auto it = failed_.find(key); it != failed_.end() && (it->second.attempts >= 3 || GetTickCount64() - it->second.time < 2000))
-        return false;
+    if (auto it = failed_.find(key); it != failed_.end()) {
+        const ULONGLONG delay = it->second.attempts >= 3 ? 60000 : 2000;
+        if (GetTickCount64() - it->second.time < delay)
+            return false;
+    }
     requested_.insert(key);
     if (prefetch)
         prefetchJobs_.push_back(key);
@@ -441,20 +505,21 @@ void AppCatalog::SetVisibleIcons(VisibleIconsOwner owner, const std::vector<std:
     PruneIcons();
 }
 
-void AppCatalog::PruneIcons(bool discardStale)
+void AppCatalog::PruneIcons(const CatalogSnapshot* previous)
 {
     auto protectedIcon = [&](const auto& key) {
         return visibleIcons_[0].contains(key) || visibleIcons_[1].contains(key);
     };
-    if (discardStale) {
+    if (previous) {
         std::erase_if(prefetchJobs_, [&](const auto& key) {
-            if (liveIds_.contains(key.first) || startIds_.contains(key.first) || protectedIcon(key))
+            if (snapshot_->ContainsIcon(key.first) || startIds_.contains(key.first) || protectedIcon(key))
                 return false;
             requested_.erase(key);
             return true;
         });
         std::erase_if(icons_, [&](const auto& entry) {
-            if (liveIds_.contains(entry.first.first) || startIds_.contains(entry.first.first) || protectedIcon(entry.first))
+            const auto& id = entry.first.first;
+            if (!snapshot_->IconChanged(*previous, id) && (snapshot_->ContainsIcon(id) || startIds_.contains(id) || protectedIcon(entry.first)))
                 return false;
             iconBytes_ -= entry.second.image.bgra.size();
             return true;
@@ -531,14 +596,23 @@ void AppCatalog::RunRefresh(bool forceLayout)
 {
     const bool appsChanged = TakeAppsChanged();
     const bool layoutChanged = RefreshStartLayout(forceLayout);
+    const auto previous = Snapshot();
+    // 用户固定的快捷方式可能位于开始菜单的监视目录之外。文件属性只在后台读取。
+    std::vector<std::wstring> shortcuts;
+    {
+        std::lock_guard g(mutex_);
+        for (const auto& id : startIds_)
+            if (IsPath(id) && IsLink(id))
+                shortcuts.push_back(id);
+    }
     // Nothing installed, removed or pinned since the last time: the lists stand. A forced read
     // (syncing from Windows) is answered all the same, the start menu waits for it.
-    if (!appsChanged && !layoutChanged && !forceLayout)
+    if (!appsChanged && !layoutChanged && !forceLayout && !previous->ShortcutsChanged(shortcuts))
         return;
-    const auto previous = Snapshot();
     auto next = std::make_shared<CatalogSnapshot>();
     if (appsChanged) {
         const ULONGLONG t0 = GetTickCount64();
+        next->appsRevision = previous->appsRevision + 1;
         next->apps = Enumerate();
         StampInstalled(next->apps);
         next->search.reserve(next->apps.size());
@@ -558,20 +632,12 @@ void AppCatalog::RunRefresh(bool forceLayout)
     next->loaded = true;
     // 消息到达前可能已经发生下一次普通刷新，保留最近一次手动同步的结果。
     next->syncSucceeded = forceLayout ? layoutChanged : previous->syncSucceeded;
-    std::set<std::wstring> live;
-    for (const auto& app : next->apps)
-        live.insert(app.id);
-    for (const auto& app : next->pins)
-        live.insert(app.id);
-    for (const auto& folder : next->folders)
-        for (const auto& app : folder.apps)
-            live.insert(app.id);
+    next->IndexIcons(shortcuts);
     {
         std::lock_guard g(mutex_);
         snapshot_ = std::move(next);
-        liveIds_.swap(live);
-        failed_.clear(); // catalogue changes allow another bounded attempt
-        PruneIcons(true);
+        std::erase_if(failed_, [&](const auto& entry) { return snapshot_->IconChanged(*previous, entry.first.first); });
+        PruneIcons(previous.get());
         QueuePrefetch();
     }
     PostMessageW(notify_, msg_, 0, forceLayout ? 1 : 0);
