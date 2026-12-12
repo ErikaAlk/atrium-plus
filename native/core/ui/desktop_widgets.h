@@ -39,6 +39,30 @@ struct WidgetPlacement {
 };
 
 std::optional<std::vector<WidgetPlacement>> ReadWidgetLayout(const std::wstring& path);
+std::optional<std::vector<WidgetPlacement>> ParseWidgetLayout(const std::wstring& text);
+
+enum class WidgetAddResult { Disabled, Added, NoRoom, Unreadable, SaveFailed };
+
+// 草稿与窗口分开保存。关闭小组件时可以释放全部窗口和图像。
+class WidgetLayoutStore {
+public:
+    explicit WidgetLayoutStore(std::wstring path) : path_(std::move(path)), draftPath_(path_ + L".pending") {}
+    std::optional<std::vector<WidgetPlacement>> Load();
+    [[nodiscard]] bool Save(std::wstring layout);
+    [[nodiscard]] bool SaveAddition(const std::wstring& layout);
+    [[nodiscard]] bool Retry();
+    bool Pending() const { return !pending_.empty(); }
+    bool Durable() const { return durable_; }
+    const std::wstring& Path() const { return path_; }
+    const std::wstring& DraftPath() const { return draftPath_; }
+
+private:
+    bool ReadDraft(const std::wstring& content);
+    bool WriteDraft();
+    const std::wstring path_, draftPath_;
+    std::wstring original_, pending_, draft_;
+    bool loaded_ = false, durable_ = false;
+};
 
 // The monitor and its DPI are sampled together, once per layout or gesture step.
 struct WidgetGrid {
@@ -91,6 +115,7 @@ public:
     DesktopWidgets& operator=(const DesktopWidgets&) = delete;
 
     void SetEnabled(bool on);
+    void PrepareForExit();
     void SetStatus(const SystemStatus& status);
     void SetOnRight(bool onRight)
     {
@@ -111,8 +136,7 @@ public:
     void SetMaterial(WidgetMaterial material);
     // A language change: the weather's labels are fetched, so fetch them again and repaint.
     void ReloadLanguage();
-    // Adds a widget in the first free place; false when there is no room.
-    bool Add(WidgetKind kind, WidgetSize size);
+    WidgetAddResult Add(WidgetKind kind, WidgetSize size);
     void OnShellRestart();
     static bool ParseNames(const std::wstring& kind, const std::wstring& size, WidgetKind& outKind, WidgetSize& outSize);
 
@@ -122,6 +146,9 @@ public:
     GlassMenu* menu = nullptr;           // a widget's menu (main's)
 
 private:
+    static constexpr UINT kSaveFailed = WM_APP + 7;
+    static constexpr UINT_PTR kSaveTimer = 6;
+    static constexpr UINT kSaveMs = 800;
     struct Widget : WidgetPlacement {
         int downCol = 0;
         std::unique_ptr<Surface> surface;
@@ -138,11 +165,16 @@ private:
     };
     static void CALLBACK OnWinEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
     static LRESULT CALLBACK HostProc(HWND, UINT, WPARAM, LPARAM);
+    void OnTimer(UINT_PTR timer);
     void Build(const WidgetGrid& grid);
     void UpdateSources();
     void Clear();
     bool Load();
-    void Save() const;
+    std::wstring Serialize(const WidgetPlacement* addition = nullptr) const;
+    void Save();
+    void RetrySave();
+    void ReportSaveFailure();
+    void PromptRetry(bool exiting);
     void SaveSoon(); // while typing
     void Create(WidgetPlacement item) { widgets_.push_back(std::make_unique<Widget>(Widget{std::move(item)})); }
     bool Has(const Widget* w) const
@@ -210,6 +242,8 @@ private:
     HWINEVENTHOOK hook_ = nullptr, minHook_ = nullptr, showHook_ = nullptr, uncloakHook_ = nullptr;
     bool enabled_ = false;
     bool layoutLoaded_ = false;
+    WidgetLayoutStore layout_;
+    bool saveScheduled_ = false, saveNotice_ = false, prompting_ = false, exiting_ = false;
     bool onRight_ = false;
     BarEdge barEdge_ = BarEdge::Bottom;
     HMONITOR monitor_ = nullptr;

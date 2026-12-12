@@ -131,6 +131,7 @@ add_library(atrium_core_lib STATIC
     ui/window_peek.cpp
     ui/window_preview.cpp
     ui/widget_faces.cpp
+    ui/widget_layout.cpp
     shell/notification_listener.cpp
     shell/usb_volume.cpp
     render/bar_painter.cpp

@@ -137,8 +137,17 @@ public sealed partial class MainWindow
             if (_updatesClosed || !CurrentSettings.Widgets) return;
             string? error = await _client.AddWidgetAsync(c.Kind, c.Size);
             if (_updatesClosed || !CurrentSettings.Widgets) return;
-            WidgetHint.Text = error == null ? Loc.F("Added “{0}” to the desktop.", c.Name)
-                : error.Contains("room") ? Loc.T("No room on the desktop: remove or shrink a widget first.") : Loc.F("Not added: {0}", error);
+            WidgetHint.Text = error switch
+            {
+                null => Loc.F("Added “{0}” to the desktop.", c.Name),
+                "widgets disabled" => Loc.T("Turn on Desktop widgets first."),
+                "no room for another widget" => Loc.T("No room on the desktop: remove or shrink a widget first."),
+                "widget layout unreadable" =>
+                    Loc.T("Could not read the widget layout. The original file was kept. Check the file, then turn Desktop Widgets off and on again."),
+                "widget layout not saved" => Loc.T("The widget was not added. Check the layout file and its write permissions, then try again."),
+                "widget unavailable" => Loc.T("The core did not reply in time or the connection closed; the result is not confirmed. Please reconnect."),
+                _ => Loc.F("Not added: {0}", error),
+            };
             WidgetHint.Visibility = Visibility.Visible;
         };
         return button;

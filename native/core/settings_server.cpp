@@ -387,15 +387,23 @@ std::string SettingsServer::Handle(const std::string& request)
     if (op == L"add-widget") {
         // Not a settings change (no txn_: the UI thread may be waiting for it in Modify).
         if (!host_)
-            return Reply(L"error", L"no room for another widget");
+            return Reply(L"error", L"widget unavailable");
         std::wstring kind(o.GetNamedString(L"kind", L"")), size(o.GetNamedString(L"size", L"small"));
         WidgetKind widgetKind;
         WidgetSize widgetSize;
         if (!DesktopWidgets::ParseNames(kind, size, widgetKind, widgetSize))
             return Reply(L"error", L"unknown widget kind");
         DWORD_PTR added = 0;
-        SendMessageTimeoutW(host_, WM_ATRIUM_ADD_WIDGET, WPARAM(widgetKind), LPARAM(widgetSize), SMTO_ABORTIFHUNG, 3000, &added);
-        return added ? Reply(L"ok") : Reply(L"error", L"no room for another widget");
+        if (!SendMessageTimeoutW(host_, WM_ATRIUM_ADD_WIDGET, WPARAM(widgetKind), LPARAM(widgetSize), SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 3000, &added))
+            return Reply(L"error", L"widget unavailable");
+        switch (WidgetAddResult(added)) {
+        case WidgetAddResult::Added: return Reply(L"ok");
+        case WidgetAddResult::Disabled: return Reply(L"error", L"widgets disabled");
+        case WidgetAddResult::NoRoom: return Reply(L"error", L"no room for another widget");
+        case WidgetAddResult::Unreadable: return Reply(L"error", L"widget layout unreadable");
+        case WidgetAddResult::SaveFailed: return Reply(L"error", L"widget layout not saved");
+        default: return Reply(L"error", L"widget unavailable");
+        }
     }
 
     std::lock_guard t(txn_);

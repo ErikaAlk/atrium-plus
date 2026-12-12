@@ -33,8 +33,8 @@ namespace {
 
 constexpr float kGrip = 30; // DIP: the corner that resizes a widget when dragged
 constexpr double kGlideMs = 240;
-constexpr UINT_PTR kTickTimer = 1, kGlideTimer = 3, kSafetyTimer = 4, kCaretTimer = 5, kSaveTimer = 6;
-constexpr UINT kCaretMs = 530, kSaveMs = 800;
+constexpr UINT_PTR kTickTimer = 1, kGlideTimer = 3, kSafetyTimer = 4, kCaretTimer = 5;
+constexpr UINT kCaretMs = 530;
 constexpr ULONGLONG kPhotoMs = 10 * 60 * 1000; // a new photo every ten minutes
 constexpr size_t kMaxNoteText = 8192, kMaxReminderText = 512;
 constexpr const wchar_t* kHostClass = L"AtriumWidgetsHost";
@@ -201,6 +201,7 @@ DesktopWidgets::DesktopWidgets(HINSTANCE instance)
         // A hidden top-level window: timers, display changes, the menu's owner.
           return CreateWindowExW(WS_EX_TOOLWINDOW, kHostClass, L"Atrium Widgets", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
       }()),
+      layout_(LayoutPath()),
       network_(std::make_unique<NetworkMonitor>())
 {
     g_widgets = this;
@@ -233,7 +234,7 @@ void DesktopWidgets::ReloadLanguage()
 
 DesktopWidgets::~DesktopWidgets()
 {
-    SetEnabled(false);
+    PrepareForExit();
     weather_.reset();
     bluetooth_.reset();
     {
@@ -251,7 +252,7 @@ DesktopWidgets::~DesktopWidgets()
 
 void DesktopWidgets::SetEnabled(bool on)
 {
-    if (on == enabled_)
+    if (on == enabled_ || (on && exiting_))
         return;
     enabled_ = on;
     if (on) {
@@ -276,10 +277,9 @@ void DesktopWidgets::SetEnabled(bool on)
         KillTimer(host_, kSafetyTimer);
         KillTimer(host_, kGlideTimer);
         KillTimer(host_, kCaretTimer);
-        if (KillTimer(host_, kSaveTimer))
-            Save(); // typing not saved yet
-        Clear();
+        RetrySave();
         layoutLoaded_ = false;
+        Clear();
         UpdateSources();
         Log(L"widgets: off");
     }
@@ -413,15 +413,15 @@ static bool ReadPlacement(const json::JsonObject& entry, WidgetPlacement& w)
     return true;
 }
 
-std::optional<std::vector<WidgetPlacement>> ReadWidgetLayout(const std::wstring& path)
+std::optional<std::vector<WidgetPlacement>> ParseWidgetLayout(const std::wstring& text)
 {
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND)
+    if (text.empty())
         return std::vector<WidgetPlacement>{{WidgetKind::Clock, WidgetSize::Small, 0, 0},
                                             {WidgetKind::Battery, WidgetSize::Small, 1, 0},
                                             {WidgetKind::Calendar, WidgetSize::Medium, 0, 1},
                                             {WidgetKind::Clock, WidgetSize::Medium, 0, 2}};
     json::JsonObject root{nullptr};
-    if (!json::JsonObject::TryParse(ReadTextFile(path), root) || root.Size() != 1 || !root.HasKey(L"widgets") ||
+    if (!json::JsonObject::TryParse(text, root) || root.Size() != 1 || !root.HasKey(L"widgets") ||
         root.GetNamedValue(L"widgets").ValueType() != json::JsonValueType::Array)
         return std::nullopt;
     std::vector<WidgetPlacement> items;
@@ -432,29 +432,8 @@ std::optional<std::vector<WidgetPlacement>> ReadWidgetLayout(const std::wstring&
     return items;
 }
 
-bool DesktopWidgets::Load()
+std::wstring DesktopWidgets::Serialize(const WidgetPlacement* addition) const
 {
-    auto layout = ReadWidgetLayout(LayoutPath());
-    if (!layout)
-        return false;
-    const auto grid = Grid();
-    unplaced_.clear();
-    for (auto& item : *layout) {
-        auto& [kind, size, col, row, content] = item;
-        if (Fits(grid, col, row, size, nullptr) || FreeCellNear(grid, float(col), float(row), size, nullptr, col, row))
-            Create(std::move(item));
-        else
-            unplaced_.push_back(std::move(item));
-    }
-    layoutLoaded_ = true;
-    Build(grid);
-    return true;
-}
-
-void DesktopWidgets::Save() const
-{
-    if (!layoutLoaded_)
-        return;
     json::JsonArray list;
     auto append = [&](const WidgetPlacement* w) {
         json::JsonObject e;
@@ -489,15 +468,14 @@ void DesktopWidgets::Save() const
     };
     for (const auto& w : widgets_)
         append(w.get());
+    if (addition)
+        append(addition);
     for (const auto& w : unplaced_)
         append(&w);
     json::JsonObject o;
     o.SetNamedValue(L"widgets", list);
-    if (!WriteTextFile(LayoutPath(), std::wstring(o.Stringify())))
-        Log(L"widgets: could not save the layout");
+    return std::wstring(o.Stringify());
 }
-
-void DesktopWidgets::SaveSoon() { SetTimer(host_, kSaveTimer, kSaveMs, nullptr); }
 
 void DesktopWidgets::Build(const WidgetGrid& grid)
 {
@@ -575,23 +553,27 @@ void DesktopWidgets::Glide()
         KillTimer(host_, kGlideTimer);
 }
 
-bool DesktopWidgets::Add(WidgetKind kind, WidgetSize size)
+WidgetAddResult DesktopWidgets::Add(WidgetKind kind, WidgetSize size)
 {
     if (!layoutLoaded_)
-        return false;
+        return WidgetAddResult::Unreadable;
     if (!WidgetSupports(kind, size))
         size = WidgetSize::Small;
     int c = 0, r = 0;
     const auto grid = Grid();
     if (!FreeCellNear(grid, 0, 0, size, nullptr, c, r)) {
         Log(L"widgets: no room for another");
-        return false;
+        return WidgetAddResult::NoRoom;
     }
-    Create({kind, size, c, r});
+    WidgetPlacement added{kind, size, c, r};
+    if (saveScheduled_)
+        Save();
+    if (!layout_.SaveAddition(Serialize(&added)))
+        return WidgetAddResult::SaveFailed;
+    Create(std::move(added));
     Build(grid);
-    Save();
     Log(L"widgets: added %s %s at %d,%d", NameOf(kind), SizeName(size), c, r);
-    return true;
+    return WidgetAddResult::Added;
 }
 
 bool DesktopWidgets::ParseNames(const std::wstring& kind, const std::wstring& size, WidgetKind& outKind, WidgetSize& outSize)
@@ -749,23 +731,26 @@ void DesktopWidgets::OnDisplayChanged()
     PlaceAll(false);
 }
 
+void DesktopWidgets::OnTimer(UINT_PTR timer)
+{
+    if (timer == kTickTimer)
+        Tick();
+    else if (timer == kSafetyTimer)
+        Restack();
+    else if (timer == kGlideTimer)
+        Glide();
+    else if (timer == kSaveTimer && saveScheduled_)
+        Save();
+    else if (timer == kCaretTimer)
+        BlinkCaret();
+}
+
 LRESULT CALLBACK DesktopWidgets::HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     auto* self = reinterpret_cast<DesktopWidgets*>(GetWindowLongPtrW(h, GWLP_USERDATA));
     if (self) {
         switch (m) {
-        case WM_TIMER:
-            if (w == kTickTimer)
-                self->Tick();
-            else if (w == kSafetyTimer)
-                self->Restack();
-            else if (w == kGlideTimer)
-                self->Glide();
-            else if (w == kSaveTimer && KillTimer(h, kSaveTimer))
-                self->Save();
-            else if (w == kCaretTimer)
-                self->BlinkCaret();
-            return 0;
+        case WM_TIMER: self->OnTimer(w); return 0;
         case WM_WIDGET_RESTACK:
             if (self->restackPosted_)
                 self->Restack();
@@ -780,11 +765,16 @@ LRESULT CALLBACK DesktopWidgets::HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
             if (auto* gone = reinterpret_cast<Widget*>(l); self->Has(gone))
                 self->RemoveNow(*gone);
             return 0;
+        case kSaveFailed: self->PromptRetry(false); return 0;
+        case WM_ENDSESSION:
+            if (w)
+                self->PrepareForExit();
+            return 0;
         case WM_WIDGET_INVALID_LAYOUT: {
             const std::wstring text =
                 Tr(L"Could not read the widget layout. The original file was kept. Check the file, then turn Desktop Widgets off and on again.");
             if (self->enabled_ && !self->layoutLoaded_)
-                MessageBoxW(h, (text + L"\n\n" + LayoutPath()).c_str(), L"Atrium Plus", MB_ICONWARNING);
+                MessageBoxW(h, (text + L"\n\n" + self->layout_.Path() + L"\n" + self->layout_.DraftPath()).c_str(), L"Atrium Plus", MB_ICONWARNING);
             return 0;
         }
         case WM_WIDGET_PHOTO: {
@@ -1268,8 +1258,8 @@ void DesktopWidgets::EndEdit(Widget& w)
     if (w.kind == WidgetKind::Reminders && c.item >= 0 && c.item < int(c.items.size()) && c.items[size_t(c.item)].text.empty())
         c.items.erase(c.items.begin() + c.item); // nothing was typed
     c.item = -1;
-    KillTimer(host_, kSaveTimer);
-    Save();
+    if (layoutLoaded_)
+        RetrySave();
     if (w.surface)
         w.surface->Invalidate();
     RequestRestack();

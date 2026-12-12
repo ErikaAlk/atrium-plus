@@ -1115,10 +1115,9 @@ LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
             return 0;
         break;
     case WM_ATRIUM_ADD_WIDGET:
-        return w <= WPARAM(WidgetKind::Network) && l >= 0 && l <= LPARAM(WidgetSize::Large) && g_app.widgetsOn &&
-                       g_app.widgets->Add(WidgetKind(w), WidgetSize(l)) ?
-                   1 :
-                   0;
+        if (w > WPARAM(WidgetKind::Network) || l < 0 || l > LPARAM(WidgetSize::Large) || !g_app.widgetsOn || !g_app.widgets)
+            return LRESULT(WidgetAddResult::Disabled);
+        return LRESULT(g_app.widgets->Add(WidgetKind(w), WidgetSize(l)));
     case WM_ATRIUM_SETTINGS: ApplySettings(g_app.server->Current()); return 0;
     case WM_ATRIUM_SERVER_READY: TrySignalReadyEvent(h); return 0;
     case WM_DISPLAYCHANGE:
@@ -1314,6 +1313,7 @@ void InitializeSubsystems(HINSTANCE instance, SettingsDocument& initial)
 void ShutdownApp(HANDLE mutex, std::thread& startupThread)
 {
     g_app.displaysReady = false;
+    g_app.widgets->PrepareForExit();
     if (g_app.chrome)
         g_app.chrome->RestoreForExit();
     g_app.stage->RestoreAll();

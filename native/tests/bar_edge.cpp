@@ -51,6 +51,58 @@ void CheckWidgetGrid()
             }
 }
 
+void CheckWidgetRetry(const std::wstring& path)
+{
+    const std::wstring original = ReadTextFile(path);
+    const std::wstring edited = LR"({"widgets":[{"kind":"notes","text":"失焦后的便签"}]})";
+    const std::wstring latest = LR"({"widgets":[{"kind":"notes","text":"再次修改"}]})";
+    const std::wstring added = LR"({"widgets":[{"kind":"notes","text":"再次修改"},{"kind":"battery"}]})";
+    WidgetLayoutStore restored(path);
+    Require(GetFileAttributesW(restored.DraftPath().c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND, "draft already exists");
+    {
+        WidgetLayoutStore first(path);
+        Require(first.Load().has_value(), "load before taking the read lock");
+        winrt::file_handle hold(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        Require(hold && !WriteTextFile(path, edited), "a read lock rejects atomic replacement");
+        Require(!first.SaveAddition(added) && !first.Pending(), "a rejected addition cannot appear later");
+        Require(!first.Save(edited) && first.Pending() && first.Durable(), "keep failed edits on disk");
+        Require(!first.Save(latest) && !first.SaveAddition(added), "editing a draft retains the latest note without the failed addition");
+        Require(ReadTextFile(path) == original, "a failed replacement leaves the previous layout on disk");
+        auto reopened = restored.Load();
+        Require(reopened && reopened->size() == 1 && reopened->front().content.text == L"再次修改", "restore the latest note after reopening");
+        Require(!restored.Retry() && restored.Durable(), "recovery still respects the lock");
+    }
+    Require(restored.Retry() && !restored.Pending() && ReadTextFile(path) == latest, "retry after unlocking");
+    Require(GetFileAttributesW(restored.DraftPath().c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND, "draft was retired");
+    Require(restored.SaveAddition(added) && ReadTextFile(path) == added, "only successful additions reach disk");
+}
+
+void CheckWidgetConflicts(const std::wstring& path)
+{
+    WidgetLayoutStore store(path);
+    Require(store.Load().has_value(), "load before external changes");
+    const std::wstring original = ReadTextFile(path);
+    const std::wstring edited = LR"({"widgets":[{"kind":"notes","text":"未保存"}]})";
+    const std::wstring external = LR"({"widgets":[{"kind":"notes","text":"外部修改"}]})";
+    Require(WriteTextFile(path, external) && !store.Save(edited) && store.Durable(), "an external change prevents replacement");
+    Require(!WidgetLayoutStore(path).Load() && !store.Retry() && ReadTextFile(path) == external, "reopening cannot overwrite newer data");
+    Require(WriteTextFile(path, original) && store.Retry() && ReadTextFile(path) == edited, "resolve the conflict and retry");
+    Require(WriteTextFile(store.DraftPath(), external), "create a file outside the draft format");
+    Require(!WidgetLayoutStore(path).Load() && !store.Save(original) && !store.Durable(), "an unrelated draft name must be protected");
+    Require(ReadTextFile(store.DraftPath()) == external && ReadTextFile(path) == edited, "both files are untouched");
+    auto memory = store.Load();
+    Require(memory && memory->size() == 2, "turning widgets off and on retains edits even when a draft cannot be written");
+    Require(DeleteFileW(store.DraftPath().c_str()) && store.Retry() && ReadTextFile(path) == original, "retry from memory after resolving the conflict");
+    {
+        constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        winrt::file_handle writer(CreateFileW(path.c_str(), GENERIC_WRITE, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        Require(writer && !store.Save(edited) && store.Durable(), "do not replace a file held by another writer");
+        Require(WriteTextFile(store.DraftPath(), external) && !store.Retry() && !store.Durable(), "do not retire another writer's draft");
+        Require(ReadTextFile(store.DraftPath()) == external && ReadTextFile(path) == original, "external edits stay intact");
+    }
+    Require(DeleteFileW(store.DraftPath().c_str()) && store.Retry() && ReadTextFile(path) == edited, "recreate a missing draft during retry");
+}
+
 void CheckWidgetFiles()
 {
     const std::wstring path = L"bar_edge_widgets_" + std::to_wstring(GetCurrentProcessId()) + L".json";
@@ -81,7 +133,8 @@ void CheckWidgetFiles()
     };
     for (const auto& text : invalid) {
         Require(WriteTextFile(path, text), "could not write the widget input");
-        Require(!ReadWidgetLayout(path) && ReadTextFile(path) == text, "reject malformed layouts without changing the original");
+        WidgetLayoutStore store(path);
+        Require(!store.Load() && !store.SaveAddition(LR"({"widgets":[{"kind":"clock"}]})") && ReadTextFile(path) == text, "protect malformed layouts");
     }
     Require(WriteTextFile(path, LR"({"widgets":[{"kind":"notes","text":"便签","col":2147483647},{"kind":"reminders","items":[{"text":"提醒","done":true}]}]})"),
             "could not write the valid layout");
@@ -93,6 +146,8 @@ void CheckWidgetFiles()
     Require(saved && saved->size() == 2 && saved->front().col == INT_MAX && saved->front().content.text == L"便签", "preserve out-of-view notes");
     const auto& items = saved->back().content.items;
     Require(items.size() == 1 && items.front().text == L"提醒" && items.front().done, "preserve reminder text and state");
+    CheckWidgetRetry(path);
+    CheckWidgetConflicts(path);
     Require(DeleteFileW(path.c_str()) != FALSE, "could not remove the widget test input");
 }
 
