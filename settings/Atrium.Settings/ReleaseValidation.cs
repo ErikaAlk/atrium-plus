@@ -115,22 +115,15 @@ internal static class ReleaseValidation
             try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(2)); }
             catch (AbandonedMutexException) { acquired = true; }
             if (!acquired || !File.Exists(resultPath)) return null;
-            try
+            return ReadStateOrDiscardInvalid(resultPath, path =>
             {
-                using var result = JsonDocument.Parse(File.ReadAllText(resultPath));
+                using var result = JsonDocument.Parse(File.ReadAllText(path));
                 string? error = result.RootElement.TryGetProperty("error", out var prop) && prop.ValueKind == JsonValueKind.String
                     ? prop.GetString()
                     : null;
-                File.Delete(resultPath);
+                File.Delete(path);
                 return string.IsNullOrEmpty(error) ? null : error;
-            }
-            catch (Exception error) when (error is JsonException or FormatException or InvalidOperationException)
-            {
-                logError?.Invoke(error);
-                try { if (File.Exists(resultPath)) File.Delete(resultPath); }
-                catch (IOException cleanup) { logError?.Invoke(cleanup); }
-                return null;
-            }
+            }, logError);
         }
         finally
         {
@@ -138,10 +131,21 @@ internal static class ReleaseValidation
         }
     }
 
+    internal static T? ReadStateOrDiscardInvalid<T>(string path, Func<string, T?> read, Action<Exception>? logError) where T : class
+    {
+        try { return read(path); }
+        catch (Exception error) when (error is JsonException or FormatException or InvalidOperationException)
+        {
+            logError?.Invoke(error);
+            File.Delete(path);
+            return null;
+        }
+    }
+
     internal static T? TryRecoverPrepared<T>(
         Func<T?> readPrepared,
         string statePath,
-        string workDirectory,
+        string? workDirectory,
         Action<Exception>? logError = null) where T : class
     {
         try

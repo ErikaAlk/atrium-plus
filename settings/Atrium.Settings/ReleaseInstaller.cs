@@ -3,8 +3,27 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace Atrium.Settings;
+
+internal static class ProcessImage
+{
+    [DllImport("kernel32.dll")] private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, [Out] char[] buffer, ref uint size);
+
+    internal static bool Matches(uint pid, string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        using var process = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
+        if (process.IsInvalid) return false;
+        char[] buffer = new char[path.Length + 1];
+        uint size = (uint)buffer.Length;
+        return QueryFullProcessImageName(process, 0, buffer, ref size)
+            && buffer.AsSpan(0, (int)size).Equals(path.AsSpan(), StringComparison.OrdinalIgnoreCase);
+    }
+}
 
 // BITS owns downloads; its completion starts this executable in headless mode
 // to validate/stage the package. Only the user's restart action replaces the app.
@@ -17,9 +36,10 @@ internal static class ReleaseInstaller
         Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(InstallDirectory.ToUpperInvariant())))[..16]);
     private static string StatePath => Path.Combine(CacheDirectory, "ready.json");
     private static string DownloadPath => Path.Combine(CacheDirectory, "download.json");
-    private static string WorkDirectory => Path.Combine(CacheDirectory, "package-background");
+    private static string WorkDirectory(Download download) => Path.Combine(CacheDirectory,
+        download.Isolated ? $"transfer-{download.Job:N}" : "package-background");
     internal static string ResultPath => Path.Combine(CacheDirectory, "result.json");
-    private sealed record Download(ReleaseInfo Release, Guid Job, string? Error = null);
+    private sealed record Download(ReleaseInfo Release, Guid Job, string? Error = null, bool Isolated = false);
     internal sealed record TransferStatus(Version Version, string Text, bool CanRetry = false);
 
     internal static Prepared? ReadPrepared(Version current) =>
@@ -34,20 +54,20 @@ internal static class ReleaseInstaller
         var ready = ReadJson<Prepared>(statePath);
         if (ready == null || !Version.TryParse(ready.Version, out var version) || version <= current) return null;
         string cacheRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(cacheDirectory)) + Path.DirectorySeparatorChar;
-        if (!Path.GetFullPath(ready.Directory).StartsWith(cacheRoot, StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(ready.Directory) || !Path.GetFullPath(ready.Directory).StartsWith(cacheRoot, StringComparison.OrdinalIgnoreCase))
             throw new IOException(Loc.T("The update cache path is invalid. Download again."));
         ValidatePackage(ready.Directory, version, versionReader);
         return ready;
     }
 
     internal static Prepared? ReadPreparedRecovering(Version current) =>
-        ReadPreparedRecovering(current, CacheDirectory, StatePath, WorkDirectory, App.LogCrash);
+        ReadPreparedRecovering(current, CacheDirectory, StatePath, null, App.LogCrash);
 
     internal static Prepared? ReadPreparedRecovering(
         Version current,
         string cacheDirectory,
         string statePath,
-        string workDirectory,
+        string? workDirectory,
         Action<Exception>? logError = null,
         Func<string, Version>? versionReader = null) =>
         ReleaseValidation.TryRecoverPrepared(
@@ -56,10 +76,11 @@ internal static class ReleaseInstaller
     internal static string? ReadFailure() =>
         ReleaseValidation.ReadFailureWithLock(ResultPath, @"Local\Atrium.Update." + Path.GetFileName(CacheDirectory), App.LogCrash);
 
-    internal static Process StartBackgroundDownload(ReleaseInfo release)
+    internal static Process StartBackgroundDownload(ReleaseInfo release, bool retry)
     {
         var start = BackgroundStart("--queue-update");
         start.ArgumentList.Add(Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(release))));
+        if (retry) start.ArgumentList.Add("--retry");
         return Process.Start(start) ?? throw new IOException(Loc.T("Could not start the background download. Please try again."));
     }
 
@@ -76,14 +97,14 @@ internal static class ReleaseInstaller
     [SupportedOSPlatform("windows")]
     internal static TransferStatus? ReadTransferStatus()
     {
-        var download = ReadDownload();
+        var download = ReadDownload(DownloadPath);
         if (download == null || download.Release.Version <= CurrentVersion) return null;
         var version = download.Release.Version;
         if (download.Error != null) return new(version, Loc.T("Could not prepare the update. Try again."), true);
         using var job = BitsTransfer.Open(download.Job);
         if (job == null)
         {
-            return File.Exists(Path.Combine(WorkDirectory, "release.zip"))
+            return File.Exists(Path.Combine(WorkDirectory(download), "release.zip"))
             ? new(version, Loc.T("Preparing the update…")) : new(version, Loc.T("The download did not finish. Try again."), true);
         }
 
@@ -97,11 +118,11 @@ internal static class ReleaseInstaller
     }
 
     private static Version CurrentVersion => typeof(ReleaseInstaller).Assembly.GetName().Version!;
-    private static Download? ReadDownload()
+    private static Download? ReadDownload(string path)
     {
-        var download = ReadJson<Download>(DownloadPath);
+        var download = ReadJson<Download>(path);
         if (download != null && (download.Job == Guid.Empty || download.Release is not { Version: not null, Download.IsAbsoluteUri: true }))
-            throw new JsonException(Loc.F("The update state is empty or incomplete: {0}", Path.GetFileName(DownloadPath)));
+            throw new JsonException(Loc.F("The update state is empty or incomplete: {0}", Path.GetFileName(path)));
         return download;
     }
     private static T? ReadJson<T>(string path)
@@ -141,20 +162,31 @@ internal static class ReleaseInstaller
             acquired = true;
             // Read once. Error reporting must not depend on the same corrupt or
             // inaccessible state that brought us into the catch branch.
-            pending = ReadDownload();
+            var ready = ReadPreparedRecovering(CurrentVersion);
             if (args[0] == "--queue-update")
             {
                 var release = JsonSerializer.Deserialize<ReleaseInfo>(Convert.FromBase64String(args[1]))
                     ?? throw new JsonException("Missing release.");
+                if (ready != null && Version.Parse(ready.Version) >= release.Version)
+                {
+                    NotifyReady();
+                    return 0;
+                }
+                pending = args is [_, _, "--retry"]
+                    ? ReleaseValidation.ReadStateOrDiscardInvalid(DownloadPath, ReadDownload, App.LogCrash)
+                    : ReadDownload(DownloadPath);
                 Queue(release, pending);
             }
             else if (args[0] == "--resume-update")
             {
+                if (ready != null) { NotifyReady(); return 0; }
+                pending = ReadDownload(DownloadPath);
                 if (pending != null) Queue(pending.Release, pending);
                 else NotifyReady();
             }
             else
             {
+                pending = ReadDownload(DownloadPath);
                 Finish(pending);
             }
 
@@ -190,9 +222,6 @@ internal static class ReleaseInstaller
     private static void Queue(ReleaseInfo release, Download? pending)
     {
         if (release.Download == null || release.Version <= CurrentVersion) return;
-        if (ReadPreparedRecovering(CurrentVersion) is { } ready &&
-            Version.Parse(ready.Version) >= release.Version)
-        { NotifyReady(); return; }
         if (pending != null && pending.Release.Version > release.Version) release = pending.Release;
         if (release.Download == null) return;
         if (pending != null && pending.Release.Version >= release.Version && pending.Error == null)
@@ -207,21 +236,22 @@ internal static class ReleaseInstaller
                     if (!finish) { existing.Resume(); return; }
                 }
             }
-            if (finish || File.Exists(Path.Combine(WorkDirectory, "release.zip"))) { Finish(pending); return; }
+            if (finish || File.Exists(Path.Combine(WorkDirectory(pending), "release.zip"))) { Finish(pending); return; }
         }
         if (pending != null)
         {
             using var previous = BitsTransfer.Open(pending.Job);
             previous?.Cancel(); // only this install's superseded or failed transfer
+            if (pending.Isolated && Directory.Exists(WorkDirectory(pending))) Directory.Delete(WorkDirectory(pending), true);
         }
-        if (Directory.Exists(WorkDirectory)) Directory.Delete(WorkDirectory, true);
-        File.Delete(StatePath);
-        Directory.CreateDirectory(WorkDirectory);
         using var job = BitsTransfer.Create("Atrium update " + Path.GetFileName(CacheDirectory));
         try
         {
-            SaveJson(DownloadPath, new Download(release, job.Id));
-            job.Add(release.Download, Path.Combine(WorkDirectory, "release.zip"));
+            var transfer = new Download(release, job.Id, Isolated: true);
+            string directory = WorkDirectory(transfer);
+            Directory.CreateDirectory(directory);
+            SaveJson(DownloadPath, transfer);
+            job.Add(release.Download, Path.Combine(directory, "release.zip"));
             job.OnTransferred(Environment.ProcessPath!);
             job.Resume();
         }
@@ -242,7 +272,8 @@ internal static class ReleaseInstaller
                 job.Complete();
             }
         }
-        string zip = Path.Combine(WorkDirectory, "release.zip");
+        string directory = WorkDirectory(pending);
+        string zip = Path.Combine(directory, "release.zip");
         try
         {
             ReleaseValidation.VerifyZipDigest(zip, pending.Release.Digest, LocalizeValidation);
@@ -252,7 +283,7 @@ internal static class ReleaseInstaller
             File.Delete(zip); // a retry downloads it again
             throw;
         }
-        string unpacked = Path.Combine(WorkDirectory, "unpacked");
+        string unpacked = Path.Combine(directory, "unpacked");
         if (Directory.Exists(unpacked)) Directory.Delete(unpacked, true); // an interrupted extraction, not transfer data
         try
         {
@@ -263,11 +294,15 @@ internal static class ReleaseInstaller
             File.Delete(zip); // damaged: a retry downloads it again
             throw;
         }
-        string root = File.Exists(Path.Combine(unpacked, "Atrium.exe")) ? unpacked : Path.Combine(unpacked, "Atrium");
+        bool topLevel = File.Exists(Path.Combine(unpacked, "Atrium.exe"));
+        string root = topLevel ? unpacked : Path.Combine(unpacked, "Atrium");
         ValidatePackage(root, pending.Release.Version);
-        SaveJson(StatePath, new Prepared(pending.Release.Tag, pending.Release.Version.ToString(), root));
+        string prepared = Path.Combine(CacheDirectory, $"package-{Guid.NewGuid():N}");
+        Directory.Move(unpacked, prepared);
+        SaveJson(StatePath, new Prepared(pending.Release.Tag, pending.Release.Version.ToString(), topLevel ? prepared : Path.Combine(prepared, "Atrium")));
         File.Delete(DownloadPath);
         File.Delete(zip);
+        if (pending.Isolated) Directory.Delete(directory);
         NotifyReady();
     }
 
@@ -278,14 +313,8 @@ internal static class ReleaseInstaller
     {
         IntPtr host = FindWindow("AtriumCoreHost", null);
         if (host == IntPtr.Zero || GetWindowThreadProcessId(host, out uint pid) == 0) return;
-        try
-        {
-            using var core = Process.GetProcessById((int)pid);
-            if (string.Equals(core.MainModule?.FileName, CoreClient.CoreExe(), StringComparison.OrdinalIgnoreCase))
-                PostMessage(host, 0x8000 + 11, UIntPtr.Zero, IntPtr.Zero);
-        }
-        catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
-        { /* The core may have exited; it reads ready.json on its next startup. */ }
+        if (ProcessImage.Matches(pid, CoreClient.CoreExe()))
+            PostMessage(host, 0x8000 + 11, UIntPtr.Zero, IntPtr.Zero);
     }
 
     private static void ValidatePackage(string directory, Version expected, Func<string, Version>? versionReader = null) =>
@@ -301,6 +330,13 @@ internal static class ReleaseInstaller
 
     internal static void Restart(Prepared ready, bool startCore)
     {
+        string finder = Path.Combine(InstallDirectory, "Finder", "AtriumFinder.exe");
+        bool finderRunning = false;
+        foreach (var process in Process.GetProcessesByName("AtriumFinder"))
+        {
+            using (process) finderRunning |= ProcessImage.Matches((uint)process.Id, finder);
+        }
+        if (finderRunning) throw new IOException(Loc.T("Close Finder before installing the update."));
         ValidatePackage(ready.Directory, Version.Parse(ready.Version));
         // Copy the helper out of the install directory before replacing that directory.
         string script = Path.Combine(CacheDirectory, "Update.ps1");
@@ -311,6 +347,7 @@ internal static class ReleaseInstaller
         var start = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
             "WindowsPowerShell", "v1.0", "powershell.exe"))
         { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = CacheDirectory };
+        start.Environment["ATRIUM_EXPECTED_UPDATE_VERSION"] = ready.Version;
         foreach (string arg in new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
             "-InstallDirectory", InstallDirectory, "-PackageDirectory", ready.Directory, "-StatePath", StatePath,
             "-WaitForProcessId", Environment.ProcessId.ToString(), "-StartCore", startCore ? "1" : "0" })

@@ -16,7 +16,13 @@ function Populate-App([string]$Dir, [hashtable]$Mode) {
     Set-Content -LiteralPath (Join-Path $Dir 'mode.txt') -Value $lines -Encoding ASCII
     Set-Content -LiteralPath (Join-Path $sDir 'mode.txt') -Value $lines -Encoding ASCII
 }
-function Write-TestManifest([string]$Dir, [string]$Version = '2.8.0') { Write-SharedPackageManifest $Dir $Version }
+function Write-TestManifest([string]$Dir, [string]$Version = '2.8.0') {
+    Write-SharedPackageManifest $Dir $Version
+    if ((Split-Path -Leaf $Dir) -eq 'package-background') {
+        $statePath = Join-Path (Split-Path -Parent $Dir) 'ready.json'
+        @{ Directory = $Dir; Version = $Version } | ConvertTo-Json | Set-Content -LiteralPath $statePath -Encoding UTF8
+    }
+}
 function Wait-Log([string]$LogPath, [string]$Pattern) {
     $until = [DateTime]::UtcNow.AddSeconds(5)
     while ([DateTime]::UtcNow -lt $until) {

@@ -13,10 +13,6 @@ public partial class App : Application
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint message, UIntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint process);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int MessageBox(IntPtr hwnd, string text, string title, uint type);
-    [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
-    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, char[] buffer, ref uint size);
     internal const string WindowProp = "Atrium.Settings.Window";
     internal const uint OpenPageMessage = 0x8000 + 31;
     internal const uint CloseForUninstallMessage = 0x8000 + 32;
@@ -67,7 +63,7 @@ public partial class App : Application
             if (other != IntPtr.Zero)
             {
                 _ = GetWindowThreadProcessId(other, out uint pid);
-                bool same = string.Equals(ProcessPath(pid), Environment.ProcessPath, StringComparison.OrdinalIgnoreCase);
+                bool same = ProcessImage.Matches(pid, Environment.ProcessPath);
                 if (!same)
                 {
                     _ = MessageBox(IntPtr.Zero,
@@ -159,19 +155,6 @@ public partial class App : Application
             return false;
         }, IntPtr.Zero);
         return found;
-    }
-
-    private static string? ProcessPath(uint pid)
-    {
-        nint process = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
-        if (process == IntPtr.Zero) return null;
-        try
-        {
-            char[] buffer = new char[1024];
-            uint size = (uint)buffer.Length;
-            return QueryFullProcessImageName(process, 0, buffer, ref size) ? new string(buffer, 0, (int)size) : null;
-        }
-        finally { CloseHandle(process); }
     }
 
     internal static void SignalStartupReady(bool coreReady)

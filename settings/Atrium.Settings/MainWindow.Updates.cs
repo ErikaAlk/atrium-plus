@@ -42,8 +42,11 @@ public sealed partial class MainWindow
         _downloadRefreshBusy = true;
         try
         {
-            var state = await Task.Run(() => (Transfer: ReleaseInstaller.ReadTransferStatus(),
-                Ready: ReleaseInstaller.ReadPreparedRecovering(typeof(MainWindow).Assembly.GetName().Version!)));
+            var state = await Task.Run(() =>
+            {
+                var ready = ReleaseInstaller.ReadPrepared(typeof(MainWindow).Assembly.GetName().Version!);
+                return (Ready: ready, Transfer: ready == null ? ReleaseInstaller.ReadTransferStatus() : null);
+            });
             if (_updatesClosed) return;
             _preparedRelease = state.Ready;
             _transferStatus = state.Transfer;
@@ -69,22 +72,29 @@ public sealed partial class MainWindow
 
             ShowInstallAction();
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or COMException or JsonException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or COMException or JsonException
+            or InvalidDataException or ArgumentException or FormatException)
         {
-            if (!_updatesClosed) UpdateStatus.Text = Loc.F("Could not read download progress: {0}", error.Message);
+            _preparedRelease = null;
+            _transferStatus = null;
+            if (!_updatesClosed)
+            {
+                ShowInstallAction();
+                UpdateStatus.Text = Loc.F("Could not read download progress: {0}", error.Message);
+            }
             _downloadTimer?.Stop();
         }
         finally { _downloadRefreshBusy = false; }
     }
 
-    private async Task QueueDownloadAsync(ReleaseInfo? release)
+    private async Task QueueDownloadAsync(ReleaseInfo? release, bool retry = false)
     {
         if (_queueingDownload) return;
         _queueingDownload = true;
         ShowInstallAction();
         try
         {
-            using var worker = release != null ? ReleaseInstaller.StartBackgroundDownload(release) : ReleaseInstaller.ResumeBackgroundDownload();
+            using var worker = release != null ? ReleaseInstaller.StartBackgroundDownload(release, retry) : ReleaseInstaller.ResumeBackgroundDownload();
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             await worker.WaitForExitAsync(cts.Token); // closing this window never cancels the transfer
             if (_updatesClosed) return;
@@ -107,7 +117,7 @@ public sealed partial class MainWindow
             return;
         }
         if (_latestRelease?.Download == null && _transferStatus == null) return;
-        await QueueDownloadAsync(_latestRelease);
+        await QueueDownloadAsync(_latestRelease, retry: true);
     }
 
     private void OnOpenUpdate(object sender, RoutedEventArgs e) => SelectPage(9);

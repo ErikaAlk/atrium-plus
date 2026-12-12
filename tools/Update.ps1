@@ -18,9 +18,16 @@ $name = Split-Path -Leaf $install
 $suffix = [Guid]::NewGuid().ToString('N')
 $incoming = Join-Path $parent "$name.update-$suffix"
 $backup = Join-Path $parent "$name.previous-$suffix"
+$saved = Join-Path $parent "$name.saved-$suffix"
 $result = Join-Path $cache 'result.json'
+$claimPath = Join-Path $cache "install-$suffix.json"
+$expectedVersion = $env:ATRIUM_EXPECTED_UPDATE_VERSION
+$env:ATRIUM_EXPECTED_UPDATE_VERSION = $null
+$claimed = $false
+$downloadMutex = $null
 $coreStopped = $false
 $backupStarted = $false
+$backupGuards = @{}
 $incomingStarted = $false
 $confirmed = $false
 $restored = $false
@@ -81,7 +88,7 @@ function Add-ExpectedHash($Map, [string]$Rel, [string]$Sha) {
     [void]$Map[$Rel].Add($Sha)
 }
 
-function Read-PackageManifest([string]$RootDir, [string]$Label, [switch]$VerifyHashes) {
+function Read-PackageManifest([string]$RootDir, [string]$Label, [switch]$VerifyHashes, [string]$Version = '') {
     $manifestPath = Join-Path $RootDir 'package-manifest.json'
     if (!(Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
         throw "${Label}缺少 package-manifest.json。"
@@ -94,6 +101,9 @@ function Read-PackageManifest([string]$RootDir, [string]$Label, [switch]$VerifyH
     if ($null -eq $manifest -or (($manifest.schema -isnot [int]) -and ($manifest.schema -isnot [long])) -or
         $manifest.schema -ne 1 -or [string]::IsNullOrWhiteSpace([string]$manifest.version)) {
         throw "${Label}的 package-manifest.json 格式或 schema 不受支持。"
+    }
+    if ($Version -and $manifest.version -ne $Version -and "$($manifest.version).0" -ne $Version) {
+        throw "${Label}的清单版本与所选更新不一致。"
     }
     $entries = @($manifest.files)
     if ($entries.Count -eq 0) { throw "${Label}的 package-manifest.json 文件列表为空。" }
@@ -172,6 +182,21 @@ function Remove-EmptyDirectoryIfEmpty([string]$DirPath) {
             [IO.Directory]::Delete($DirPath, $false)
         } catch { }
     } catch { }
+}
+
+function Remove-VerifiedFile([string]$Path, [string]$ExpectedHash) {
+    $guard = [IO.File]::Open($Path, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+    try {
+        if ((Get-FileSha256 $Path) -ceq $ExpectedHash) { Remove-Item -LiteralPath $Path -Force }
+    } finally { $guard.Dispose() }
+}
+
+function Remove-EmptyParents([string]$RootDir, [string]$Rel) {
+    $dirRel = Split-Path -Parent $Rel
+    while ($dirRel) {
+        Remove-EmptyDirectoryIfEmpty (Join-Path $RootDir $dirRel)
+        $dirRel = Split-Path -Parent $dirRel
+    }
 }
 
 function Move-SingleFile(
@@ -273,6 +298,22 @@ function Write-Result([string]$ErrorText) {
     Move-Item -LiteralPath $temporary -Destination $result -Force
 }
 
+function Enter-UpdateMutex([Threading.Mutex]$Mutex, [int]$Timeout) {
+    try { return $Mutex.WaitOne($Timeout) }
+    catch [System.Threading.AbandonedMutexException] { return $true }
+}
+
+function Claim-PreparedUpdate([string]$StatePath, [string]$ClaimPath, [string]$Package, [string]$ExpectedVersion) {
+    $ready = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (![string]::Equals($ready.Directory, $Package, [StringComparison]::OrdinalIgnoreCase) -or
+        [string]::IsNullOrWhiteSpace($ready.Version) -or
+        ($ExpectedVersion -and $ready.Version -ne $ExpectedVersion)) {
+        throw '已准备的更新发生变化，请重新检查更新。'
+    }
+    [IO.File]::Move($StatePath, $ClaimPath)
+    return $ready.Version
+}
+
 try {
     if (!$parent -or !$name -or $install -eq [IO.Path]::GetPathRoot($install).TrimEnd('\') -or
         !$package.StartsWith($cache + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '更新目录无效。' }
@@ -280,19 +321,21 @@ try {
     Assert-TemporaryPath $backup
     $installHash = Get-StringSha256Prefix ($install.ToUpperInvariant())
     $installMutex = New-Object System.Threading.Mutex($false, "Local\Atrium.Update.Install.$installHash")
-    try {
-        $installMutexAcquired = $installMutex.WaitOne(0)
-    } catch [System.Threading.AbandonedMutexException] {
-        $installMutexAcquired = $true
-    }
+    $installMutexAcquired = Enter-UpdateMutex $installMutex 0
     if (!$installMutexAcquired) { throw '当前安装目录正在执行另一项更新或卸载，请等待其完成后重试。' }
     $coreExe = Join-Path $install 'Atrium.exe'
     $settingsExe = Join-Path $install 'Settings\Atrium.Settings.exe'
     if (![IO.File]::Exists($coreExe) -or ![IO.File]::Exists($settingsExe)) { throw '找不到完整的 Atrium 程序文件。' }
     Assert-FinderClosed
+    $downloadMutex = New-Object System.Threading.Mutex($false, "Local\Atrium.Update.$installHash")
+    if (!(Enter-UpdateMutex $downloadMutex 30000)) { throw '后台更新仍在准备，请稍后重试。' }
+    try {
+        $version = Claim-PreparedUpdate $StatePath $claimPath $package $expectedVersion
+        $claimed = $true
+    } finally { $downloadMutex.ReleaseMutex() }
     $checkingPackage = $true
     $packageManifestHash = Get-FileSha256 (Join-Path $package 'package-manifest.json')
-    $newFiles = Read-PackageManifest $package '新安装包' -VerifyHashes
+    $newFiles = Read-PackageManifest $package '新安装包' -VerifyHashes -Version $version
     if (!$newFiles.ContainsKey('Atrium.exe') -or !$newFiles.ContainsKey('Settings\Atrium.Settings.exe')) {
         throw '更新包清单缺少 Atrium 程序文件，请重新下载。'
     }
@@ -332,6 +375,11 @@ try {
             $conflicts.Add("$rel (未声明归属的同名文件)")
         }
     }
+    $ownedDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($rel in $toBackup) {
+        $dirRel = Split-Path -Parent $rel
+        while ($dirRel -and $ownedDirs.Add($dirRel)) { $dirRel = Split-Path -Parent $dirRel }
+    }
     foreach ($rel in $newFiles.Keys) {
         if ($unchanged.Contains($rel)) { continue }
         $parts = $rel.Split('\')
@@ -344,11 +392,11 @@ try {
         }
         $targetPath = Join-Path $install $rel
         if (Test-Path -LiteralPath $targetPath -PathType Container) {
-            $keptInside = @(Get-ChildItem -LiteralPath $targetPath -Recurse -File -Force | Where-Object {
+            $keptInside = @(Get-ChildItem -LiteralPath $targetPath -Recurse -Force | Where-Object {
                 $subRel = $_.FullName.Substring($install.Length + 1).Replace('/', '\')
-                $subRel -ieq 'development.txt' -or !$toBackupSet.Contains($subRel)
+                if ($_.PSIsContainer) { !$ownedDirs.Contains($subRel) } else { !$toBackupSet.Contains($subRel) }
             })
-            if ($keptInside.Count -gt 0) { $conflicts.Add("$rel (与已有非空目录冲突)") }
+            if (!$ownedDirs.Contains($rel) -or $keptInside.Count) { $conflicts.Add("$rel (与已有目录冲突)") }
         }
     }
     if ($conflicts.Count -gt 0) {
@@ -375,7 +423,15 @@ try {
     if ($settingsProcess -and !$settingsProcess.WaitForExit(30000)) { throw '设置中心尚未退出，更新未安装。' }
     Assert-FinderClosed
     $coreRunning = @(Get-ProgramProcesses $coreExe)
-    if ($StartCore -eq '1' -or $coreRunning.Count -gt 0) {
+    if ($coreRunning.Count) {
+        $instances = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='Atrium.exe'" |
+            Where-Object { $_.ProcessId -in $coreRunning.Id -and $_.ExecutablePath -eq $coreExe })
+        if ($instances.Count -ne $coreRunning.Count -or ($instances | Where-Object { !$_.CommandLine -or $_.CommandLine.Contains('--data-dir') })) {
+            throw '无法确认此目录中运行的 Atrium 正在使用默认数据目录。请先关闭该实例再更新。'
+        }
+        $StartCore = '1'
+    }
+    if ($StartCore -eq '1') {
         $quit = Start-Process -FilePath $coreExe -ArgumentList '--exit' -WorkingDirectory $workingDirectory -WindowStyle Hidden -PassThru
         try {
             if (!$quit.WaitForExit(15000) -or $quit.ExitCode -ne 0) { throw 'Atrium 尚未正常退出，更新未安装。' }
@@ -396,7 +452,10 @@ try {
     foreach ($rel in $toBackup) {
         Move-SingleFile (Join-Path $install $rel) (Join-Path $backup $rel)
         $backedUp.Add($rel)
-        $backupHash = Get-FileSha256 (Join-Path $backup $rel)
+        # 保持旧文件只读，避免仍然打开的写入句柄在核验后继续修改副本。
+        $backupPath = Join-Path $backup $rel
+        $backupGuards[$rel] = [IO.File]::Open($backupPath, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+        $backupHash = Get-FileSha256 $backupPath
         if ($rel -ieq 'package-manifest.json') {
             if ($backupHash -cne $installedManifestHash) { throw '安装清单在更新期间发生变化。' }
         } elseif (!$ownedHashes[$rel].Contains($backupHash)) {
@@ -409,7 +468,9 @@ try {
     foreach ($rel in $incomingFiles) {
         $target = Join-Path $install $rel
         if (Test-Path -LiteralPath $target -PathType Container) {
+            if (!$ownedDirs.Contains($rel)) { throw "更新期间出现同名目录，已保留在 $target。" }
             foreach ($sub in @(Get-ChildItem -LiteralPath $target -Recurse -Directory -Force | Sort-Object { $_.FullName.Length } -Descending)) {
+                if (!$ownedDirs.Contains($sub.FullName.Substring($install.Length + 1))) { throw "更新期间出现新目录，已保留在 $($sub.FullName)。" }
                 Remove-EmptyDirectoryIfEmpty $sub.FullName
             }
             Remove-EmptyDirectoryIfEmpty $target
@@ -441,23 +502,18 @@ try {
     }
     # With the core intentionally off, only settings is launched and verified.
     $confirmed = $true
-    foreach ($rel in $retired) {
-        $dirRel = Split-Path -Parent $rel
-        while ($dirRel) {
-            Remove-EmptyDirectoryIfEmpty (Join-Path $install $dirRel)
-            $dirRel = Split-Path -Parent $dirRel
-        }
+    foreach ($rel in $retired) { Remove-EmptyParents $install $rel }
+    foreach ($rel in $backedUp) {
+        Remove-Item -LiteralPath (Join-Path $backup $rel) -Force
+        $backupGuards[$rel].Dispose()
+        Remove-EmptyParents $backup $rel
     }
-    Remove-Item -LiteralPath $StatePath -Force
+    Remove-EmptyDirectoryIfEmpty $backup
+    [IO.File]::Delete($claimPath)
     Write-Result ''
 } catch {
     $failure = $_.Exception.Message
-    if ($checkingPackage -and [IO.File]::Exists($StatePath)) {
-        $ready = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ([string]::Equals($ready.Directory, $package, [StringComparison]::OrdinalIgnoreCase)) {
-            Remove-Item -LiteralPath $StatePath -Force
-        }
-    }
+    if ($confirmed -and [IO.Directory]::Exists($backup)) { $failure += " 旧版副本位于 $backup。" }
     if ($backupStarted -and !$confirmed) {
         $rollbackErrors = New-Object 'System.Collections.Generic.List[string]'
         if ($incomingStarted) {
@@ -487,50 +543,60 @@ try {
                     }
                 }
             } catch { $rollbackErrors.Add($_.Exception.Message) }
-            try {
-                Assert-TemporaryPath $incoming
-                foreach ($rel in $placed) {
-                    $src = Join-Path $install $rel
-                    if ([IO.File]::Exists($src)) {
-                        Move-SingleFile $src (Join-Path $incoming $rel) -BestEffort -Errors $rollbackErrors
-                    }
-                }
-                for ($i = $createdDirs.Count - 1; $i -ge 0; $i--) {
-                    Remove-EmptyDirectoryIfEmpty (Join-Path $install $createdDirs[$i])
-                }
-            } catch { $rollbackErrors.Add($_.Exception.Message) }
+            # 恢复时先移到独立目录。单个文件无法核验时，继续恢复其他文件。
+            foreach ($rel in $placed) {
+                $src = Join-Path $install $rel
+                if (![IO.File]::Exists($src)) { continue }
+                try {
+                    $moved = Join-Path $saved $rel
+                    $errorCount = $rollbackErrors.Count
+                    Move-SingleFile $src $moved -BestEffort -Errors $rollbackErrors
+                    if ($errorCount -ne $rollbackErrors.Count) { continue }
+                    $expected = if ($rel -ieq 'package-manifest.json') { $packageManifestHash } else { $newFiles[$rel] | Select-Object -First 1 }
+                    Remove-VerifiedFile $moved $expected
+                    Remove-EmptyParents $saved $rel
+                } catch { $rollbackErrors.Add($_.Exception.Message) }
+            }
+            for ($i = $createdDirs.Count - 1; $i -ge 0; $i--) {
+                Remove-EmptyDirectoryIfEmpty (Join-Path $install $createdDirs[$i])
+            }
+            Remove-EmptyDirectoryIfEmpty $saved
+            if ([IO.Directory]::Exists($saved)) { $failure += " 更新期间发生变化或无法核验的文件保留在 $saved。" }
         }
-        try {
-            Assert-TemporaryPath $backup
-            foreach ($rel in $backedUp) {
+        Assert-TemporaryPath $backup
+        foreach ($rel in $backedUp) {
+            try {
                 $src = Join-Path $backup $rel
                 if ([IO.File]::Exists($src)) {
                     Move-SingleFile $src (Join-Path $install $rel) -BestEffort -Errors $rollbackErrors
+                    Remove-EmptyParents $backup $rel
                 }
-            }
-        } catch { $rollbackErrors.Add($_.Exception.Message) }
+            } catch { $rollbackErrors.Add($_.Exception.Message) }
+        }
+        Remove-EmptyDirectoryIfEmpty $backup
         $restored = $true
-        $remainingBackupFiles = if (Test-Path -LiteralPath $backup) {
-            @(Get-ChildItem -LiteralPath $backup -Recurse -File -Force -ErrorAction SilentlyContinue)
-        } else { @() }
-        if ($rollbackErrors.Count -gt 0 -or $remainingBackupFiles.Count -gt 0) {
+        $backupRemains = [IO.Directory]::Exists($backup)
+        if ($rollbackErrors.Count -gt 0 -or $backupRemains) {
             $detail = (($rollbackErrors | Select-Object -Unique) -join ' ')
             if ($detail) { $failure += " 恢复旧包未完成：$detail" }
-            $failure += "；恢复副本保留在 $backup。"
+            if ($backupRemains) { $failure += " 旧版副本位于 $backup。" }
         }
     }
     Write-Result $failure
-} finally {
-    # Never delete an unconfirmed recovery point, even when rollback itself failed.
-    $cleanup = @($incoming)
-    $backupEmpty = !(Test-Path -LiteralPath $backup) -or
-        (@(Get-ChildItem -LiteralPath $backup -Recurse -File -Force -ErrorAction SilentlyContinue).Count -eq 0)
-    if ($confirmed -or $backupEmpty) { $cleanup += $backup }
-    foreach ($temporary in $cleanup) {
-        Assert-TemporaryPath $temporary
-        if (Test-Path -LiteralPath $temporary) {
-            try { Remove-Item -LiteralPath $temporary -Recurse -Force } catch { Write-Warning $_.Exception.Message }
+    if ($claimed -and !$confirmed) {
+        if ($checkingPackage) {
+            [IO.File]::Delete($claimPath)
+        } elseif (Enter-UpdateMutex $downloadMutex 30000) {
+            try {
+                if (![IO.File]::Exists($StatePath)) { [IO.File]::Move($claimPath, $StatePath) }
+            } finally { $downloadMutex.ReleaseMutex() }
         }
+    }
+} finally {
+    foreach ($guard in $backupGuards.Values) { $guard.Dispose() }
+    Assert-TemporaryPath $incoming
+    if (Test-Path -LiteralPath $incoming) {
+        try { Remove-Item -LiteralPath $incoming -Recurse -Force } catch { Write-Warning $_.Exception.Message }
     }
     if ($installMutexAcquired -and !$confirmed -and (!$backupStarted -or $restored)) {
         $restoredCore = Join-Path $install 'Atrium.exe'; $backupCore = Join-Path $backup 'Atrium.exe'
@@ -556,6 +622,7 @@ try {
         }
     }
     foreach ($process in $started) { $process.Dispose() }
+    if ($downloadMutex) { $downloadMutex.Dispose() }
     if ($installMutexAcquired) { try { $installMutex.ReleaseMutex() } catch { } }
     if ($installMutex) { $installMutex.Dispose() }
 }
