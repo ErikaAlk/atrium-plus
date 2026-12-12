@@ -33,6 +33,7 @@ try {
     $rootBytes = [Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($root).ToUpperInvariant())
     $buildId = [BitConverter]::ToString($digest.ComputeHash($rootBytes)).Replace('-', '')
 } finally { $digest.Dispose() }
+$consoleEncoding = [Console]::OutputEncoding
 $owner = $false
 $buildMutex = [Threading.Mutex]::new($true, "Local\Atrium.Build.$buildId", [ref]$owner)
 if (!$owner) {
@@ -43,6 +44,8 @@ if (!$owner) {
 Push-Location $root
 try {
     if ($Ninja) {
+        # CMake 和 Ninja 必须按同一编码读取 cl /showIncludes 的本地化前缀。
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
         $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
         if (-not ($cl -and $cl.Source -match '[\\/]x64[\\/]cl\.exe$')) {
             $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -158,6 +161,7 @@ try {
     Write-Host "已生成 $published"
 }
 finally {
+    if ($Ninja) { [Console]::OutputEncoding = $consoleEncoding }
     $buildMutex.ReleaseMutex()
     $buildMutex.Dispose()
     if ($staging -and [IO.Directory]::Exists($staging) -and ($complete -or ![IO.Directory]::Exists($previous))) {

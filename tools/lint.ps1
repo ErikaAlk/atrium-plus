@@ -548,8 +548,14 @@ elseif ($sources) {
 $analysed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 if ($Tidy) {
     . (Join-Path $PSScriptRoot 'lint-tidy.ps1')
-    Invoke-TidyCheck -Root $Root -Rules $rules -BuildDir $BuildDir -Base $Base -FullRun $fullRun `
-        -TouchedFiles $touchedFiles -Analysed $analysed -Errors $errors -Counts $counts -LlvmMajor $llvmMajor
+    $consoleEncoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        Invoke-TidyCheck -Root $Root -Rules $rules -BuildDir $BuildDir -Base $Base -FullRun $fullRun `
+            -TouchedFiles $touchedFiles -Analysed $analysed -Errors $errors -Counts $counts -LlvmMajor $llvmMajor
+    } finally {
+        [Console]::OutputEncoding = $consoleEncoding
+    }
 }
 
 # --- C#: the projects built with .editorconfig's style rules and the recommended analyzers as errors ----------
