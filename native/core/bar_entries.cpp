@@ -78,8 +78,9 @@ void Bar::SetMusic(std::shared_ptr<const MusicFeed> feed, bool shown, std::wstri
     if (relayout) {
         Relayout(); // the entry comes or goes
     } else {
-        Publish(false); // the render thread takes up the bars (playing) or lets them settle
-        UpdateTooltips();
+        Publish(Change::Music);
+        if (scene_.hoverKey == kMusicKey)
+            UpdateTooltips();
     }
 }
 

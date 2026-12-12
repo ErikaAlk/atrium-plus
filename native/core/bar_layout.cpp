@@ -473,7 +473,8 @@ void Bar::ApplyLayout(const RelayoutTarget& target, const LayoutMetrics& m)
     Publish();
     if (target.monitorChanged)
         onMonitorChanged();
-    onItemsChanged();
+    if (!previewShown_)
+        onItemsChanged();
 }
 
 void Bar::Relayout()

@@ -57,12 +57,9 @@ public:
     Bar& operator=(const Bar&) = delete;
 
     // UI thread only.
-    void Apply(const Settings& s);
+    void Apply(const Settings& s, const std::vector<TaskItem>& items, const std::vector<DisplayInfo>& displays, bool refresh, bool workAreaOnly);
     void SetItems(std::vector<TaskItem> items);
     void Relayout();
-    // Topology, resolution or work-area changed. A work area alone (Windows' taskbar shown or
-    // hidden) keeps the renderer: rebuilding it leaves the glass without a backdrop for a while.
-    void RefreshDisplays(bool workAreaOnly = false);
     const std::wstring& DisplayOverride() const { return displayOverride_; }
     HMONITOR TaskMonitor() const { return filterTasks_ ? hmonitor_ : nullptr; }
     HMONITOR Monitor() const { return hmonitor_; }
@@ -165,7 +162,7 @@ private:
     static constexpr float kTooltipTailH = 5, kTooltipTailHalfW = 12, kTooltipTailInset = 8;
 
     struct Snapshot {
-        Settings settings;
+        std::shared_ptr<const Settings> settings;
         BarScene scene;
         RECT window{};     // visual window, screen px
         RECT monitor{};    // monitor rect, screen px
@@ -201,7 +198,8 @@ private:
     void HandleCaptureChanged(HWND h, LPARAM l);
     void HandleMouseWheel(HWND h, WPARAM w, LPARAM l);
     void HandleRightButtonUp(HWND h, POINT pt);
-    void ReadDisplays();
+    void ReadDisplays(std::vector<DisplayInfo> displays = ConnectedDisplays());
+    void RefreshDisplays(const std::vector<DisplayInfo>& displays, bool workAreaOnly);
     struct RelayoutTarget;
     struct LayoutMetrics;
     HMONITOR ResolveRelayoutMonitor(MONITORINFO& mi);
@@ -218,7 +216,8 @@ private:
     std::wstring HitTest(POINT pt) const;
     // Copies scene state to the render thread; `bar` false: only the popups'
     // glass changed (the bar is not drawn again for it).
-    void Publish(bool bar = true);
+    enum class Change { Bar, Panel, Music };
+    void Publish(Change change = Change::Bar);
     void UpdateTooltips();   // refreshes the text of a visible tooltip
     void HideTooltip();
     void ShowTooltip();      // above the hovered item, after a short delay
@@ -279,6 +278,7 @@ private:
     D2D1_SIZE_F tooltipSize_{};
     float tooltipTailX_ = 0;
     Settings settings_;
+    bool settingsChanged_ = true;
     std::vector<TaskItem> items_;
     std::vector<TaskItem> allItems_; // unfiltered task model, shared by every display
     bool filterTasks_ = false;

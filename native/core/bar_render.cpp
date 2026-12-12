@@ -198,7 +198,12 @@ struct BarRender {
         if (bar.publishSeq_.load(std::memory_order_acquire) == seenPublishSeq)
             return;
         std::lock_guard g(bar.lock_);
-        snap = bar.snapshot_;
+        if (snap.generation != bar.snapshot_.generation) {
+            snap = bar.snapshot_;
+        } else {
+            snap.panels = bar.snapshot_.panels;
+            snap.scene.music = bar.snapshot_.scene.music;
+        }
         seenPublishSeq = bar.publishSeq_.load(std::memory_order_relaxed);
         ++stats.snapCopies;
     }
@@ -322,7 +327,7 @@ struct BarRender {
             panelHost.KeepFrame(frame, panelHost.HasScreenPanelOnCaptureMonitor(snap.panels));
         const double p0 = ElapsedMs(t0);
         const PanelGlassHost::RenderResult pr =
-            panelHost.Render(snap.panels, snap.settings, snap.monitor, snap.scale, hidden.get(), tick, capture.KeepsOwnWindowsOut());
+            panelHost.Render(snap.panels, *snap.settings, snap.monitor, snap.scale, hidden.get(), tick, capture.KeepsOwnWindowsOut());
         panelsMoving = pr.moving;
         if (!snap.panels.empty())
             stats.panelsMs.push_back(ElapsedMs(t0) - p0);
@@ -367,6 +372,27 @@ struct BarRender {
         return source;
     }
 
+    bool ClockVisible() const { return snap.scene.clock.right > snap.scene.clock.left; }
+
+    void UpdateClock()
+    {
+        if (!ClockVisible()) {
+            clockTime.clear();
+            clockDate.clear();
+            clockKey.clear();
+            return;
+        }
+        FILETIME stamp{};
+        GetSystemTimeAsFileTime(&stamp);
+        const uint64_t second = ((uint64_t(stamp.dwHighDateTime) << 32) | stamp.dwLowDateTime) / 10000000;
+        if (!clockKey.empty() && second == clockSecond && clockSeconds == snap.settings->showClockSeconds)
+            return;
+        clockSecond = second;
+        clockSeconds = snap.settings->showClockSeconds;
+        Bar::ClockStrings(clockTime, clockDate, clockSeconds);
+        clockKey = clockTime + L"|" + clockDate;
+    }
+
     bool DrawBarFrame(GlassRenderer& renderer, BarPainter& painter, const PanelGlassHost& panelHost, bool forceGlass, bool hadBackdrop, LARGE_INTEGER t0)
     {
         bool changed = !renderer.HasPresented();
@@ -374,21 +400,19 @@ struct BarRender {
             changed |= rb->changed;
             if (!rb->luma.empty())
                 backdropBrightest = *std::max_element(rb->luma.begin(), rb->luma.end());
-            SampleBarInks(snap.scene, snap.settings, snap.window, *rb, darkClock, darkApps);
+            SampleBarInks(snap.scene, *snap.settings, snap.window, *rb, darkClock, darkApps);
             dotBackdrop = std::move(*rb);
         }
-        auto ink = [&](bool autoDark) { return snap.settings.textColor == L"dark" || (snap.settings.textColor == L"auto" && autoDark); };
+        auto ink = [&](bool autoDark) { return snap.settings->textColor == L"dark" || (snap.settings->textColor == L"auto" && autoDark); };
         const bool dark = ink(darkClock), darkIcons = ink(darkApps);
 
-        std::wstring time, date;
-        if (snap.settings.showClock)
-            Bar::ClockStrings(time, date, snap.settings.showClockSeconds);
-        const std::wstring textKey = time + L"|" + date;
+        UpdateClock();
+        const auto& textKey = clockKey;
         const double nowMs = ClockMs();
         BarAnimation anim = painter.Animate(snap.scene, nowMs);
         clockInk.Target(dark ? 1.f : 0.f, nowMs);
         appsInk.Target(darkIcons ? 1.f : 0.f, nowMs);
-        anim.body |= painter.UpdateDotInk(snap.scene, dotBackdrop, snap.settings, nowMs);
+        anim.body |= painter.UpdateDotInk(snap.scene, dotBackdrop, *snap.settings, nowMs);
         anim.body |= clockInk.Moving(nowMs) || appsInk.Moving(nowMs);
         animating = anim.Any();
         const Ink inks{clockInk.Value(nowMs), appsInk.Value(nowMs)};
@@ -420,13 +444,13 @@ struct BarRender {
             return true;
         }
         barOwed = false;
-        const GlassParams params = BarFrameParams(snap.settings, snap.scale, painter.Frame(), snap.scene.edge, snap.window);
+        const GlassParams params = BarFrameParams(*snap.settings, snap.scale, painter.Frame(), snap.scene.edge, snap.window);
         const bool forceBody = owedBody && !anim.body;
         BarAnimation drawAnim = anim;
         drawAnim.music = anim.music || wasMusic || owedMusic;
-        const std::wstring contentKey = std::to_wstring(snap.generation) + textKey + (dark ? L"d" : L"l") + (darkIcons ? L"d" : L"l");
+        const std::wstring contentKey = std::to_wstring(snap.generation) + L"|" + textKey + (dark ? L"d" : L"l") + (darkIcons ? L"d" : L"l");
         const bool ok = renderer.Present(
-            params, [&](ID2D1DeviceContext2* d2d) { painter.Draw(d2d, snap.scene, inks, time, date, contentKey, drawAnim, forceBody); }, backdropDirty);
+            params, [&](ID2D1DeviceContext2* d2d) { painter.Draw(d2d, snap.scene, inks, clockTime, clockDate, contentKey, drawAnim, forceBody); }, backdropDirty);
         if (!ok) {
             Log(L"render: device lost");
             return false;
@@ -457,7 +481,7 @@ struct BarRender {
         const bool owed = barOwed || owedBody || owedMusic || panelHost.InkDue() || panelHost.AnyOwed();
         const bool paced = animating || panelsMoving || owed;
         const bool readback = renderer.ReadbackPending() || panelHost.AnyReadbackPending();
-        if (WaitNextRenderTick(paced, readback, paused, snap.settings.showClock, snap.settings.showClockSeconds, pendingSnap, handles, tick) == WAIT_OBJECT_0) {
+        if (WaitNextRenderTick(paced, readback, paused, ClockVisible(), snap.settings->showClockSeconds, pendingSnap, handles, tick) == WAIT_OBJECT_0) {
             stop = Bar::SessionEnd::Exit;
             return false;
         }
@@ -500,7 +524,7 @@ struct BarRender {
             panelHost.KeepFrame(frame, panelHost.HasScreenPanelOnCaptureMonitor(snap.panels));
         const double p0 = ElapsedMs(t0);
         const PanelGlassHost::RenderResult pr =
-            panelHost.Render(snap.panels, snap.settings, snap.monitor, snap.scale, source.get(), tick, capture.KeepsOwnWindowsOut());
+            panelHost.Render(snap.panels, *snap.settings, snap.monitor, snap.scale, source.get(), tick, capture.KeepsOwnWindowsOut());
         panelsMoving = pr.moving;
         const double panelsTook = ElapsedMs(t0) - p0;
         if (!snap.panels.empty())
@@ -570,6 +594,9 @@ struct BarRender {
     unsigned drawnGeneration = 0;
     float backdropBrightest = 1; // the brightest cell of the last backdrop read back
     std::wstring drawnText;
+    std::wstring clockTime, clockDate, clockKey;
+    uint64_t clockSecond = 0;
+    bool clockSeconds = false;
     bool darkClock = false, darkApps = false, drawnDark = false, drawnDarkIcons = false, animating = false;
     InkFade clockInk, appsInk; // the inks fade to a new colour, not switch
     Readback dotBackdrop;      // newest completed luminance grid, reused while the desktop is still

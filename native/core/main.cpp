@@ -128,6 +128,7 @@ struct App {
     bool winKeyStart = false, winNumbers = false, winFinder = false;
     bool widgetsOn = false;
     std::wstring desktopDisplay; // effective setting, also available during display broadcasts
+    std::vector<DisplayInfo> displays;
     Settings displaySettings;
     std::optional<bool> barOn; // the bar module, as last applied
     int brightness = -1; // the built-in screen's, from GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS
@@ -194,7 +195,7 @@ void OnImeSample(ImeWatcher::Sample& sample)
 
 void ConfigureBar(Bar& bar);
 void CloseBarPopups();
-void SyncDisplayBars(const Settings& settings, bool refresh = false, bool workAreaOnly = false);
+std::vector<TaskItem> SyncDisplayBars(const Settings& settings, bool refresh = false, bool workAreaOnly = false);
 
 // GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS: Windows reports every change of the
 // built-in screen's brightness (keys, quick settings, our slider), and the
@@ -319,6 +320,12 @@ void UpdateStatus()
 {
     if (g_app.status)
         g_app.status->Refresh();
+}
+
+void UpdateVolume()
+{
+    if (g_app.status)
+        g_app.status->RefreshVolume();
 }
 
 // Atrium's tray panel and control centre open above their entries on the
@@ -484,7 +491,7 @@ void ApplyImeSettings(const Settings& s)
     }
 }
 
-void ApplyNotificationSources(const Settings& s, bool badgesChanged)
+void ApplyNotificationSources(const Settings& s)
 {
     const bool toasts = s.notifyListener || s.notifyQQ || s.notifyWeChat || s.notifyFeishu || s.notifyWeCom || s.notifyDingTalk;
     if (s.bar && toasts && !g_app.listener)
@@ -502,19 +509,15 @@ void ApplyNotificationSources(const Settings& s, bool badgesChanged)
         g_app.wechat->SetBlockOfficial(s.wechatBlockOfficial);
         g_app.wechat->SetPostCards(s.notifyWeChat);
     }
-    if (badgesChanged && g_app.tasks && g_app.bar) {
-        const std::vector<TaskItem> items = BarItems();
-        ForBars([&](Bar& bar) { bar.SetItems(items); });
-    }
     if (s.bar && s.notifyFeishu && !g_app.feishu)
         g_app.feishu = std::make_unique<FeishuSource>(g_app.host, WM_NOTICE);
     else if (!(s.bar && s.notifyFeishu) && g_app.feishu)
         g_app.feishu.reset();
 }
 
-void ApplyDesktopAndSystemSettings(const Settings& s)
+void ApplyDesktopAndSystemSettings(const Settings& s, const std::vector<TaskItem>& items)
 {
-    const HMONITOR desktop = ResolveDisplay(ConnectedDisplays(), s.desktopDisplay);
+    const HMONITOR desktop = ResolveDisplay(g_app.displays, s.desktopDisplay);
     g_app.widgets->SetMonitor(desktop);
     g_app.widgets->SetOnRight(s.widgetsOnRight);
     g_app.stage->SetMonitor(desktop);
@@ -528,7 +531,7 @@ void ApplyDesktopAndSystemSettings(const Settings& s)
     g_app.stage->SetAvoid(s.stageAvoid);
     g_app.stage->SetEnabled(s.stageManager);
     g_app.genie->SetEnabled(s.genieMinimize && s.bar);
-    g_app.genie->UpdateTasks(BarItems());
+    g_app.genie->UpdateTasks(items);
     g_app.preview->SetPeek(s.windowPeek);
     g_app.control->SetStage(s.stageManager, s.stageOnRight);
     g_app.control->SetModules(s.controlModules);
@@ -572,7 +575,8 @@ void ApplySettings(const Settings& s)
     if (SetLanguage(s.language) && g_app.widgets)
         g_app.widgets->ReloadLanguage();
     ApplyImeSettings(s);
-    const bool badgesChanged = g_app.displaySettings.barBadges != s.barBadges;
+    if (s.windowsContextMenu && (!g_app.barOn.has_value() || !g_app.displaySettings.windowsContextMenu))
+        StartJumpListIndex(true);
     g_app.desktopDisplay = s.desktopDisplay;
     g_app.displaySettings = s;
     Theme::SetGlass(s.tint, s.transparency);
@@ -592,18 +596,17 @@ void ApplySettings(const Settings& s)
     g_app.start->SetPreferredIcon(s.startIcon);
     g_app.notes->SetRadius(radius);
     g_app.notes->SetOptions(s.notifyTimeout, s.notifyHideBody, s.notifyPlacement, s.notifyFullscreen, s.notifyAlways);
-    ApplyNotificationSources(s, badgesChanged);
+    ApplyNotificationSources(s);
     g_app.tasks->SetPins(s.pins.value_or(std::vector<PinnedApp>{}));
     g_app.tasks->SetShowRunning(s.showRunning);
-    SyncDisplayBars(s);
+    const auto items = SyncDisplayBars(s);
     if (g_app.barOn != s.bar) {
         g_app.barOn = s.bar;
         if (!s.bar)
             CloseBarPopups();
-        ForBars([&](Bar& bar) { bar.SetVisible(s.bar); });
         Log(L"modules: bar %s", s.bar ? L"on" : L"off");
     }
-    ApplyDesktopAndSystemSettings(s);
+    ApplyDesktopAndSystemSettings(s, items);
 }
 
 void ShowItemMenu(const std::wstring& key, POINT pt) { ShowTaskItemMenu(MenuEnv(), key, pt); }
@@ -612,7 +615,7 @@ void ShowCatalogMenu(const CatalogApp& app, POINT pt, std::function<void(bool)> 
 
 void ShowOverflow(const std::vector<std::wstring>& keys, RECT anchor) { ShowOverflowAppsMenu(MenuEnv(), keys, anchor); }
 
-void Reorder(const std::wstring& key, int to) { ReorderBarTask(MenuEnv(), key, to); }
+bool Reorder(const std::wstring& key, int to) { return ReorderBarTask(MenuEnv(), key, to); }
 
 // A popup of the bar's is open: the notification cards keep clear of it.
 bool BarPopupOpen()
@@ -666,7 +669,7 @@ void ConfigureBar(Bar& bar)
     bar.keepShown = [&bar] { return g_app.activeBar == &bar && (BarPopupOpen() || g_app.notes->CenterVisible() || g_app.menu->Visible()); };
     bar.onStatusWheel = [](int notches) {
         AdjustVolume(2 * notches);
-        UpdateStatus();
+        UpdateVolume();
     };
     bar.onFileDragHover = [](const std::wstring& key) { g_app.tasks->Show(key); };
     bar.canOpenFiles = [](const std::wstring& key) { return g_app.tasks->CanOpenFiles(key); };
@@ -749,9 +752,11 @@ std::vector<TaskItem> BarItems()
     return items;
 }
 
-void SyncDisplayBars(const Settings& settings, bool refresh, bool workAreaOnly)
+std::vector<TaskItem> SyncDisplayBars(const Settings& settings, bool refresh, bool workAreaOnly)
 {
-    const auto displays = ConnectedDisplays();
+    if (refresh || g_app.displays.empty())
+        g_app.displays = ConnectedDisplays();
+    const auto& displays = g_app.displays;
     // Keep existing renderers when changing appearance; only retire disconnected or unused bars.
     const bool all = settings.bar && settings.dockDisplayMode == L"all";
     std::vector<std::unique_ptr<Bar>> retired;
@@ -784,28 +789,22 @@ void SyncDisplayBars(const Settings& settings, bool refresh, bool workAreaOnly)
                 continue;
             auto bar = std::make_unique<Bar>(g_app.instance, g_app.capturable, display.id);
             ConfigureBar(*bar);
-            bar->Apply(settings);
             bar->SetStatus(g_app.lastStatus);
             bar->SetUnread(g_app.notes->Unread());
             g_app.secondaryBars.push_back(std::move(bar));
         }
-    const auto items = BarItems();
-    ForBars([&](Bar& bar) {
-        if (refresh)
-            bar.RefreshDisplays(workAreaOnly);
-        bar.Apply(settings);
-        bar.SetItems(items);
-        bar.SetVisible(settings.bar);
-    });
+    auto items = BarItems();
+    ForBars([&](Bar& bar) { bar.Apply(settings, items, displays, refresh, workAreaOnly); });
     const BarEdge edge = ParseBarEdge(settings.barEdge);
     g_app.widgets->SetBarEdge(edge);
     g_app.stage->SetBarEdge(edge);
     g_app.notes->PanelsChanged();
+    return items;
 }
 
 void UpdateDesktopMonitor(bool notify)
 {
-    HMONITOR desktop = ResolveDisplay(ConnectedDisplays(), g_app.desktopDisplay);
+    HMONITOR desktop = ResolveDisplay(g_app.displays, g_app.desktopDisplay);
     g_app.widgets->SetMonitor(desktop, true);
     g_app.stage->SetMonitor(desktop, true);
     if (notify)
@@ -1081,10 +1080,14 @@ LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         return 0;
     case WM_CATALOG:
-        if (g_app.start)
-            g_app.start->Refresh(), g_app.extras->OnCatalogChanged(w == 0);
+        if (g_app.start) {
+            g_app.start->Refresh(w == 0, l != 0);
+            g_app.extras->OnCatalogChanged(w == 0);
+        }
+        if (w == 0 && g_app.tray)
+            g_app.tray->CatalogChanged();
         return 0;
-    case WM_VOLUME: UpdateStatus(); return 0;
+    case WM_VOLUME: UpdateVolume(); return 0;
     case WM_STATUS: {
         auto status = TakePosted<SystemStatus>(l);
         status->brightness = g_app.brightness;
@@ -1101,7 +1104,8 @@ LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
             if (s && s->PowerSetting == kBrightnessSetting && s->DataLength == sizeof(DWORD)) {
                 g_app.brightness = int(std::min<DWORD>(*reinterpret_cast<const DWORD*>(s->Data), 100));
                 g_app.control->BrightnessChanged(g_app.brightness);
-                UpdateStatus();
+                g_app.lastStatus.brightness = g_app.brightness;
+                ForBars([](Bar& bar) { bar.SetStatus(g_app.lastStatus); });
             }
         }
         return TRUE;
@@ -1284,14 +1288,9 @@ void OnTasksChanged()
     ForBars([&](Bar& bar) { bar.SetItems(items); });
     if (g_app.genie)
         g_app.genie->UpdateTasks(items);
-    if (g_app.preview)
-        g_app.preview->Refresh(ActiveBar().Items());
     const double t3 = ClockMs();
-    if (g_app.start)
-        g_app.start->Refresh();
-    const double t4 = ClockMs();
-    if (t4 - t0 > 20)
-        Log(L"tasks: changes took %.0f ms (stage %.0f, preview %.0f, bar %.0f, start %.0f)", t4 - t0, t1 - t0, t2 - t1, t3 - t2, t4 - t3);
+    if (t3 - t0 > 20)
+        Log(L"tasks: changes took %.0f ms (stage/tray %.0f, items %.0f, bar/genie %.0f)", t3 - t0, t1 - t0, t2 - t1, t3 - t2);
 }
 
 void InitializeSubsystems(HINSTANCE instance, Settings& settings)
@@ -1301,7 +1300,6 @@ void InitializeSubsystems(HINSTANCE instance, Settings& settings)
     Surface::SetGlassHost(g_app.bar.get());
     Surface::SetCapturable(g_app.capturable);
     g_app.menu = std::make_unique<GlassMenu>(instance);
-    StartJumpListIndex(settings.windowsContextMenu);
     g_app.tasks = std::make_unique<TaskModel>(g_app.host, OnTasksChanged, [](const std::wstring& exe) { return g_app.tray->OpenExisting(exe); });
     g_app.tasks->SetOnFlash([](HWND window) { MessengerFlashed(ProgramOf(window)); });
     g_app.catalog = std::make_unique<AppCatalog>(g_app.host, WM_CATALOG);
@@ -1315,7 +1313,9 @@ void InitializeSubsystems(HINSTANCE instance, Settings& settings)
     g_app.notes = std::make_unique<Notifications>(instance);
     g_app.tray = std::make_unique<TrayModel>(g_app.host, WM_TRAY_ICONS, [] {
         std::vector<PinnedApp> names;
-        for (const auto& app : g_app.catalog->Apps())
+        const auto view = g_app.catalog->Snapshot();
+        names.reserve(view->apps.size());
+        for (const auto& app : view->apps)
             names.push_back(AppCatalog::PinFor(app));
         return names;
     });
@@ -1324,6 +1324,7 @@ void InitializeSubsystems(HINSTANCE instance, Settings& settings)
     g_app.trayPanel->SetAttention(g_app.tasks->Snapshot(true));
     g_app.control = std::make_unique<ControlCenter>(instance);
     g_app.control->onChanged = UpdateStatus;
+    g_app.control->onVolumeChanged = UpdateVolume;
     g_app.start->onStatusRequest = UpdateStatus;
     g_app.calendar = std::make_unique<CalendarPanel>(instance);
     g_app.widgets = std::make_unique<DesktopWidgets>(instance);
@@ -1359,7 +1360,6 @@ void InitializeSubsystems(HINSTANCE instance, Settings& settings)
     ConfigureBar(*g_app.bar);
     g_app.displaysReady = true;
     ApplySettings(settings);
-    g_app.bar->SetItems(BarItems());
     g_app.server = std::make_unique<SettingsServer>(g_app.host, settings);
     g_app.start->onSize = [](const std::wstring& name) { g_app.server->Modify([&](Settings& s) { s.startSize = name; }); };
     g_app.start->onIcon = [](const std::wstring& name) { g_app.server->Modify([&](Settings& s) { s.startIcon = name; }); };
@@ -1367,15 +1367,7 @@ void InitializeSubsystems(HINSTANCE instance, Settings& settings)
         g_app.start->onSize(g_app.start->SizeName());
     if (settings.startIcon.empty())
         g_app.start->onIcon(g_app.start->IconSizeName());
-    g_app.start->onPin = [](const PinnedApp& pin) {
-        if (!g_app.server)
-            return;
-        g_app.server->Modify([&](Settings& s) {
-            auto pins = s.pins.value_or(std::vector<PinnedApp>{});
-            if (AddUniquePin(pins, pin))
-                s.pins = std::move(pins);
-        });
-    };
+    g_app.start->onPin = [](const PinnedApp& pin) { PinApp(g_app.server.get(), pin); };
 }
 
 void ShutdownApp(HANDLE mutex, std::thread& startupThread)

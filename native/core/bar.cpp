@@ -281,29 +281,34 @@ void Bar::UpdateAppBar(HMONITOR monitor, RECT bounds, int reserve)
     Log(L"bar: keeps %d px of the screen's %s edge (always shown)", appBarReserved_, settings_.barEdge.c_str());
 }
 
-void Bar::ReadDisplays()
+void Bar::ReadDisplays(std::vector<DisplayInfo> displays)
 {
-    displays_ = ConnectedDisplays();
+    displays_ = std::move(displays);
     displayDpis_.assign(displays_.size(), 96);
     for (size_t i = 0; i < displays_.size(); ++i)
         if (UINT dx = 96, dy = 96; SUCCEEDED(GetDpiForMonitor(displays_[i].monitor, MDT_EFFECTIVE_DPI, &dx, &dy)))
             displayDpis_[i] = dx;
 }
 
-void Bar::Apply(const Settings& s)
+void Bar::Apply(const Settings& s, const std::vector<TaskItem>& items, const std::vector<DisplayInfo>& displays, bool refresh, bool workAreaOnly)
 {
     const bool changed = settings_.dockDisplayMode != s.dockDisplayMode || settings_.dockDisplay != s.dockDisplay;
+    if (refresh)
+        RefreshDisplays(displays, workAreaOnly);
+    else if (displays_.empty())
+        ReadDisplays(displays);
     settings_ = s;
-    if (displays_.empty())
-        ReadDisplays();
+    settingsChanged_ = true;
+    allItems_ = items;
     if (changed)
         activeDisplay_.clear();
     summonMonitor_ = nullptr;
     summonGraceUntil_ = 0;
     WatchDisplaysIfNeeded();
-    Relayout();
-    UpdateCover(); // the hide mode may have changed
-    UpdateNearWatch(); // hoverRise may have been turned on or off
+    // 设置、任务和可见性使用同一次布局，避免同一批更新反复移动窗口。
+    SetVisible(s.bar);
+    if (refresh)
+        GuardStacking(L"display");
 }
 
 // Watching the pointer for the follow mode only with another display to follow it to.
@@ -315,24 +320,19 @@ void Bar::WatchDisplaysIfNeeded()
         KillTimer(input_, kDisplayTimer);
 }
 
-void Bar::RefreshDisplays(bool workAreaOnly)
+void Bar::RefreshDisplays(const std::vector<DisplayInfo>& displays, bool workAreaOnly)
 {
     auto before = std::exchange(displays_, {});
     auto beforeDpis = std::exchange(displayDpis_, {});
-    ReadDisplays();
-    WatchDisplaysIfNeeded();
+    ReadDisplays(displays);
     const bool changed = beforeDpis != displayDpis_ || !std::ranges::equal(before, displays_, [](const DisplayInfo& a, const DisplayInfo& b) {
                              return a.monitor == b.monitor && a.id == b.id && EqualRect(&a.bounds, &b.bounds) && a.primary == b.primary;
                          });
     const bool monitorGone = hmonitor_ && std::ranges::none_of(displays_, [&](const DisplayInfo& d) { return d.monitor == hmonitor_; });
     if ((changed && !workAreaOnly) || monitorGone)
         ++displayGeneration_; // HMONITOR can be reused after a mode or adapter change.
-    summonMonitor_ = nullptr;
-    summonGraceUntil_ = 0;
     if (dragging_)
         EndDrag(false);
-    Relayout();
-    GuardStacking(L"display");
 }
 
 void Bar::WatchDisplays()
@@ -385,20 +385,17 @@ void Bar::SetItems(std::vector<TaskItem> items)
 {
     // Title changes (a browser switching tabs) only affect the tooltips; skip
     // the relayout and the redraw unless something visible changed.
-    auto visible = [](const std::vector<TaskItem>& v) {
-        std::wstring sig;
-        for (const auto& t : v)
-            sig += t.key + L"|" + std::to_wstring(!t.windows.empty()) + std::to_wstring(t.active) + std::to_wstring(t.attention) + L"|" +
-                   std::to_wstring(t.badge) + L"|" + std::to_wstring(t.iconVersion) + L"\n";
-        return sig;
-    };
-    bool same = visible(items) == visible(allItems_);
+    // 分屏时窗口可能迁移到另一台显示器，任务数量不一定变化。
+    const bool same = !filterTasks_ && std::ranges::equal(items, allItems_, [&](const TaskItem& a, const TaskItem& b) {
+        return a.key == b.key && a.windows.empty() == b.windows.empty() && a.active == b.active && a.attention == b.attention &&
+               (!settings_.barBadges || a.badge == b.badge) && a.iconVersion == b.iconVersion;
+    });
     allItems_ = std::move(items);
-    if (filterTasks_)
-        same = false; // monitor membership can change without the group's window count changing
     if (same) {
         items_ = allItems_;
         UpdateTooltips();
+        if (!previewShown_)
+            onItemsChanged();
     } else {
         Relayout();
     }
@@ -458,7 +455,7 @@ void Bar::SetPanel(const GlassPanel& panel)
         panels_[panel.hwnd] = panel;
     else
         panels_.erase(panel.hwnd);
-    Publish(false);
+    Publish(Change::Panel);
 }
 
 void CALLBACK Bar::WinEvent(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD)
@@ -553,9 +550,12 @@ void Bar::SetStatus(const SystemStatus& status)
     if (status == status_)
         return;
     status_ = status;
+    if (std::ranges::find(scene_.extras, kStatusKey, &SceneItem::key) == scene_.extras.end())
+        return;
     scene_.status = status;
     Publish();
-    UpdateTooltips();
+    if (scene_.hoverKey == kStatusKey)
+        UpdateTooltips();
 }
 
 void Bar::SetIme(const std::wstring& glyph)
@@ -564,6 +564,10 @@ void Bar::SetIme(const std::wstring& glyph)
         return;
     scene_.imePrevGlyph = scene_.imeGlyph;
     scene_.imeGlyph = glyph;
+    if (std::ranges::find(scene_.extras, kImeKey, &SceneItem::key) == scene_.extras.end()) {
+        scene_.imeMs = 0;
+        return;
+    }
     scene_.imeMs = ClockMs();
     Publish(); // content only: the glass does not change
 }
@@ -573,28 +577,39 @@ void Bar::SetUnread(int count)
     if (count == unread_)
         return;
     unread_ = count;
-    Relayout();
+    const auto bell = std::ranges::find(scene_.extras, kNotifyKey, &SceneItem::key);
+    if (bell == scene_.extras.end())
+        return;
+    bell->badge = count;
+    Publish();
+    if (scene_.hoverKey == kNotifyKey)
+        UpdateTooltips();
 }
 
-void Bar::Publish(bool bar)
+void Bar::Publish(Change change)
 {
     {
         std::lock_guard g(lock_);
-        snapshot_.settings = settings_;
-        snapshot_.scene = scene_;
-        snapshot_.window = window_;
-        snapshot_.monitor = monitor_;
-        snapshot_.hmonitor = hmonitor_;
-        snapshot_.displayGeneration = displayGeneration_;
-        snapshot_.scale = scale_;
-        snapshot_.visible = visible_ && !slidOut_;
-        snapshot_.scene.music = music_;
-        snapshot_.panels.clear();
-        for (const auto& [hwnd, p] : panels_)
-            snapshot_.panels.push_back(p);
-        if (bar)
+        if (change == Change::Bar) {
+            if (settingsChanged_) {
+                snapshot_.settings = std::make_shared<const Settings>(settings_);
+                settingsChanged_ = false;
+            }
+            snapshot_.scene = scene_;
+            snapshot_.window = window_;
+            snapshot_.monitor = monitor_;
+            snapshot_.hmonitor = hmonitor_;
+            snapshot_.displayGeneration = displayGeneration_;
+            snapshot_.scale = scale_;
+            snapshot_.visible = visible_ && !slidOut_;
             ++snapshot_.generation;
-        publishSeq_.store(publishSeq_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+        } else if (change == Change::Panel) {
+            snapshot_.panels.clear();
+            for (const auto& [hwnd, p] : panels_)
+                snapshot_.panels.push_back(p);
+        }
+        snapshot_.scene.music = music_;
+        publishSeq_.fetch_add(1, std::memory_order_release);
     }
     SetEvent(wake_);
 }
