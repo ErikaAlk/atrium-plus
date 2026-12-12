@@ -30,6 +30,7 @@ public sealed partial class MainWindow
     {
         if (_page == 8 && index != 8) StopDesignAnimations();
         _page = index;
+        CenterScroll.IsEnabled = _settingsLoaded || _mains[index] == MainAbout;
         for (int i = 0; i < _mains.Length; i++)
         {
             _mains[i].Visibility = i == index ? Visibility.Visible : Visibility.Collapsed;

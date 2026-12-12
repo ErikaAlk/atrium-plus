@@ -673,7 +673,7 @@ internal static class SettingsPersistence
             // 缺失表示首次启动。读取失败时禁止把默认值作为已有设置提交。
             return e is FileNotFoundException ? new(new(), null) : null;
         }
-        if (text.Length == 0) return new(new(), text);
+        if (text.Length == 0) return null;
         try
         {
             if (JsonNode.Parse(text) is JsonObject obj)

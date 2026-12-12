@@ -78,7 +78,7 @@ LSTATUS Change(HKEY root, HANDLE tx, const wchar_t* kind, bool enable, const std
     if (current.Equals(verb)) {
         Value saved, had;
         if ((result = Read(action.value, L"Previous", saved)) || (result = Read(action.value, L"HadPrevious", had))) return result;
-        if (saved.Equals(verb)) return ERROR_INVALID_DATA;
+        if (had.Equals(L"1") && (!saved.Text() || saved.Equals(verb))) return ERROR_INVALID_DATA;
         if (had.Equals(L"1")) result = RegSetValueExW(shell.value, nullptr, 0, saved.type, saved.bytes.data(), DWORD(saved.bytes.size()));
         else if (had.Equals(L"0")) result = RegDeleteValueW(shell.value, nullptr);
         else return ERROR_INVALID_DATA;

@@ -120,8 +120,10 @@ void InspectSettingsFile(const std::wstring& path, SettingsDocument& file)
         return;
     if (bytes.size() >= 3 && bytes.starts_with("\xEF\xBB\xBF"))
         bytes.erase(0, 3);
-    if (bytes.empty())
+    if (bytes.empty()) {
+        state = SettingsFileState::Unreadable;
         return;
+    }
     text = Utf8ToWideText(std::move(bytes));
     if (text.empty()) {
         state = SettingsFileState::Unreadable;
@@ -357,8 +359,6 @@ bool StillCurrent(const std::wstring& path, const SettingsDocument& expected)
     if (!ReadRawFile(path, bytes, exists))
         return false;
     if (!exists)
-        return expected.state == SettingsFileState::Missing;
-    if (bytes.empty() || bytes == "\xEF\xBB\xBF")
         return expected.state == SettingsFileState::Missing;
     return !expected.text.empty() && Utf8ToWideText(std::move(bytes)) == expected.text;
 }

@@ -45,6 +45,23 @@ std::string Reply(const wchar_t* op, const wchar_t* message = nullptr)
     return Narrow(std::wstring(o.Stringify()));
 }
 
+Settings MergePreview(const std::wstring& saved, const Settings& preview, const Settings& updated)
+{
+    const auto edited = preview.ToJson();
+    if (edited == saved)
+        return updated;
+    const auto before = json::JsonObject::Parse(saved);
+    json::JsonObject changes;
+    for (const auto& item : json::JsonObject::Parse(edited)) {
+        const auto key = item.Key();
+        if (!before.HasKey(key) || before.GetNamedValue(key).Stringify() != item.Value().Stringify())
+            changes.SetNamedValue(key, item.Value());
+    }
+    Settings merged;
+    winrt::check_bool(Settings::FromJson(std::wstring(changes.Stringify()), updated, merged));
+    return merged;
+}
+
 std::wstring MakeInstanceId()
 {
     static std::atomic<uint64_t> seq{1};
@@ -182,11 +199,10 @@ Settings SettingsServer::Current()
 
 bool SettingsServer::RefreshFromDisk(const SettingsDocument& file)
 {
-    if (file.text == savedText_ || (file.state != SettingsFileState::Valid && file.state != SettingsFileState::Missing))
+    if (file.text == savedText_ || file.state != SettingsFileState::Valid)
         return false;
-    // txn_ 保证本次读取、检查版本与保存串行。保留当前预览，设置中心收到新版本后会合并草稿。
+    // 只将预览期间主动修改的字段合并到新文件，部分提交仍然以最新设置为准。
     savedText_ = file.text;
-    bool apply = false;
     {
         std::lock_guard g(lock_);
         auto next = file.settings;
@@ -195,13 +211,11 @@ bool SettingsServer::RefreshFromDisk(const SettingsDocument& file)
         const auto previous = saved_.ToJson();
         if (next.ToJson() == previous)
             return false;
-        apply = current_.ToJson() == previous;
+        current_ = MergePreview(previous, current_, next);
         saved_ = std::move(next);
         ++revision_;
-        if (apply)
-            current_ = saved_;
     }
-    if (apply && host_)
+    if (host_)
         PostMessageW(host_, WM_ATRIUM_SETTINGS, 0, 0);
     return true;
 }
@@ -211,7 +225,7 @@ bool SettingsServer::Save(const Settings& s, SettingsDocument& file, std::wstrin
     if (warning)
         warning->clear();
     bool startupChanged = false;
-    if (file.state == SettingsFileState::Corrupt && file.text != savedText_) {
+    if ((file.state == SettingsFileState::Corrupt || file.state == SettingsFileState::Missing) && file.text != savedText_) {
         if (error)
             *error = Tr(L"Could not read the settings file. The original file was kept. Please try again.");
         return false;

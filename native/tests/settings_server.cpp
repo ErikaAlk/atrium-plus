@@ -153,13 +153,25 @@ void CheckExternalSettings(atrium::SettingsServer& server, const fs::path& path,
               reply.GetNamedObject(L"saved").GetNamedNumber(L"height", 0) == 79 && ReadBytes(path) == before,
           "pending commit cannot replace an external change");
 
+    json::JsonObject cancel, preview, changed;
+    cancel.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"cancel"));
+    Check(Transact(pipe, cancel, reply), "clear the previous preview");
+    changed.SetNamedValue(L"margin", json::JsonValue::CreateNumberValue(23));
+    preview.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"preview"));
+    preview.SetNamedValue(L"settings", changed);
+    Check(Transact(pipe, preview, reply) && server.Current().margin == 23, "preview the margin before the external edit");
     external.height = 81;
     Check(atrium::SaveSettingsTo(path.wstring(), external), "write another height outside the core");
     json::JsonObject get;
     get.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"get"));
     Check(Transact(pipe, get, reply) && reply.GetNamedNumber(L"revision", 0) == 7 && reply.GetNamedObject(L"saved").GetNamedNumber(L"height", 0) == 81,
           "get observes external settings");
-    Check(Transact(pipe, get, reply) && reply.GetNamedNumber(L"revision", 0) == 7, "repeated reads do not advance the revision");
+    Check(Transact(pipe, get, reply) && reply.GetNamedNumber(L"revision", 0) == 7 && server.Current().margin == 23 && server.Current().height == 81,
+          "preserve the preview and pick up the new height");
+    commit.SetNamedValue(L"expectedRevision", json::JsonValue::CreateNumberValue(7));
+    commit.SetNamedValue(L"settings", changed);
+    Check(Transact(pipe, commit, reply) && reply.GetNamedString(L"op", L"") == L"ok" && atrium::LoadSettingsFrom(path.wstring()).height == 81,
+          "committing the preview preserves unrelated external edits");
     external.height = 83;
     Check(atrium::SaveSettingsTo(path.wstring(), external), "change the disk before a bar action");
     Check(server.Modify([](atrium::Settings& s) { s.margin = 22; }), "apply a bar action to the latest settings");
@@ -173,7 +185,16 @@ void CheckExternalSettings(atrium::SettingsServer& server, const fs::path& path,
           "external changes made while preparing a replacement are protected");
     Check(atrium::WriteTextFile(path.wstring(), L"{"), "start an external edit");
     Check(!server.Modify([](atrium::Settings& s) { s.margin = 18; }) && ReadBytes(path) == "{", "do not replace incomplete external edits");
+    for (const auto* partial : {L"", L"\uFEFF"}) {
+        Check(atrium::WriteTextFile(path.wstring(), partial), "truncate during an edit");
+        const auto truncated = ReadBytes(path);
+        Check(Transact(pipe, get, reply) && server.Current().height == 83 && !server.Modify([](atrium::Settings& s) { s.margin = 20; }) &&
+                  ReadBytes(path) == truncated,
+              "do not import defaults or overwrite a truncated file");
+    }
 }
+
+void CheckPreviewAndLocks(atrium::SettingsServer& server, const fs::path& cfgPath, const HandleCloser& client);
 
 void CheckSettingsServerLifecycle()
 {
@@ -270,6 +291,16 @@ void CheckSettingsServerLifecycle()
     Check(legacyOk.GetNamedString(L"op", L"") == L"ok" && legacyOk.GetNamedNumber(L"revision", 0) == 4 && server.Current().height == 64,
           "legacy commit advances revision to 4 and updates current");
 
+    CheckPreviewAndLocks(server, cfgPath, client);
+    CheckExternalSettings(server, cfgPath, client.handle, instanceId);
+}
+
+void CheckPreviewAndLocks(atrium::SettingsServer& server, const fs::path& cfgPath, const HandleCloser& client)
+{
+    const auto initial = atrium::LoadSettingsFrom(cfgPath.wstring());
+    json::JsonObject getReq, stalePatch, state{nullptr};
+    getReq.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"get"));
+    stalePatch.SetNamedValue(L"height", json::JsonValue::CreateNumberValue(88));
     json::JsonObject preview;
     preview.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"preview"));
     preview.SetNamedValue(L"settings", stalePatch);
@@ -297,7 +328,7 @@ void CheckSettingsServerLifecycle()
     }
     Check(ReadBytes(cfgPath) == before, "opening an unavailable file leaves the original intact");
     {
-        const fs::path malformed = temp.path / L"invalid-encoding.json";
+        const fs::path malformed = cfgPath.parent_path() / L"invalid-encoding.json";
         const std::string bad = "{\"name\":\"\xFF\"}";
         std::ofstream(malformed, std::ios::binary) << bad;
         atrium::SettingsFileState fileState{};
@@ -312,11 +343,11 @@ void CheckSettingsServerLifecycle()
         held.handle = CreateFileW(cfgPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
         Check(held.handle != INVALID_HANDLE_VALUE, "hold settings file against replacement");
         int calls = 0;
-        Check(!server.Modify([&](atrium::Settings& s) {
+        const bool didSave = server.Modify([&](atrium::Settings& s) {
             ++calls;
             s.margin = 12;
-        }) && calls == 1,
-              "failed save skips preview callback");
+        });
+        Check(!didSave && calls == 1, "failed save skips preview callback");
         Check(!server.TryModify([](atrium::Settings& saved, atrium::Settings& current) {
             saved.margin = current.margin = 12;
             return true;
@@ -335,7 +366,6 @@ void CheckSettingsServerLifecycle()
               server.Current().margin == 12 && atrium::LoadSettingsFrom(cfgPath.wstring()).height == 64 &&
               atrium::LoadSettingsFrom(cfgPath.wstring()).margin == 12,
           "accepted edit keeps unsaved preview distinct");
-    CheckExternalSettings(server, cfgPath, client.handle, instanceId);
 }
 
 struct ReadyTestState {

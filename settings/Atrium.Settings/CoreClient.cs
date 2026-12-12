@@ -408,14 +408,17 @@ internal sealed partial class CoreClient : IDisposable
         var saved = state.Saved.Clone();
         saved.Finder = true;
         var result = await CommitAsync(saved, state.InstanceId, state.Revision);
-        return result.Succeeded ? new CoreState(saved, saved.Clone(), result.InstanceId, result.Revision, state.FromCore) : null;
+        if (result.Succeeded) return new CoreState(saved, saved.Clone(), result.InstanceId, result.Revision, state.FromCore);
+        // 最新文件还未交给设置窗口。恢复写入失败时必须重新同步，才能用它作为下次保存的依据。
+        if (!state.FromCore) _needsFileRead = true;
+        return null;
     }
 
     // Puts a desktop widget in the first free place ("clock", "medium"); null on success.
     public async Task<string?> AddWidgetAsync(string kind, string size)
     {
         var r = await RequestAsync(new JsonObject { ["op"] = "add-widget", ["kind"] = kind, ["size"] = size });
-        if (r == null) return Loc.T("Atrium Plus is not running");
+        if (r == null) return "widget unavailable";
         return r["op"]?.GetValue<string>() == "ok" ? null : r["message"]?.GetValue<string>() ?? "error";
     }
 

@@ -42,6 +42,24 @@ internal static class OfflineSettingsChecks
         var enabled = await first.KeepAssociatedFinderEnabledAsync();
         Check(enabled is { Saved.Finder: true, Saved.Height: 88 } && enabled.Saved.ShowClock == edit.ShowClock,
             "恢复访达时保留其他窗口写入的字段");
+        var changed = enabled!.Saved.Clone();
+        changed.Finder = false;
+        changed.Height = 91;
+        Check((await first.CommitAsync(changed)).Succeeded, "另一个窗口关闭访达");
+        var attributes = File.GetAttributes(path);
+        File.SetAttributes(path, attributes | FileAttributes.ReadOnly);
+        try
+        {
+            Check(await second.KeepAssociatedFinderEnabledAsync() == null && !second.CanSave && second.ShouldReconnect,
+                "重新启用访达失败后等待同步");
+        }
+        finally { File.SetAttributes(path, attributes); }
+        Check(!(await second.CommitAsync(edit)).Succeeded && (await second.GetAsync())?.Saved.Height == 91,
+            "恢复写入失败后不能用原窗口的旧高度覆盖新值");
+        File.WriteAllBytes(path, []);
+        Check(await second.GetAsync() == null && !second.CanSave, "正在编辑的空文件不能视为首次启动");
+        File.WriteAllBytes(path, [0xEF, 0xBB, 0xBF]);
+        Check(await second.GetAsync() == null && !second.CanSave, "不能用默认配置覆盖只有 UTF-8 前导码的文件");
         File.WriteAllText(path, """{"version":2,"height":70}""", new System.Text.UTF8Encoding(true));
         Check((await second.GetAsync())?.Saved is { HideTaskbar: false, Height: 70 }, "旧配置保留系统任务栏且允许 UTF-8 前导码");
         File.WriteAllBytes(path, [123, 34, 255, 34, 58, 49, 125]);

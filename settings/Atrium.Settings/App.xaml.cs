@@ -95,7 +95,7 @@ public partial class App : Application
     // A language change re-creates the window: every XAML string is loaded
     // again in the new language. The snapshots keep edits made while the save
     // was on its way, so the new window can show them as unsaved.
-    internal static void ReloadWindow(int page, BarSettings? current = null, BarSettings? saved = null)
+    internal static MainWindow ReloadWindow(int page, BarSettings? current = null, BarSettings? saved = null)
     {
         _pendingCurrent = current?.Clone();
         _pendingSaved = saved?.Clone();
@@ -105,6 +105,7 @@ public partial class App : Application
         CurrentWindow = window;
         window.Activate();
         old?.Close();
+        return window;
     }
 
     // 新窗口在发起连接前接收旧窗口的草稿。

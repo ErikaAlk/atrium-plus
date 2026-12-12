@@ -122,6 +122,8 @@ void TestStartSelection(const CatalogApp& a, const CatalogApp& b, const CatalogA
     Check(reverse.FolderItem(0, reverse.TileIndex(0), 0) < 0, "a removed shortcut leaves its folder unselected");
     const std::vector<StartMenuTile> windows{{L"folder:1", L"其他", {}, {b, c}, true}, {L"folder:2", L"记事本", {}, {d, a}, true}};
     Check(StartMenuRefresh{reordered, windows, false}.TileIndex(0) == 1, "Windows folder numbers can change between scans");
+    const std::vector<StartMenuTile> ambiguous{{L"folder:1", L"记事本", {}, {b, c}, true}, windows[1]};
+    Check(StartMenuRefresh{reordered, ambiguous, false}.TileIndex(0) < 0, "two folders sharing previous members cannot inherit a rename");
 }
 
 void TestCatalogRefresh()

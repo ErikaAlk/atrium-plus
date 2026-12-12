@@ -7,6 +7,12 @@ public sealed partial class MainWindow
     private DispatcherTimer? _reconnectTimer;
     private bool _reconnecting;
 
+    private MainWindow ReloadSavedLanguage()
+    {
+        Loc.Apply(_session.Saved.Language);
+        return App.ReloadWindow(7, _session.Draft, _session.Saved);
+    }
+
     private async Task ConnectAndLoadAsync()
     {
         // 切换语言会重新创建窗口。即使暂时无法连接，也应保留旧窗口没有提交的编辑。

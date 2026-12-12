@@ -4,6 +4,7 @@
 #include "shell/app_catalog.h"
 
 #include <algorithm>
+#include <iterator>
 #include <span>
 #include <string>
 #include <vector>
@@ -38,7 +39,7 @@ struct StartMenuRefresh {
         if (index < 0 || size_t(index) >= previous.size())
             return -1;
         const auto& old = previous[size_t(index)];
-        auto found = std::ranges::find_if(current, [&](const StartMenuTile& tile) {
+        const auto matches = [&](const StartMenuTile& tile) {
             if (tile.folder != old.folder)
                 return false;
             if (!tile.folder || custom)
@@ -48,8 +49,11 @@ struct StartMenuRefresh {
                 return false;
             return std::ranges::any_of(tile.apps,
                                        [&](const CatalogApp& app) { return std::ranges::find(old.apps, app.id, &CatalogApp::id) != old.apps.end(); });
-        });
-        return found == current.end() ? -1 : int(found - current.begin());
+        };
+        const auto found = std::ranges::find_if(current, matches);
+        if (found == current.end() || std::find_if(std::next(found), current.end(), matches) != current.end())
+            return -1;
+        return int(found - current.begin());
     }
 
     int FolderItem(int before, int after, int selected) const

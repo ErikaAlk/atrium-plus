@@ -37,6 +37,9 @@ bool Check(HKEY root)
     if (ChangeFinderAssociations(root, upper, true, false) || !Write(root, kDriveAction, L"HadPrevious", L"unexpected") ||
         ChangeFinderAssociations(root, exe, false, false) != ERROR_INVALID_DATA || !HasDefault(root, kDirectory, L"Atrium.Finder"))
         return false;
+    if (!Write(root, kDriveAction, L"HadPrevious", L"1") || !Write(root, kDriveAction, L"Previous", std::wstring(L"part\0tail", 9)) ||
+        ChangeFinderAssociations(root, exe, false, true) != ERROR_INVALID_DATA || !HasDefault(root, kDirectory, L"Atrium.Finder"))
+        return false;
     if (!Write(root, kDriveAction, L"HadPrevious", L"0") || !Write(root, kCommand, nullptr, std::wstring(L"part\0tail", 9)) ||
         ChangeFinderAssociations(root, exe, false, true) != ERROR_INVALID_DATA || !HasDefault(root, kDirectory, L"Atrium.Finder"))
         return false;

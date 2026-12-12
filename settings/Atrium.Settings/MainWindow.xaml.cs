@@ -1149,7 +1149,7 @@ public sealed partial class MainWindow : Window, IDisposable
         var sent = _session.Draft.Clone();
         string? instanceId = _session.InstanceId;
         ulong revision = _session.Revision;
-        bool languageChanged = sent.Language != _session.Saved.Language;
+        string previousLanguage = _session.Saved.Language;
         bool restoreFinder = !sent.Finder && _session.Saved.Finder;
         if (restoreFinder && !await RunFinderAssociationAsync(false, verifyOnly: true)) return false;
         if (_updatesClosed || _session.Closed || !CanSaveSettings) return false;
@@ -1181,23 +1181,22 @@ public sealed partial class MainWindow : Window, IDisposable
                 _session.ApplyReconnectSnapshot(recovery.Saved, recovery.Current, recovery.InstanceId, recovery.Revision, _session.DraftVersion);
                 LoadIntoControls();
             }
-            else
-            {
-                ShowMessage(InfoBarSeverity.Error, Loc.T("Could not change folder associations"),
-                    Loc.T("Finder could not be re-enabled. Restore the Windows folder associations before opening folders."));
-            }
             RefreshFinder();
             UpdateButtons();
+            var window = previousLanguage == _session.Saved.Language ? this : ReloadSavedLanguage();
+            window.ShowMessage(InfoBarSeverity.Error, Loc.T("Could not change folder associations"), recovery == null
+                ? Loc.T("Finder could not be re-enabled. Restore the Windows folder associations before opening folders.")
+                : Loc.T("Finder remains enabled because Windows could not restore the previous folder associations."));
             return false;
         }
         if (_updatesClosed || _session.Closed) return false;
         RefreshFinder();
         // The settings window's XAML is Chinese source text: re-create it in
         // the new language, carrying edits made while the save was in flight.
-        if (languageChanged && (!_closePending || _session.HasUnsavedChanges))
+        if (previousLanguage != _session.Saved.Language && (!_closePending || _session.HasUnsavedChanges))
         {
-            Loc.Apply(sent.Language);
-            App.ReloadWindow(7, _session.Draft, _session.Saved);
+            var window = ReloadSavedLanguage();
+            if (result.Warning is { } message) window.ShowMessage(InfoBarSeverity.Warning, Loc.T("Settings saved"), message);
             return true;
         }
         Status.IsOpen = false;
