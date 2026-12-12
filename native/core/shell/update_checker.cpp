@@ -73,13 +73,6 @@ DWORD Delay(int64_t last, int64_t now)
     return last > 0 && last <= now && now - last < kIntervalSeconds ? DWORD((kIntervalSeconds - (now - last)) * 1000) : 0;
 }
 
-std::wstring ExeDirectory()
-{
-    const std::wstring path = ModulePath();
-    const size_t slash = path.find_last_of(L'\\');
-    return slash == std::wstring::npos ? std::wstring{} : path.substr(0, slash);
-}
-
 std::wstring UpdateCache()
 {
     using namespace winrt::Windows::Security::Cryptography;

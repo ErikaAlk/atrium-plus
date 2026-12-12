@@ -63,6 +63,7 @@
 #include <winrt/Windows.Foundation.h>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -202,16 +203,12 @@ std::vector<TaskItem> SyncDisplayBars(const Settings& settings, bool refresh = f
 constexpr GUID kBrightnessSetting = {0x8ffee2c6, 0x2d01, 0x46be, {0xad, 0xb9, 0x39, 0x8a, 0xdd, 0xc5, 0xb4, 0xff}};
 constexpr GUID kVolumeInterface = {0x53f5630d, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}}; // GUID_DEVINTERFACE_VOLUME
 
-std::wstring ExeDir()
-{
-    const auto p = ModulePath();
-    return p.substr(0, p.find_last_of(L'\\'));
-}
-
 // page: the settings app opens on it ("widgets"); an open window just comes to the front.
 void OpenSettings(const wchar_t* page = nullptr)
 {
-    std::wstring dir = ExeDir();
+    const auto dir = ExeDirectory();
+    if (dir.empty())
+        return;
     std::vector<std::wstring> candidates = {dir + L"\\Settings\\Atrium.Settings.exe", dir + L"\\Atrium.Settings.exe"};
     // A development build (native\build\win-x64\Release): the packaged settings app of the same repository.
     for (std::wstring up = dir; IsDevelopmentBuild(); candidates.push_back(up + L"\\dist\\Development\\Atrium\\Settings\\Atrium.Settings.exe")) {
@@ -789,7 +786,7 @@ std::vector<TaskItem> SyncDisplayBars(const Settings& settings, bool refresh, bo
             g_app.secondaryBars.push_back(std::move(bar));
         }
     auto items = BarItems();
-    ForBars([&](Bar& bar) { bar.Apply(settings, items, displays, refresh, workAreaOnly); });
+    ForBars([&](Bar& bar) { bar.Apply(settings, items, g_app.displays, refresh, workAreaOnly); });
     const BarEdge edge = ParseBarEdge(settings.barEdge);
     g_app.widgets->SetBarEdge(edge);
     g_app.stage->SetBarEdge(edge);
@@ -1044,6 +1041,31 @@ void HandleTaskbarCreated()
     if (g_app.widgets)
         g_app.widgets->OnShellRestart();
 }
+
+void HandleBrightness(const POWERBROADCAST_SETTING* setting)
+{
+    if (!setting || setting->PowerSetting != kBrightnessSetting || setting->DataLength != sizeof(DWORD))
+        return;
+    DWORD level;
+    std::memcpy(&level, setting->Data, sizeof(level));
+    g_app.brightness = int(std::min<DWORD>(level, 100));
+    g_app.control->BrightnessChanged(g_app.brightness);
+    g_app.lastStatus.brightness = g_app.brightness;
+    ForBars([](Bar& bar) { bar.SetStatus(g_app.lastStatus); });
+}
+
+void HandlePreparedUpdate()
+{
+    if (!g_app.updates || !g_app.notes)
+        return;
+    g_app.updates->NotifyPrepared([](std::optional<Notice> card, bool silent) {
+        if (card)
+            g_app.notes->Post(std::move(*card), silent);
+        else
+            g_app.notes->ClearPreparedUpdate();
+    });
+}
+
 LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (g_app.tasks && g_app.tasks->HandleMessage(m, w, l))
@@ -1051,15 +1073,7 @@ LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
     if (m == g_app.taskbarCreated && m != 0)
         return HandleTaskbarCreated(), 0;
     switch (m) {
-    case WM_UPDATE_READY:
-        if (g_app.updates && g_app.notes)
-            g_app.updates->NotifyPrepared([](std::optional<Notice> card, bool silent) {
-                if (card)
-                    g_app.notes->Post(std::move(*card), silent);
-                else
-                    g_app.notes->ClearPreparedUpdate();
-            });
-        return 0;
+    case WM_UPDATE_READY: HandlePreparedUpdate(); return 0;
     case WM_TRAY: HandleTrayCallback(w, l); return 0;
     case WM_OPEN_SETTINGS: OpenSettings(); return 0;
     case WM_IME_STATE:
@@ -1085,6 +1099,8 @@ LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_VOLUME: UpdateVolume(); return 0;
     case WM_STATUS: {
         auto status = TakePosted<SystemStatus>(l);
+        if (!status)
+            return 0;
         status->brightness = g_app.brightness;
         g_app.lastStatus = *status;
         ForBars([&](Bar& bar) { bar.SetStatus(*status); });
@@ -1094,15 +1110,8 @@ LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     }
     case WM_POWERBROADCAST:
-        if (w == PBT_POWERSETTINGCHANGE) {
-            const auto* s = reinterpret_cast<const POWERBROADCAST_SETTING*>(l);
-            if (s && s->PowerSetting == kBrightnessSetting && s->DataLength == sizeof(DWORD)) {
-                g_app.brightness = int(std::min<DWORD>(*reinterpret_cast<const DWORD*>(s->Data), 100));
-                g_app.control->BrightnessChanged(g_app.brightness);
-                g_app.lastStatus.brightness = g_app.brightness;
-                ForBars([](Bar& bar) { bar.SetStatus(g_app.lastStatus); });
-            }
-        }
+        if (w == PBT_POWERSETTINGCHANGE)
+            HandleBrightness(reinterpret_cast<const POWERBROADCAST_SETTING*>(l));
         return TRUE;
     case WM_DEVICECHANGE:
         if (HandleDeviceBroadcast(w, l))
@@ -1162,31 +1171,12 @@ LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
 
 std::thread StartLogonUpdate(const Settings& settings)
 {
-    if (!ShouldSyncStartupOnLaunch(IsDevelopmentBuild(), IsRegisteredApplication(ExeDir()), settings.startOnLogin, StartupTurnedOff()))
+    if (!ShouldSyncStartupOnLaunch(IsDevelopmentBuild(), IsRegisteredApplication(ExeDirectory()), settings.startOnLogin, StartupTurnedOff()))
         return {};
     return std::thread([] {
         if (!SetStartOnLogin(true))
             Log(L"startup: could not update the Windows logon entry");
     });
-}
-
-std::optional<int> HandleLaunchCommand(const atrium::CoreLaunchOptions& launch)
-{
-    if (launch.uninstall) {
-        if (MessageBoxW(nullptr, Tr(L"Uninstall Atrium Plus? Your personal settings and desktop widget layout will be kept."), L"Atrium Plus",
-                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) != IDYES)
-            return 0;
-        wchar_t system[MAX_PATH]{};
-        GetSystemDirectoryW(system, MAX_PATH);
-        const std::wstring powershell = std::wstring(system) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
-        const std::wstring arguments = L"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + ExeDir() + L"\\Uninstall.ps1\" -Confirmed";
-        return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", powershell.c_str(), arguments.c_str(), nullptr, SW_HIDE)) > 32 ? 0 : 1;
-    }
-    if (launch.guard)
-        return launch.guardPid ? RunGuard(launch.guardPid, kHostClass) : 1;
-    if (!launch.exitRequested)
-        return std::nullopt;
-    return RequestCoreExit();
 }
 
 void MakeExtras(HINSTANCE instance);
@@ -1381,7 +1371,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     }
     int argumentCount = 0;
     auto* startupArguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
-    std::vector<std::wstring> args(startupArguments, startupArguments + (startupArguments ? argumentCount : 0));
+    if (!startupArguments)
+        return 1;
+    std::vector<std::wstring> args(startupArguments, startupArguments + argumentCount);
     LocalFree(static_cast<HLOCAL>(startupArguments));
     const atrium::CoreLaunchOptions launch = atrium::ParseCoreLaunchOptions(args);
     g_readyEvent = launch.readyEvent;
@@ -1407,7 +1399,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     }
     if (LowIntegrity())
         Log(L"core: running at low integrity (Atrium.exe has a Low label?): settings cannot be saved, the Windows key is left alone");
-    RegisterApplication(ExeDir());
+    RegisterApplication(ExeDirectory());
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS*) -> LONG {
         SystemChrome::EmergencyRestore();
         return EXCEPTION_CONTINUE_SEARCH;

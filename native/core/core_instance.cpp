@@ -2,9 +2,12 @@
 
 #include "guard_process.h"
 #include "host_messages.h"
+#include "launch_args.h"
 #include "localization.h"
 #include "log.h"
 #include "win32_path.h"
+
+#include <shellapi.h>
 
 namespace atrium {
 
@@ -51,6 +54,8 @@ winrt::handle AcquireInstanceMutex(int& exitCode)
     return replacement;
 }
 
+namespace {
+
 int RequestCoreExit()
 {
     // 初始化在创建宿主窗口前就持有互斥锁。此时不能向更新程序报告已退出。
@@ -84,6 +89,30 @@ int RequestCoreExit()
         return 1;
     WaitForGuard();
     return 0;
+}
+
+} // namespace
+
+std::optional<int> HandleLaunchCommand(const CoreLaunchOptions& launch)
+{
+    if (launch.uninstall) {
+        if (MessageBoxW(nullptr, Tr(L"Uninstall Atrium Plus? Your personal settings and desktop widget layout will be kept."), L"Atrium Plus",
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) != IDYES)
+            return 0;
+        wchar_t system[MAX_PATH]{};
+        const UINT length = GetSystemDirectoryW(system, MAX_PATH);
+        const auto directory = ExeDirectory();
+        if (!length || length >= MAX_PATH || directory.empty())
+            return 1;
+        const std::wstring powershell = std::wstring(system) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+        const std::wstring arguments = L"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + directory + L"\\Uninstall.ps1\" -Confirmed";
+        return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", powershell.c_str(), arguments.c_str(), nullptr, SW_HIDE)) > 32 ? 0 : 1;
+    }
+    if (launch.guard)
+        return launch.guardPid ? RunGuard(launch.guardPid, kHostClass) : 1;
+    if (!launch.exitRequested)
+        return std::nullopt;
+    return RequestCoreExit();
 }
 
 std::optional<SettingsDocument> ReadStartupSettings()

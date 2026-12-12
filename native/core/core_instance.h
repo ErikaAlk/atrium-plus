@@ -10,10 +10,11 @@
 
 namespace atrium {
 
+struct CoreLaunchOptions;
 inline constexpr wchar_t kHostClass[] = L"AtriumCoreHost";
 
 winrt::handle AcquireInstanceMutex(int& exitCode);
 std::optional<SettingsDocument> ReadStartupSettings();
-int RequestCoreExit();
+std::optional<int> HandleLaunchCommand(const CoreLaunchOptions& launch);
 
 } // namespace atrium
