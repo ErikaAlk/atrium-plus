@@ -153,13 +153,14 @@ std::wstring SettingsPipeName()
     return L"\\\\.\\pipe\\Atrium.Core." + std::to_wstring(session);
 }
 
-SettingsServer::SettingsServer(HWND host, const Settings& saved, std::wstring pipeName, std::wstring settingsPath)
+SettingsServer::SettingsServer(HWND host, const SettingsDocument& initial, std::wstring pipeName, std::wstring settingsPath)
     : host_(host),
       pipeName_(pipeName.empty() ? SettingsPipeName() : std::move(pipeName)),
       settingsPath_(std::move(settingsPath)),
       instanceId_(MakeInstanceId()),
-      saved_(saved),
-      current_(saved),
+      savedText_(initial.text),
+      saved_(initial.settings),
+      current_(initial.settings),
       quit_(CreateEventW(nullptr, TRUE, FALSE, nullptr))
 {
     thread_ = std::thread([this] { Run(); });
@@ -179,18 +180,51 @@ Settings SettingsServer::Current()
     return current_;
 }
 
-bool SettingsServer::Save(const Settings& s, std::wstring* warning, std::wstring* error) const
+bool SettingsServer::RefreshFromDisk(const SettingsDocument& file)
+{
+    if (file.text == savedText_ || (file.state != SettingsFileState::Valid && file.state != SettingsFileState::Missing))
+        return false;
+    // txn_ 保证本次读取、检查版本与保存串行。保留当前预览，设置中心收到新版本后会合并草稿。
+    savedText_ = file.text;
+    bool apply = false;
+    {
+        std::lock_guard g(lock_);
+        auto next = file.settings;
+        if (!next.pins)
+            next.pins = saved_.pins;
+        const auto previous = saved_.ToJson();
+        if (next.ToJson() == previous)
+            return false;
+        apply = current_.ToJson() == previous;
+        saved_ = std::move(next);
+        ++revision_;
+        if (apply)
+            current_ = saved_;
+    }
+    if (apply && host_)
+        PostMessageW(host_, WM_ATRIUM_SETTINGS, 0, 0);
+    return true;
+}
+
+bool SettingsServer::Save(const Settings& s, SettingsDocument& file, std::wstring* warning, std::wstring* error)
 {
     if (warning)
         warning->clear();
     bool startupChanged = false;
-    const bool ok = settingsPath_.empty() ? SaveSettings(s, error, &startupChanged) : SaveSettingsTo(settingsPath_, s, error);
-    if (ok && settingsPath_.empty() && startupChanged && !SetStartOnLogin(s.startOnLogin)) {
+    if (file.state == SettingsFileState::Corrupt && file.text != savedText_) {
+        if (error)
+            *error = Tr(L"Could not read the settings file. The original file was kept. Please try again.");
+        return false;
+    }
+    if (!SaveSettingsDocument(EffectiveSettingsPath(), s, file, error, {}, &startupChanged))
+        return false;
+    savedText_ = std::move(file.text);
+    if (settingsPath_.empty() && startupChanged && !SetStartOnLogin(s.startOnLogin)) {
         Log(L"settings: settings saved, but Windows startup could not be changed");
         if (warning)
             *warning = Tr(L"Settings were saved, but Windows startup could not be changed. Toggle Start with Windows again, then save.");
     }
-    return ok;
+    return true;
 }
 
 std::wstring SettingsServer::EffectiveSettingsPath() const { return settingsPath_.empty() ? SettingsPath() : settingsPath_; }
@@ -210,6 +244,8 @@ bool SettingsServer::TryModify(const std::function<bool(Settings&, Settings&)>& 
 bool SettingsServer::CommitModification(const std::function<bool(Settings&, Settings&)>& prepare, const std::function<void(Settings&)>& afterSave)
 {
     std::lock_guard t(txn_);
+    auto file = ReadSettingsDocument(EffectiveSettingsPath());
+    RefreshFromDisk(file);
     Settings saved, current;
     {
         std::lock_guard g(lock_);
@@ -219,7 +255,7 @@ bool SettingsServer::CommitModification(const std::function<bool(Settings&, Sett
     if (!prepare(saved, current))
         return false;
     saved.Clamp();
-    if (!Save(saved)) {
+    if (!Save(saved, file)) {
         Log(L"settings: could not save %s", EffectiveSettingsPath().c_str());
         return false;
     }
@@ -363,6 +399,12 @@ std::string SettingsServer::Handle(const std::string& request)
     }
 
     std::lock_guard t(txn_);
+    SettingsDocument file;
+    bool externalChange = false;
+    if (op == L"get" || op == L"commit") {
+        file = ReadSettingsDocument(EffectiveSettingsPath());
+        externalChange = RefreshFromDisk(file);
+    }
     Settings saved, current;
     uint64_t revision = 1;
     {
@@ -394,10 +436,10 @@ std::string SettingsServer::Handle(const std::string& request)
         if (!Settings::FromJson(std::wstring(o.GetNamedObject(L"settings").Stringify()), current, next))
             return Reply(L"error", L"invalid settings");
         if (op == L"commit") {
-            if (!MatchesExpected(o, instanceId_, revision))
+            if (externalChange || !MatchesExpected(o, instanceId_, revision))
                 return ConflictReply(instanceId_, revision, saved, current);
             std::wstring warning, error;
-            if (!Save(next, &warning, &error)) {
+            if (!Save(next, file, &warning, &error)) {
                 Log(L"pipe: could not save settings (%s)", EffectiveSettingsPath().c_str());
                 return Reply(L"error", error.empty() ? L"could not save settings" : error.c_str());
             }

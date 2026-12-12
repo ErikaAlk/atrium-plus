@@ -137,6 +137,44 @@ bool Transact(HANDLE pipe, const json::JsonObject& req, json::JsonObject& out)
     return json::JsonObject::TryParse(Widen(reply), out);
 }
 
+void CheckExternalSettings(atrium::SettingsServer& server, const fs::path& path, HANDLE pipe, const std::wstring& instanceId)
+{
+    auto external = atrium::LoadSettingsFrom(path.wstring());
+    external.height = 79;
+    Check(atrium::SaveSettingsTo(path.wstring(), external), "write a different height outside the core");
+    const auto before = ReadBytes(path);
+    json::JsonObject patch, commit, reply{nullptr};
+    patch.SetNamedValue(L"height", json::JsonValue::CreateNumberValue(64));
+    commit.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"commit"));
+    commit.SetNamedValue(L"settings", patch);
+    commit.SetNamedValue(L"instanceId", json::JsonValue::CreateStringValue(instanceId));
+    commit.SetNamedValue(L"expectedRevision", json::JsonValue::CreateNumberValue(5));
+    Check(Transact(pipe, commit, reply) && reply.GetNamedString(L"op", L"") == L"conflict" && reply.GetNamedNumber(L"revision", 0) == 6 &&
+              reply.GetNamedObject(L"saved").GetNamedNumber(L"height", 0) == 79 && ReadBytes(path) == before,
+          "pending commit cannot replace an external change");
+
+    external.height = 81;
+    Check(atrium::SaveSettingsTo(path.wstring(), external), "write another height outside the core");
+    json::JsonObject get;
+    get.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"get"));
+    Check(Transact(pipe, get, reply) && reply.GetNamedNumber(L"revision", 0) == 7 && reply.GetNamedObject(L"saved").GetNamedNumber(L"height", 0) == 81,
+          "get observes external settings");
+    Check(Transact(pipe, get, reply) && reply.GetNamedNumber(L"revision", 0) == 7, "repeated reads do not advance the revision");
+    external.height = 83;
+    Check(atrium::SaveSettingsTo(path.wstring(), external), "change the disk before a bar action");
+    Check(server.Modify([](atrium::Settings& s) { s.margin = 22; }), "apply a bar action to the latest settings");
+    const auto result = atrium::LoadSettingsFrom(path.wstring());
+    Check(result.height == 83 && result.margin == 22, "bar action preserves the unrelated external edit");
+    auto older = atrium::ReadSettingsDocument(path.wstring());
+    external.height = 85;
+    Check(atrium::SaveSettingsTo(path.wstring(), external), "edit the file after it was read");
+    const auto mostRecent = ReadBytes(path);
+    Check(!atrium::SaveSettingsDocument(path.wstring(), result, older, nullptr, {}, nullptr) && ReadBytes(path) == mostRecent,
+          "external changes made while preparing a replacement are protected");
+    Check(atrium::WriteTextFile(path.wstring(), L"{"), "start an external edit");
+    Check(!server.Modify([](atrium::Settings& s) { s.margin = 18; }) && ReadBytes(path) == "{", "do not replace incomplete external edits");
+}
+
 void CheckSettingsServerLifecycle()
 {
     TempDir temp(L"atrium-pipe-test-");
@@ -147,7 +185,7 @@ void CheckSettingsServerLifecycle()
     Check(atrium::SaveSettingsTo(cfgPath.wstring(), initial), "seed initial temp settings.json");
 
     const std::wstring pipeName = L"\\\\.\\pipe\\Atrium.Core.Test." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
-    atrium::SettingsServer server(nullptr, initial, pipeName, cfgPath.wstring());
+    atrium::SettingsServer server(nullptr, atrium::LoadSettingsDocument(cfgPath.wstring()), pipeName, cfgPath.wstring());
     Check(WaitForServerReady(server), "SettingsServer becomes ready on custom pipe name");
 
     HandleCloser client;
@@ -297,6 +335,7 @@ void CheckSettingsServerLifecycle()
               server.Current().margin == 12 && atrium::LoadSettingsFrom(cfgPath.wstring()).height == 64 &&
               atrium::LoadSettingsFrom(cfgPath.wstring()).margin == 12,
           "accepted edit keeps unsaved preview distinct");
+    CheckExternalSettings(server, cfgPath, client.handle, instanceId);
 }
 
 struct ReadyTestState {
@@ -343,7 +382,7 @@ void CheckSettingsServerPostsReadyMessage()
     {
         const std::wstring pipeName =
             L"\\\\.\\pipe\\Atrium.Core.ReadyTest." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
-        atrium::SettingsServer server(hwnd, initial, pipeName, cfgPath.wstring());
+        atrium::SettingsServer server(hwnd, atrium::LoadSettingsDocument(cfgPath.wstring()), pipeName, cfgPath.wstring());
         state.server = &server;
 
         const ULONGLONG deadline = GetTickCount64() + 5000;

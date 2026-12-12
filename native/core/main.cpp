@@ -1187,18 +1187,7 @@ std::optional<int> HandleLaunchCommand(const atrium::CoreLaunchOptions& launch)
         return launch.guardPid ? RunGuard(launch.guardPid, kHostClass) : 1;
     if (!launch.exitRequested)
         return std::nullopt;
-    HWND other = atrium::FindWindowForExecutable(kHostClass);
-    if (!other)
-        return 0;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(other, &pid);
-    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
-    PostMessageW(other, WM_CLOSE, 0, 0);
-    const DWORD wait = process ? WaitForSingleObject(process, 10000) : WAIT_FAILED;
-    if (process)
-        CloseHandle(process);
-    WaitForGuard();
-    return wait == WAIT_OBJECT_0 ? 0 : 1;
+    return RequestCoreExit();
 }
 
 void MakeExtras(HINSTANCE instance);
@@ -1244,8 +1233,9 @@ void OnTasksChanged()
         Log(L"tasks: changes took %.0f ms (stage/tray %.0f, items %.0f, bar/genie %.0f)", t3 - t0, t1 - t0, t2 - t1, t3 - t2);
 }
 
-void InitializeSubsystems(HINSTANCE instance, Settings& settings)
+void InitializeSubsystems(HINSTANCE instance, SettingsDocument& initial)
 {
+    auto& settings = initial.settings;
     g_app.bar = std::make_unique<Bar>(instance, g_app.capturable);
     g_app.activeBar = g_app.bar.get();
     Surface::SetGlassHost(g_app.bar.get());
@@ -1311,7 +1301,7 @@ void InitializeSubsystems(HINSTANCE instance, Settings& settings)
     ConfigureBar(*g_app.bar);
     g_app.displaysReady = true;
     ApplySettings(settings);
-    g_app.server = std::make_unique<SettingsServer>(g_app.host, settings);
+    g_app.server = std::make_unique<SettingsServer>(g_app.host, initial);
     g_app.start->onSize = [](const std::wstring& name) { g_app.server->Modify([&](Settings& s) { s.startSize = name; }); };
     g_app.start->onIcon = [](const std::wstring& name) { g_app.server->Modify([&](Settings& s) { s.startIcon = name; }); };
     if (settings.startSize.empty())
@@ -1434,7 +1424,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     g_app.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     ChangeWindowMessageFilterEx(g_app.host, g_app.taskbarCreated, MSGFLT_ALLOW, nullptr);
 
-    Settings settings = std::move(*initial);
+    auto& settings = initial->settings;
     SetLanguage(settings.language);
     std::thread startupThread = StartLogonUpdate(settings);
     if (!settings.pins) {
@@ -1446,7 +1436,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     if (settings.remoteVisible)
         Log(L"core: remote-control mode on: Atrium shows in every capture, the glass shows the wallpaper");
 
-    InitializeSubsystems(instance, settings);
+    InitializeSubsystems(instance, *initial);
+    initial.reset();
     AddTrayIcon();
     UpdateStatus();
     g_app.brightnessNotify = RegisterPowerSettingNotification(g_app.host, &kBrightnessSetting, DEVICE_NOTIFY_WINDOW_HANDLE);

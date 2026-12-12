@@ -4,7 +4,7 @@
 #pragma once
 
 #include "host_messages.h"
-#include "settings.h"
+#include "settings_document.h"
 
 #include <windows.h>
 
@@ -21,7 +21,7 @@ std::wstring SettingsPipeName();
 
 class SettingsServer {
 public:
-    SettingsServer(HWND host, const Settings& saved, std::wstring pipeName = {}, std::wstring settingsPath = {});
+    SettingsServer(HWND host, const SettingsDocument& initial, std::wstring pipeName = {}, std::wstring settingsPath = {});
     ~SettingsServer();
     SettingsServer(const SettingsServer&) = delete;
     SettingsServer& operator=(const SettingsServer&) = delete;
@@ -40,13 +40,15 @@ private:
     void Serve(HANDLE pipe);
     std::string Handle(const std::string& request);
     void SetCurrent(const Settings& s);
-    bool Save(const Settings& s, std::wstring* warning = nullptr, std::wstring* error = nullptr) const;
+    bool RefreshFromDisk(const SettingsDocument& file);
+    bool Save(const Settings& s, SettingsDocument& file, std::wstring* warning = nullptr, std::wstring* error = nullptr);
     std::wstring EffectiveSettingsPath() const;
 
     HWND host_;
     std::wstring pipeName_;
     std::wstring settingsPath_;
     std::wstring instanceId_;
+    std::wstring savedText_;
     // txn_: one change at a time, from reading the settings to writing the
     // file (the pipe's thread and the UI thread's Modify); lock_ guards the fields.
     std::mutex txn_, lock_;

@@ -114,6 +114,7 @@ internal sealed partial class CoreClient : IDisposable
     private NamedPipeClientStream? _pipe;
     private bool _connectionLost;
     private SettingsFileSnapshot? _fileSnapshot;
+    private int _externalVersion;
     private bool _needsFileRead = true;
     internal static bool Development
     {
@@ -269,6 +270,7 @@ internal sealed partial class CoreClient : IDisposable
                 message.Write(_readBuffer, 0, n);
                 if (message.Length > 1024 * 1024) throw new IOException(Loc.T("The core's reply was too large"));
             } while (!pipe.IsMessageComplete);
+            if (!ReferenceEquals(pipe, _pipe)) return null;
             var reply = JsonNode.Parse(message.GetBuffer().AsSpan(0, (int)message.Length));
             return reply is JsonObject ? reply : null;
         }
@@ -293,7 +295,9 @@ internal sealed partial class CoreClient : IDisposable
     {
         var pipe = _pipe;
         var r = await RequestAsync(new JsonObject { ["op"] = "get" });
-        if (pipe != null && ReferenceEquals(pipe, _pipe))
+        // 已断开的旧请求不能把离线文件设为保存依据。只有下一次同步才接收新的来源。
+        if (!ReferenceEquals(pipe, _pipe)) return null;
+        if (pipe != null)
         {
             string? path = ParseNonEmptyString(r?["path"]);
             if (r != null && ParseNonEmptyString(r["op"]) == "state" && r["saved"] is JsonObject saved && r["current"] is JsonObject current &&
@@ -336,6 +340,7 @@ internal sealed partial class CoreClient : IDisposable
         }
         if (Connected)
             return await SendCommitAsync(s, expectedInstanceId ?? InstanceId, expectedRevision > 0 ? expectedRevision : Revision);
+        int externalVersion = Volatile.Read(ref _externalVersion);
         var snapshot = s.Clone();
         bool entered = false;
         try
@@ -348,12 +353,10 @@ internal sealed partial class CoreClient : IDisposable
                     CommitStatus.Error,
                     Error: Loc.T("The connection to the core was lost; the save result is not confirmed. Reconnect and check the saved settings."));
             }
-            if (Connected)
-            {
-                _io.Release();
-                entered = false;
-                return await SendCommitAsync(snapshot, expectedInstanceId ?? InstanceId, expectedRevision > 0 ? expectedRevision : Revision);
-            }
+            if (Connected) return new(CommitStatus.Error, Error: BusyMessage);
+            // 前一份草稿遇到外部更改时，队列中基于同一份旧文件的草稿也需要合并。
+            if (externalVersion != Volatile.Read(ref _externalVersion))
+                return new(CommitStatus.Conflict, _fileSnapshot!.Settings.Clone());
             var result = await Task.Run(() => CommitOffline(snapshot));
             LastSaveWarning = result.Warning;
             return result;
@@ -387,7 +390,8 @@ internal sealed partial class CoreClient : IDisposable
             if (conflict)
             {
                 disk.Settings.Pins ??= ImportTaskbarPins();
-                return new(CommitStatus.Conflict, disk.Settings);
+                Interlocked.Increment(ref _externalVersion);
+                return new(CommitStatus.Conflict, disk.Settings.Clone());
             }
             return new(CommitStatus.Saved, Warning: startupChanged ? ApplyWindowsStartup(snapshot) : null);
         }
@@ -477,6 +481,7 @@ internal sealed partial class CoreClient : IDisposable
             entered = true;
             var disk = await Task.Run(() => ReadFile(_settingsPath));
             if (_lifetime.IsCancellationRequested || _connectionLost || _pipe != null) return null;
+            if (disk?.Contents != _fileSnapshot?.Contents) Interlocked.Increment(ref _externalVersion);
             _fileSnapshot = disk;
             _needsFileRead = disk == null;
             ConnectionError = disk == null ? ReadError : null;
