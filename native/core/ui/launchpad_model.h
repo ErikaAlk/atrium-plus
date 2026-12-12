@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -90,6 +91,25 @@ inline LaunchpadSlice PageSlice(size_t count, int page, int perPage)
     if (begin >= count)
         return {};
     return {begin, std::min(count, begin + static_cast<size_t>(perPage))};
+}
+
+inline constexpr size_t kLaunchpadCoverIcons = 9;
+
+template<class App>
+std::vector<std::wstring> LaunchpadPageIds(const std::vector<App>& shown, const std::vector<App>& system, std::wstring_view folderId, int page, int perPage)
+{
+    const auto slice = PageSlice(shown.size(), page, perPage);
+    std::vector<std::wstring> ids;
+    ids.reserve(slice.end - slice.begin);
+    for (size_t i = slice.begin; i < slice.end; ++i) {
+        if (shown[i].id == folderId) {
+            for (size_t j = 0; j < system.size() && j < kLaunchpadCoverIcons; ++j)
+                ids.push_back(system[j].id);
+        } else {
+            ids.push_back(shown[i].id);
+        }
+    }
+    return ids;
 }
 
 inline int MoveSelection(int sel, int dx, int dy, int count, int cols, int rows, int& page)

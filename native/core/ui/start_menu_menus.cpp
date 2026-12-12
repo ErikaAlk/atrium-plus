@@ -80,7 +80,7 @@ void StartMenu::OpenSyncMenu()
                                       {Tr(L"Pinned apps and folders"), kSyncBoth},
                                       {Tr(L"Pinned apps only"), kSyncPins},
                                       {Tr(L"Folders and their apps only"), kSyncFolders}};
-    if (!catalog_.Loaded())
+    if (!view_->loaded || pendingSync_.on)
         for (MenuEntry& e : entries)
             e.disabled = true;
     menuOpen_ = true;
@@ -98,31 +98,33 @@ void StartMenu::OpenSyncMenu()
 // it is; hidden apps stay hidden.
 void StartMenu::SyncFromWindows(bool pins, bool folders, bool refresh)
 {
-    if (refresh && catalog_.StartMenuUsesXml())
-        pendingSync_ = {true, pins, folders}, catalog_.Refresh(true);
-    pins_ = catalog_.StartPins();
+    if (refresh) {
+        pendingSync_ = {true, pins, folders};
+        catalog_.Refresh(true);
+        return;
+    }
     const bool win10Both = pins && folders && catalog_.StartMenuUsesXml();
-    const std::vector<CatalogFolder> windowsFolders = win10Both ? catalog_.StartPinGroups() : folders ? catalog_.StartFolders() : std::vector<CatalogFolder>{};
+    const auto& windowsFolders = win10Both ? view_->pinGroups : view_->folders;
     size_t apps = 0, newFolders = 0;
     Arrange([&](std::vector<StartTile>& tiles) {
         if (pins && !win10Both)
-            for (const CatalogApp& p : pins_)
+            for (const CatalogApp& p : view_->pins)
                 if (!TileHasApp(tiles, p.id) && !Hidden(p.id)) {
                     tiles.push_back({p.id, p.name, {}});
                     ++apps;
                 }
-        for (const CatalogFolder& f : windowsFolders)
-            MergeWindowsFolder(tiles, f, win10Both, layout_.hidden, apps, newFolders);
+        if (folders)
+            for (const CatalogFolder& f : windowsFolders)
+                MergeWindowsFolder(tiles, f, win10Both, layout_.hidden, apps, newFolders);
+        if (pins) {
+            layout_.windowsPins.clear();
+            for (const CatalogApp& p : view_->pins)
+                layout_.windowsPins.push_back(p.id);
+            layout_.windowsPinsKnown = true;
+        }
     });
-    if (pins) {
-        layout_.windowsPins.clear();
-        for (const CatalogApp& p : pins_)
-            layout_.windowsPins.push_back(p.id);
-        layout_.windowsPinsKnown = true;
-        SaveStartLayout(layout_);
-    }
-    Log(L"start: synced with the Windows start menu: %zu app(s), %zu new folder(s) (%zu pins, %zu folders there)", apps, newFolders, pins_.size(),
-        windowsFolders.size());
+    Log(L"start: synced with the Windows start menu: %zu app(s), %zu new folder(s) (%zu pins, %zu folders there)", apps, newFolders, view_->pins.size(),
+        folders ? windowsFolders.size() : size_t(0));
 }
 
 std::vector<MenuEntry> StartMenu::BuildContextEntries(const std::wstring& id, CatalogApp& app, std::wstring& folderKey) const

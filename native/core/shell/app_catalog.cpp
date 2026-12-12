@@ -24,6 +24,14 @@ namespace atrium {
 
 namespace {
 
+constexpr size_t kIconBudget = 16 * 1024 * 1024;
+constexpr size_t kIconCount = 512;
+
+size_t PrefetchLimit(int px)
+{
+    return std::min(kIconCount / 2, kIconBudget / 2 / (size_t(px) * px * 4));
+}
+
 std::wstring Fold(const std::wstring& s)
 {
     std::wstring out(s);
@@ -307,35 +315,17 @@ void AppCatalog::Refresh(bool forceLayout)
     cv_.notify_all();
 }
 
-bool AppCatalog::Loaded() const
+std::shared_ptr<const CatalogSnapshot> AppCatalog::Snapshot() const
 {
     std::lock_guard g(mutex_);
-    return loaded_;
+    return snapshot_;
 }
 
-std::vector<CatalogApp> AppCatalog::Apps() const
-{
-    std::lock_guard g(mutex_);
-    return apps_;
-}
-
-std::vector<CatalogApp> AppCatalog::StartPins() const
-{
-    std::lock_guard g(mutex_);
-    return startPins_;
-}
-
-std::vector<CatalogFolder> AppCatalog::StartPinGroups() const
-{
-    std::lock_guard g(mutex_);
-    return startPinGroups_;
-}
-
-std::vector<CatalogFolder> AppCatalog::StartFolders() const
-{
-    std::lock_guard g(mutex_);
-    return startFolders_;
-}
+bool AppCatalog::Loaded() const { return Snapshot()->loaded; }
+std::vector<CatalogApp> AppCatalog::Apps() const { return Snapshot()->apps; }
+std::vector<CatalogApp> AppCatalog::StartPins() const { return Snapshot()->pins; }
+std::vector<CatalogFolder> AppCatalog::StartPinGroups() const { return Snapshot()->pinGroups; }
+std::vector<CatalogFolder> AppCatalog::StartFolders() const { return Snapshot()->folders; }
 
 void AppCatalog::PrefetchStartIcons(int px)
 {
@@ -355,15 +345,20 @@ void AppCatalog::QueuePrefetch()
 {
     if (prefetchPx_ <= 0)
         return;
+    size_t remaining = PrefetchLimit(prefetchPx_);
     auto queue = [&](const std::wstring& id) {
+        if (!remaining)
+            return;
+        --remaining;
         auto key = std::make_pair(id, prefetchPx_);
         if (!icons_.contains(key))
             QueueIcon(key, true);
     };
-    for (const CatalogApp& app : startPins_)
-        queue(app.id);
     for (const std::wstring& id : startIds_)
         queue(id);
+    for (const CatalogApp& app : snapshot_->pins)
+        if (!startIds_.contains(app.id))
+            queue(app.id);
     cv_.notify_all();
 }
 
@@ -383,15 +378,25 @@ IconImage AppCatalog::Icon(const std::wstring& id, int px)
 
 bool AppCatalog::QueueIcon(const std::pair<std::wstring, int>& key, bool prefetch)
 {
-    if (requested_.contains(key))
+    if (requested_.contains(key)) {
+        // 已开始读取时只补上完成通知，队列中的任务则优先读取。
+        if (!prefetch && foreground_.insert(key).second) {
+            if (auto it = std::ranges::find(prefetchJobs_, key); it != prefetchJobs_.end()) {
+                prefetchJobs_.erase(it);
+                iconJobs_.push_back(key);
+            }
+        }
         return false;
+    }
     if (auto it = failed_.find(key); it != failed_.end() && (it->second.attempts >= 3 || GetTickCount64() - it->second.time < 2000))
         return false;
     requested_.insert(key);
     if (prefetch)
-        iconJobs_.push_front(key);
-    else
+        prefetchJobs_.push_back(key);
+    else {
+        foreground_.insert(key);
         iconJobs_.push_back(key);
+    }
     return true;
 }
 
@@ -399,12 +404,11 @@ void AppCatalog::PrefetchIcons(const std::vector<std::wstring>& ids, int px)
 {
     px = std::clamp(px, 8, 512);
     std::lock_guard g(mutex_);
-    aheadIcons_.clear();
-    for (const std::wstring& id : ids) {
-        auto key = std::make_pair(id, px);
-        aheadIcons_.insert(key);
+    const size_t count = std::min(ids.size(), PrefetchLimit(px));
+    for (size_t i = 0; i < count; ++i) {
+        auto key = std::make_pair(ids[i], px);
         if (!icons_.contains(key))
-            QueueIcon(key, false); // behind what is on screen, in the list's order
+            QueueIcon(key, true);
     }
     cv_.notify_all();
 }
@@ -437,29 +441,33 @@ void AppCatalog::SetVisibleIcons(VisibleIconsOwner owner, const std::vector<std:
     PruneIcons();
 }
 
-void AppCatalog::PruneIcons()
+void AppCatalog::PruneIcons(bool discardStale)
 {
     auto protectedIcon = [&](const auto& key) {
-        return visibleIcons_[0].contains(key) || visibleIcons_[1].contains(key) || requested_.contains(key) || aheadIcons_.contains(key) ||
-               (key.second == prefetchPx_ &&
-                (startIds_.contains(key.first) || std::any_of(startPins_.begin(), startPins_.end(), [&](const auto& app) { return app.id == key.first; })));
+        return visibleIcons_[0].contains(key) || visibleIcons_[1].contains(key);
     };
-    auto staleIcon = [&](const auto& entry) {
-        return loaded_ && !liveIds_.contains(entry.first.first) && !startIds_.contains(entry.first.first) && !protectedIcon(entry.first);
-    };
-    std::erase_if(icons_, staleIcon);
-    std::erase_if(failed_, staleIcon);
-    size_t bytes = 0;
-    for (const auto& [key, icon] : icons_)
-        bytes += icon.image.bgra.size();
-    while (bytes > 16 * 1024 * 1024 || icons_.size() > 512) {
+    if (discardStale) {
+        std::erase_if(prefetchJobs_, [&](const auto& key) {
+            if (liveIds_.contains(key.first) || startIds_.contains(key.first) || protectedIcon(key))
+                return false;
+            requested_.erase(key);
+            return true;
+        });
+        std::erase_if(icons_, [&](const auto& entry) {
+            if (liveIds_.contains(entry.first.first) || startIds_.contains(entry.first.first) || protectedIcon(entry.first))
+                return false;
+            iconBytes_ -= entry.second.image.bgra.size();
+            return true;
+        });
+    }
+    while (iconBytes_ > kIconBudget || icons_.size() > kIconCount) {
         auto victim = icons_.end();
         for (auto it = icons_.begin(); it != icons_.end(); ++it)
             if (!protectedIcon(it->first) && (victim == icons_.end() || it->second.used < victim->second.used))
                 victim = it;
         if (victim == icons_.end())
             break;
-        bytes -= victim->second.image.bgra.size();
+        iconBytes_ -= victim->second.image.bgra.size();
         icons_.erase(victim);
     }
     while (failed_.size() > 512) {
@@ -527,53 +535,59 @@ void AppCatalog::RunRefresh(bool forceLayout)
     // (syncing from Windows) is answered all the same, the start menu waits for it.
     if (!appsChanged && !layoutChanged && !forceLayout)
         return;
-    std::vector<CatalogApp> apps;
-    std::vector<CatalogFolder> folders;
+    const auto previous = Snapshot();
+    auto next = std::make_shared<CatalogSnapshot>();
     if (appsChanged) {
         const ULONGLONG t0 = GetTickCount64();
-        apps = Enumerate();
-        StampInstalled(apps);
-        Log(L"catalog: %zu apps in %llu ms", apps.size(), GetTickCount64() - t0);
-        folders = ReadStartMenuFolders(apps);
+        next->apps = Enumerate();
+        StampInstalled(next->apps);
+        next->search.reserve(next->apps.size());
+        next->launchable.reserve(next->apps.size());
+        for (const auto& app : next->apps) {
+            if (IsLaunchable(app))
+                next->launchable.push_back(next->search.size());
+            next->search.emplace_back(app);
+        }
+        std::ranges::stable_sort(next->launchable, {}, [&](size_t i) { return next->apps[i].installed; });
+        Log(L"catalog: %zu apps in %llu ms", next->apps.size(), GetTickCount64() - t0);
+        next->folders = ReadStartMenuFolders(next->apps);
     } else {
-        std::lock_guard g(mutex_);
-        apps = apps_;
-        folders = startFolders_;
+        *next = *previous;
     }
-    std::vector<CatalogFolder> pinGroups;
-    std::vector<CatalogApp> pins = ResolveStartLayoutPins(apps, pinGroups);
+    next->pins = ResolveStartLayoutPins(next->apps, next->pinGroups);
+    next->loaded = true;
+    // 消息到达前可能已经发生下一次普通刷新，保留最近一次手动同步的结果。
+    next->syncSucceeded = forceLayout ? layoutChanged : previous->syncSucceeded;
+    std::set<std::wstring> live;
+    for (const auto& app : next->apps)
+        live.insert(app.id);
+    for (const auto& app : next->pins)
+        live.insert(app.id);
+    for (const auto& folder : next->folders)
+        for (const auto& app : folder.apps)
+            live.insert(app.id);
     {
         std::lock_guard g(mutex_);
-        apps_ = std::move(apps);
-        startPins_ = std::move(pins);
-        startPinGroups_ = std::move(pinGroups);
-        startFolders_ = std::move(folders);
-        liveIds_.clear();
-        for (const auto& app : apps_)
-            liveIds_.insert(app.id);
-        for (const auto& app : startPins_)
-            liveIds_.insert(app.id);
-        for (const auto& folder : startFolders_) {
-            for (const auto& app : folder.apps)
-                liveIds_.insert(app.id);
-        }
-        liveIds_.insert(startIds_.begin(), startIds_.end());
+        snapshot_ = std::move(next);
+        liveIds_.swap(live);
         failed_.clear(); // catalogue changes allow another bounded attempt
-        loaded_ = true;
-        PruneIcons();
+        PruneIcons(true);
         QueuePrefetch();
     }
-    PostMessageW(notify_, msg_, 0, 0);
+    PostMessageW(notify_, msg_, 0, forceLayout ? 1 : 0);
 }
 
 void AppCatalog::RunIconJob(const std::pair<std::wstring, int>& job)
 {
     IconImage img;
     LoadShellImage(ShellTarget(job.first), job.second, img);
+    bool notify = false;
     {
         std::lock_guard g(mutex_);
         requested_.erase(job);
+        notify = foreground_.erase(job) != 0;
         if (!img.Empty()) {
+            iconBytes_ += img.bgra.size();
             icons_[job] = {std::move(img), ++iconUse_};
             failed_.erase(job);
         } else {
@@ -583,7 +597,8 @@ void AppCatalog::RunIconJob(const std::pair<std::wstring, int>& job)
         }
         PruneIcons();
     }
-    PostMessageW(notify_, msg_, 1, 0);
+    if (notify)
+        PostMessageW(notify_, msg_, 1, 0);
 }
 
 void AppCatalog::Worker()
@@ -596,19 +611,22 @@ void AppCatalog::Worker()
         std::pair<std::wstring, int> job;
         {
             std::unique_lock g(mutex_);
-            cv_.wait(g, [&] { return stop_ || refresh_ || !iconJobs_.empty(); });
+            cv_.wait(g, [&] { return stop_ || refresh_ || !iconJobs_.empty() || !prefetchJobs_.empty(); });
             if (stop_)
                 break;
             if (!iconJobs_.empty()) {
                 // Icons before a refresh (it takes about a second); newest
                 // requests first: they are what is on screen now.
-                job = iconJobs_.back();
+                job = std::move(iconJobs_.back());
                 iconJobs_.pop_back();
-            } else {
+            } else if (refresh_) {
                 refresh = true;
                 refresh_ = false;
                 forceLayout = forceLayout_;
                 forceLayout_ = false;
+            } else {
+                job = std::move(prefetchJobs_.front());
+                prefetchJobs_.pop_front();
             }
         }
         if (refresh)
@@ -687,22 +705,30 @@ PinnedApp AppCatalog::PinFor(const CatalogApp& app)
     return p;
 }
 
-bool AppCatalog::Matches(const CatalogApp& app, const std::wstring& query)
+AppSearchKey::AppSearchKey(const CatalogApp& app) : name(Fold(app.name)), initials(NameInitials(app.name))
 {
-    if (query.empty())
-        return true;
-    std::wstring q = Fold(query);
-    if (Fold(app.name).find(q) != std::wstring::npos)
-        return true;
-    // Localised names hide the English one ("计算器"); the id and the exe
-    // usually carry it (Microsoft.WindowsCalculator_..., notepad.exe).
-    if (std::ranges::all_of(q, [](wchar_t c) { return c < 128 && iswalnum(c); }) && NameInitials(app.name).starts_with(q))
-        return true;
     auto tail = [](const std::wstring& s) {
         size_t p = s.find_last_of(L"\\/");
         return p == std::wstring::npos ? s : s.substr(p + 1);
     };
-    return q.size() >= 3 && (Fold(tail(app.id)).find(q) != std::wstring::npos || Fold(tail(app.target)).find(q) != std::wstring::npos);
+    id = Fold(tail(app.id));
+    target = Fold(tail(app.target));
+}
+
+AppQuery::AppQuery(const std::wstring& query)
+    : folded_(Fold(query)), initials_(std::ranges::all_of(folded_, [](wchar_t c) { return c < 128 && iswalnum(c); }))
+{
+}
+
+bool AppQuery::Matches(const AppSearchKey& key) const
+{
+    return key.name.find(folded_) != std::wstring::npos || (initials_ && key.initials.starts_with(folded_)) ||
+           (folded_.size() >= 3 && (key.id.find(folded_) != std::wstring::npos || key.target.find(folded_) != std::wstring::npos));
+}
+
+bool AppCatalog::Matches(const CatalogApp& app, const std::wstring& query)
+{
+    return AppQuery(query).Matches(AppSearchKey(app));
 }
 
 } // namespace atrium

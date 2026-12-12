@@ -536,6 +536,9 @@ bool AppCatalog::RefreshStartLayout(bool force)
             xmlLayout_ = ParseStartLayoutXml(text);
         layoutTime_ = stamp;
         layoutLoaded_ = true;
+    } else {
+        Log(L"catalog: start layout unavailable");
+        return false;
     }
     Log(L"catalog: start layout exported (%zu entries) in %llu ms", win11 ? layout_.size() : xmlLayout_.size(), GetTickCount64() - t1);
     return true;

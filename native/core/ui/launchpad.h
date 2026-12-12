@@ -4,7 +4,7 @@
 // of the display (or over the whole monitor, launchpadLayout fullscreen, where a click on the empty glass
 // closes it), in pages of a grid (launchpad_model.h) with the page dots below and a search field
 // above. It opens from its entry next to the start logo: the glass fades in and the apps settle from a
-// little larger, all at once when every icon is read (a spinner meanwhile; they are read ahead at start),
+// little larger, all at once when the visible page is ready (a spinner meanwhile),
 // and it leaves the same way. Typing goes into the search (the input method's composition inline, the
 // caret shown once the field is clicked or typed in); the wheel, a drag or the arrows turn the pages with
 // a spring; a click launches, a right click shows the bar's menu for the app; Esc clears a search, then closes the folder, then Launchpad, as a click
@@ -40,8 +40,8 @@ public:
     void Close(bool launched);
     bool Visible() const { return surface_.Visible(); }
     ULONGLONG LastClosed() const { return lastClosed_; }
-    void Refresh(); // the catalog changed: the apps, an icon
-    // Reads every app's icon ahead, at the size a window on `work` would show them.
+    void Refresh(bool listChanged = true);
+    // 预读首页的应用和文件夹封面。
     void Prewarm(RECT work);
     HWND Hwnd() const { return surface_.Hwnd(); }
     // A right click on an app: its menu at `screen` (the bar's, main.cpp); done(picked) once it has closed.
@@ -64,9 +64,9 @@ private:
     void PaintSpinner(Canvas& c, const Theme& t, float shown);
     void PaintIcon(Canvas& c, const Theme& t, const std::wstring& id, D2D1_RECT_F r); // an app's icon, a quiet square until read
     void PaintFolder(Canvas& c, const Theme& t, D2D1_RECT_F r);                       // the system folder: its first nine apps
-    void Split();                                                                      // tiles_ and system_ from apps_
+    void Split();
     void ShowFolder(bool open);
-    std::vector<std::wstring> Ids() const; // apps_' ids
+    std::vector<std::wstring> PageIds(int page) const;
     int IconPx(RECT work) const;
     void PublishGlass(double now);
     float Hover(Canvas& c, int id, bool on);
@@ -75,7 +75,6 @@ private:
     float OpenAmount(double now) const; // 0 hidden .. 1 open, through the opening and the closing
     void Size(RECT work);               // w_, h_ and grid_ for a window on `work`
     static RECT Monitor(RECT work);     // the monitor `work` is on (fullscreen)
-    std::vector<CatalogApp> LaunchableApps() const;
     float Radius() const;
 
     // Input (launchpad_input.cpp).
@@ -105,14 +104,15 @@ private:
     void PlaceIme();
 
     void Finish();          // the closing has played: the window goes, the focus goes back
-    void Filter();          // shown_ from apps_ and query_
+    void Filter();
     int Pages() const;
     const std::vector<CatalogApp>& Shown() const { return !query_.empty() ? shown_ : folderOpen_ ? system_ : tiles_; }
 
     Surface surface_;
     AppCatalog& catalog_;
     static constexpr const wchar_t* kFolderId = L"#system"; // the system folder's tile among tiles_
-    std::vector<CatalogApp> apps_, shown_;
+    std::shared_ptr<const CatalogSnapshot> view_;
+    std::vector<CatalogApp> shown_;
     std::vector<CatalogApp> tiles_, system_; // the pages, the system folder's apps
     bool folderOpen_ = false;
     std::wstring query_;
@@ -145,7 +145,8 @@ private:
     double openedMs_ = 0, closedMs_ = 0, lastPaint_ = 0;
     bool closing_ = false, launched_ = false;
     ULONGLONG lastClosed_ = 0;
-    std::pair<int, size_t> prewarmed_; // icon px and the apps' count last read ahead
+    int prewarmedPx_ = 0, requestedPage_ = -1;
+    std::vector<std::wstring> pageIds_;
     std::vector<Hit> hits_;
     std::vector<std::pair<std::wstring, int>> visibleIcons_, askedIcons_;
     std::map<int, motion::Follow> hoverAnim_;

@@ -70,6 +70,7 @@ public:
     // bar goes now, with it, rather than show again for a moment once it lands. For `ms`, then as usual.
     void ExpectCover(UINT ms);
     const std::vector<TaskItem>& Items() const { return items_; }
+    const std::optional<std::vector<PinnedApp>>& DisplayedPins() const { return settings_.pins; }
     void SetVisible(bool visible);
     bool Visible() const { return visible_; }
     // On screen now: module on and not slid away for auto-hide (the bubble
@@ -133,7 +134,7 @@ public:
     std::function<void(const std::vector<std::wstring>& keys, RECT anchor)> onOverflow;
     // Drag and drop of an app to visible position `toIndex` (0-based, in the
     // list without the dragged item). The bar already shows the new order.
-    std::function<void(const std::wstring& key, int toIndex)> onReorder;
+    std::function<bool(const std::wstring& key, int toIndex)> onReorder;
     // Files dragged from Explorer: hovering an app brings it to the front,
     // dropping opens the files with it.
     std::function<void(const std::wstring& key)> onFileDragHover;

@@ -46,7 +46,7 @@ public:
     void Close(bool launched);
     bool Visible() const { return surface_.Visible(); }
     ULONGLONG LastClosed() const { return lastClosed_; }
-    void Refresh(); // an icon or the catalog changed
+    void Refresh(bool listChanged = true, bool syncComplete = false);
     void SetStatus(const SystemStatus& status);
     static int TileIconPx(float scale); // the largest icon size (AppCatalog::PrefetchStartIcons); every size draws from it
     int IconPx() const;                 // the same, in pixels on this monitor: what an icon is read at
@@ -255,17 +255,16 @@ private:
     TaskModel& tasks_;
     AppCatalog& catalog_;
     StartLayout layout_;
+    std::shared_ptr<const CatalogSnapshot> view_;
     int cols_ = 0, rows_ = 0;   // the grid shown (layout_.size, unless the screen is too small)
     int grid_ = 0, room_ = 0;   // the menu's size; the largest that fits (the window's)
     float panelW_ = 0, panelV_ = 0, mainH_ = 0, mainV_ = 0; // the panel's width and height, springing (DIP, DIP/s)
-    std::vector<CatalogApp> apps_, pins_;
-    std::vector<CatalogFolder> pinGroups_;
     struct {
-        bool on = false, pins = false, folders = false;
+        bool on = false, pins = false, folders = false, ready = false;
     } pendingSync_;
     std::vector<Tile> tiles_;
     std::vector<Row> results_, list_;
-    std::vector<std::pair<std::wstring, int>> visibleIcons_;
+    std::vector<std::pair<std::wstring, int>> visibleIcons_, askedIcons_;
     std::wstring query_;
     std::wstring composition_;
     bool searchFocused_ = false;

@@ -1,4 +1,5 @@
 #include "ui/launchpad_model.h"
+#include "app_menus.h"
 
 #include <cmath>
 #include <iostream>
@@ -61,6 +62,34 @@ void TestPaging()
     Check(sNeg.begin == 0 && sNeg.end == 0, "negative page yields empty slice");
 }
 
+void TestPageIcons()
+{
+    std::vector<CatalogApp> apps(701), system(32);
+    for (size_t i = 0; i < apps.size(); ++i)
+        apps[i].id = std::to_wstring(i);
+    for (size_t i = 0; i < system.size(); ++i)
+        system[i].id = L"sys" + std::to_wstring(i);
+    apps.back().id = L"#system";
+    const auto first = LaunchpadPageIds(apps, system, L"#system", 0, 35);
+    Check(first.size() == 35 && first.front() == L"0" && first.back() == L"34", "opening waits for only the first page");
+    const auto next = LaunchpadPageIds(apps, system, L"#system", 1, 35);
+    Check(next.size() == 35 && next.front() == L"35" && next.back() == L"69", "prefetch only the adjacent page");
+    const auto last = LaunchpadPageIds(apps, system, L"#system", 20, 35);
+    Check(last.size() == 9 && last.front() == L"sys0" && last.back() == L"sys8", "folder cover needs only nine icons");
+    Check(LaunchpadPageIds(apps, system, L"#system", 21, 35).empty(), "no icons past the last page");
+}
+
+void TestAppSearch()
+{
+    const AppSearchKey wechat(CatalogApp{L"微信"});
+    Check(AppQuery(L"WX").Matches(wechat) && AppQuery(L"信").Matches(wechat), "match Chinese names and pinyin initials");
+    Check(AppQuery(L"od").Matches(AppSearchKey(CatalogApp{L"OneDrive"})), "match initials in mixed-case names");
+    const AppSearchKey calc(CatalogApp{L"计算器", L"Microsoft.WindowsCalculator", {}, LR"(C:\Tools\CalcApp.exe)"});
+    Check(AppQuery(L"calculator").Matches(calc) && AppQuery(L"app.exe").Matches(calc), "match app id or executable");
+    Check(!AppQuery(L"mi").Matches(calc) && !AppQuery(L"tools").Matches(calc), "ignore short id queries and parent directories");
+    Check(AppQuery(L"").Matches(calc), "empty query matches any app");
+}
+
 void TestMoveSelection()
 {
     int page = 0;
@@ -95,6 +124,31 @@ void TestSettlePageDrag()
     Check(SettlePageDrag(1, 3, 0.05f, 1.5f) == 0, "fast right fling goes to previous page");
     Check(SettlePageDrag(0, 3, 0.8f, 2.0f) == 0, "clamps at first page");
     Check(SettlePageDrag(2, 3, -0.8f, -2.0f) == 2, "clamps at last page");
+}
+
+void TestPinDrop()
+{
+    const PinnedApp a{L"A", L"A.exe"}, b{L"B", L"B.exe"}, c{L"C", L"C.exe"};
+    const std::vector<PinnedApp> preview{b, a, c};
+    std::vector<PinnedApp> saved{a, b, c};
+    Check(ApplyPinDrop(saved, preview, 0, 3, {}) && saved == std::vector<PinnedApp>{a, c, b}, "move the displayed pin across a preview");
+    saved = {c, b, a};
+    Check(ApplyPinDrop(saved, preview, 2, 1, {}) && saved == std::vector<PinnedApp>{b, c, a}, "use the displayed insertion anchor");
+    saved = {a, c};
+    Check(!ApplyPinDrop(saved, preview, 0, 3, {}) && saved == std::vector<PinnedApp>{a, c}, "no unrelated move for a preview-only pin");
+    Check(!ApplyPinDrop(saved, preview, -1, 1, c) && saved == std::vector<PinnedApp>{a, c}, "skip duplicate drop");
+    Check(!ApplyPinDrop(saved, preview, -1, 0, b) && saved == std::vector<PinnedApp>{a, c}, "skip missing insertion anchor");
+    Check(!ApplyPinDrop(saved, preview, -1, 1, {}) && saved == std::vector<PinnedApp>{a, c}, "skip a task that has disappeared");
+    const PinnedApp profile{L"Profile", L"A.exe", L"--profile-directory=Work"};
+    Check(ApplyPinDrop(saved, preview, -1, 1, profile) && saved == std::vector<PinnedApp>{profile, a, c}, "keep different browser profiles");
+    Check(UnpinMatchingPin(saved, 1, profile) && saved == std::vector<PinnedApp>{a, c}, "remove matching profile after reorder");
+    std::vector<PinnedApp> full;
+    for (int i = 0; i < 64; ++i)
+        full.push_back({L"", std::to_wstring(i) + L".exe"});
+    const auto original = full;
+    Check(!ApplyPinDrop(full, original, -1, 0, a) && full == original, "full pin list keeps its last entry");
+    full = original;
+    Check(ApplyPinDrop(full, original, 63, 0, {}) && full.front() == original.back() && full.size() == 64, "move within a full list");
 }
 
 void TestTileMutations()
@@ -143,9 +197,12 @@ int main()
 {
     TestGridLayout();
     TestPaging();
+    TestPageIcons();
+    TestAppSearch();
     TestMoveSelection();
     TestSettlePageDrag();
     TestTileMutations();
+    TestPinDrop();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";

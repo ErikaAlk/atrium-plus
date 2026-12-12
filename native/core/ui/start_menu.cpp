@@ -141,6 +141,7 @@ StartMenu::StartMenu(HINSTANCE instance, TaskModel& tasks, AppCatalog& catalog)
       tasks_(tasks),
       catalog_(catalog),
       layout_(LoadStartLayout()),
+      view_(catalog.Snapshot()),
       cols_(kStartGrids[layout_.size].cols),
       rows_(kStartGrids[layout_.size].rows),
       grid_(layout_.size)
@@ -425,9 +426,7 @@ void StartMenu::Open(RECT bar, RECT logo, HWND previous)
     drag_ = {};
     sizing_ = false;
     tilePos_.clear();
-    apps_ = catalog_.Apps();
-    pins_ = catalog_.StartPins();
-    pinGroups_ = catalog_.StartPinGroups();
+    view_ = catalog_.Snapshot();
     stale_ = false;
     Rebuild();
     catalog_.Refresh(); // new installs and pins since last time; the menu updates when ready
@@ -448,7 +447,7 @@ void StartMenu::Open(RECT bar, RECT logo, HWND previous)
     SetTimer(surface_.Hwnd(), kStatusTimer, 2000, nullptr);
     if (const UINT blink = GetCaretBlinkTime(); blink != INFINITE)
         SetTimer(surface_.Hwnd(), kCaretTimer, std::max(1u, blink), nullptr);
-    Log(L"start: opened (%zu apps, %zu tiles, %s)", apps_.size(), tiles_.size(), catalog_.Loaded() ? L"catalog ready" : L"catalog loading");
+    Log(L"start: opened (%zu apps, %zu tiles, %s)", view_->apps.size(), tiles_.size(), view_->loaded ? L"catalog ready" : L"catalog loading");
 }
 
 void StartMenu::Close(bool launched)
@@ -465,6 +464,7 @@ void StartMenu::Close(bool launched)
     composition_.clear();
     searchFocused_ = false;
     catalog_.SetVisibleIcons(VisibleIconsOwner::Start, {});
+    askedIcons_.clear();
     powerOpen_ = false;
     surface_.Hide();
     lastClosed_ = GetTickCount64();
@@ -487,35 +487,33 @@ void StartMenu::SetStatus(const SystemStatus& status)
     }
 }
 
-void StartMenu::Refresh()
+void StartMenu::Refresh(bool listChanged, bool syncComplete)
 {
-    if (!surface_.Visible())
+    if (!listChanged) {
+        if (surface_.Visible())
+            FramePump::Get().Want(surface_.Hwnd());
         return;
-    // Icons arrive one by one and the apps' windows change all the time: the
-    // tiles are rebuilt only when the apps themselves changed.
-    auto apps = catalog_.Apps();
-    auto pins = catalog_.StartPins();
-    auto pinGroups = catalog_.StartPinGroups();
-    auto same = [](const std::vector<CatalogApp>& a, const std::vector<CatalogApp>& b) {
-        return a.size() == b.size() &&
-               std::equal(a.begin(), a.end(), b.begin(), [](const CatalogApp& x, const CatalogApp& y) { return x.id == y.id && x.name == y.name; });
-    };
-    if (!same(apps, apps_) || !same(pins, pins_) || pinGroups.size() != pinGroups_.size() ||
-        !std::equal(pinGroups.begin(), pinGroups.end(), pinGroups_.begin(),
-                    [&](const CatalogFolder& x, const CatalogFolder& y) { return x.name == y.name && x.folder == y.folder && same(x.apps, y.apps); })) {
-        if (drag_.on) {
-            stale_ = true; // the carried tile's indices stay valid until it is put down
-        } else {
-            apps_ = std::move(apps);
-            pins_ = std::move(pins);
-            pinGroups_ = std::move(pinGroups);
-            Rebuild();
-        }
     }
-    if (pendingSync_.on && !drag_.on) {
+    if (syncComplete && pendingSync_.on)
+        pendingSync_.ready = true;
+    if (!surface_.Visible() && !pendingSync_.ready)
+        return;
+    if (drag_.on || drag_.armed) {
+        stale_ = true;
+        return;
+    }
+    const auto next = catalog_.Snapshot();
+    if (view_ != next) {
+        view_ = next;
+        if (pressed_.starts_with(L"row:"))
+            pressed_.clear();
+        Rebuild();
+    }
+    if (pendingSync_.ready) {
         auto sync = pendingSync_;
-        pendingSync_.on = false;
-        SyncFromWindows(sync.pins, sync.folders, false);
+        pendingSync_ = {};
+        if (!sync.pins || view_->syncSucceeded)
+            SyncFromWindows(sync.pins, sync.folders, false);
     }
     surface_.Invalidate();
 }
@@ -525,11 +523,11 @@ void StartMenu::Refresh()
 // again is new again.
 void StartMenu::SyncWindowsPins()
 {
-    if (!layout_.custom || !catalog_.Loaded() || pins_.empty())
+    if ((pendingSync_.on && pendingSync_.pins) || !layout_.custom || !view_->loaded || view_->pins.empty())
         return; // no complete list of the Windows pins (the export can fail): nothing to compare
     std::vector<std::wstring> now;
-    now.reserve(pins_.size());
-    for (const CatalogApp& p : pins_)
+    now.reserve(view_->pins.size());
+    for (const CatalogApp& p : view_->pins)
         now.push_back(p.id);
     if (!layout_.windowsPinsKnown) { // an arrangement from before: today's pins are its starting point
         layout_.windowsPins = now;
@@ -545,7 +543,7 @@ void StartMenu::SyncWindowsPins()
         return false;
     };
     size_t added = 0;
-    for (const CatalogApp& p : pins_)
+    for (const CatalogApp& p : view_->pins)
         if (!has(layout_.windowsPins, p.id) && !placed(p.id) && !Hidden(p.id)) {
             layout_.tiles.push_back({p.id, p.name, {}});
             ++added;
@@ -562,11 +560,11 @@ void StartMenu::SyncWindowsPins()
 void StartMenu::BuildDefaultTiles()
 {
     unsigned long nextFolder = 1;
-    if (pinGroups_.empty())
-        for (const CatalogApp& p : pins_)
+    if (view_->pinGroups.empty())
+        for (const CatalogApp& p : view_->pins)
             if (!Hidden(p.id))
                 tiles_.push_back({p.id, p.name, p, {}, false});
-    for (const CatalogFolder& g : pinGroups_) {
+    for (const CatalogFolder& g : view_->pinGroups) {
         std::vector<CatalogApp> apps;
         for (const CatalogApp& p : g.apps)
             if (!Hidden(p.id))
@@ -581,7 +579,7 @@ void StartMenu::BuildDefaultTiles()
 
 void StartMenu::BuildCustomTiles(const std::map<std::wstring, const CatalogApp*>& known)
 {
-    const bool loaded = catalog_.Loaded();
+    const bool loaded = view_->loaded;
     auto resolve = [&](const StartTile& t, CatalogApp& out) {
         if (auto it = known.find(t.id); it != known.end()) {
             out = *it->second;
@@ -616,9 +614,9 @@ void StartMenu::Rebuild()
 {
     const std::wstring openKey = folder_ >= 0 && folder_ < int(tiles_.size()) ? tiles_[size_t(folder_)].key : L"";
     std::map<std::wstring, const CatalogApp*> known;
-    for (const CatalogApp& a : apps_)
+    for (const CatalogApp& a : view_->apps)
         known.emplace(a.id, &a);
-    for (const CatalogApp& a : pins_)
+    for (const CatalogApp& a : view_->pins)
         known.emplace(a.id, &a);
     SyncWindowsPins();
     tiles_.clear();
@@ -659,14 +657,17 @@ void StartMenu::Restage()
 std::vector<StartMenu::Row> StartMenu::Results() const
 {
     std::vector<Row> out;
+    if (query_.empty())
+        return out;
+    const AppQuery query(query_);
     // Folders first (by name or initials), then the apps.
     for (size_t i = 0; i < tiles_.size(); ++i)
-        if (tiles_[i].folder && AppCatalog::Matches(CatalogApp{tiles_[i].name}, query_))
+        if (tiles_[i].folder && query.Matches(AppSearchKey(CatalogApp{tiles_[i].name})))
             out.push_back({0, int(i), {}});
     std::vector<CatalogApp> apps;
-    for (const CatalogApp& a : apps_)
-        if (!Hidden(a.id) && AppCatalog::Matches(a, query_))
-            apps.push_back(a);
+    for (size_t i = 0; i < view_->apps.size(); ++i)
+        if (query.Matches(view_->search[i]) && !Hidden(view_->apps[i].id))
+            apps.push_back(view_->apps[i]);
     // Names that start with the query first, then the other matches.
     std::ranges::stable_partition(apps, [&](const CatalogApp& a) {
         return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE, a.name.c_str(), int(std::min(a.name.size(), query_.size())), query_.c_str(),
@@ -690,15 +691,12 @@ std::vector<StartMenu::Row> StartMenu::AllApps() const
         if (tiles_[i].folder)
             entries.push_back({IndexLetter(tiles_[i].name), {0, int(i), {}}, &tiles_[i].name});
     std::vector<CatalogApp> hidden;
-    for (const CatalogApp& a : apps_) {
+    for (const CatalogApp& a : view_->apps) {
         if (Hidden(a.id))
             hidden.push_back(a);
         else
-            entries.push_back({IndexLetter(a.name), {0, -1, a}, nullptr});
+            entries.push_back({IndexLetter(a.name), {0, -1, a}, &a.name});
     }
-    for (Entry& e : entries)
-        if (!e.name)
-            e.name = &e.row.app.name;
     std::ranges::stable_sort(entries, [](const Entry& a, const Entry& b) {
         if (a.letter != b.letter)
             return LetterRank(a.letter) < LetterRank(b.letter);
@@ -826,7 +824,7 @@ void StartMenu::Arrange(const std::function<void(std::vector<StartTile>&)>& chan
         }
         layout_.custom = true;
         layout_.windowsPins.clear();
-        for (const CatalogApp& p : pins_)
+        for (const CatalogApp& p : view_->pins)
             layout_.windowsPins.push_back(p.id);
         layout_.windowsPinsKnown = true;
         Log(L"start: arranged by the user from now on (%zu Windows pins copied)", layout_.tiles.size());
@@ -980,7 +978,10 @@ void StartMenu::Paint(Canvas& c)
     PaintGrip(c, t);
     if (drag_.on)
         PaintDragged(c, t);
-    catalog_.SetVisibleIcons(VisibleIconsOwner::Start, visibleIcons_);
+    if (visibleIcons_ != askedIcons_) {
+        askedIcons_ = visibleIcons_;
+        catalog_.SetVisibleIcons(VisibleIconsOwner::Start, visibleIcons_);
+    }
     PaintPowerCard(c, t, shapes);
     c.EndGroup();
     for (ShapeDip& sh : shapes) {
@@ -1142,7 +1143,7 @@ void StartMenu::PaintTiles(Canvas& c, const Theme& t, float shown)
     const double now = c.now;
     const std::vector<int> order = Order();
     if (order.empty()) {
-        std::wstring msg = catalog_.Loaded() ? Tr(L"Nothing is pinned yet. Right-click an app in the search results or All apps to pin it.") : Tr(L"Reading…");
+        std::wstring msg = view_->loaded ? Tr(L"Nothing is pinned yet. Right-click an app in the search results or All apps to pin it.") : Tr(L"Reading…");
         c.Text(msg, D2D1::RectF(kSearchX, kGridTop + 60, w - kSearchX, kGridTop + 90), 13, Alpha(t.subtext, shown), DWRITE_FONT_WEIGHT_NORMAL, 1);
         return;
     }
@@ -1917,9 +1918,7 @@ void StartMenu::EndDrag(bool commit)
         ReleaseCapture();
     if (stale_) {
         stale_ = false;
-        apps_ = catalog_.Apps();
-        pins_ = catalog_.StartPins();
-        pinGroups_ = catalog_.StartPinGroups();
+        view_ = catalog_.Snapshot();
         Rebuild();
     }
     if (d.on && commit) {
@@ -1932,11 +1931,8 @@ void StartMenu::EndDrag(bool commit)
     } else {
         surface_.Invalidate();
     }
-    if (pendingSync_.on) {
-        auto sync = pendingSync_;
-        pendingSync_.on = false;
-        SyncFromWindows(sync.pins, sync.folders, false);
-    }
+    if (pendingSync_.ready)
+        Refresh();
 }
 
 // ---- Resizing ----
@@ -2371,6 +2367,10 @@ bool StartMenu::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
             Activate(h);
         else
             surface_.Invalidate();
+        if (stale_) {
+            stale_ = false;
+            Refresh();
+        }
         return true;
     }
     case WM_CAPTURECHANGED:

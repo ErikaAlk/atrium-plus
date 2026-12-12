@@ -33,11 +33,9 @@ struct TempDir {
     fs::path path;
     explicit TempDir(const wchar_t* prefix)
     {
-        wchar_t base[MAX_PATH]{};
-        GetTempPathW(MAX_PATH, base);
-        path = fs::path(base) / (std::wstring(prefix) + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-        std::error_code ec;
-        fs::create_directories(path, ec);
+        path = fs::current_path() / (std::wstring(prefix) + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+        if (!fs::create_directory(path))
+            std::terminate();
     }
     ~TempDir()
     {
@@ -233,6 +231,42 @@ void CheckSettingsServerLifecycle()
     Check(Transact(client.handle, legacyReq, legacyOk), "legacy commit without instanceId/expectedRevision succeeds");
     Check(legacyOk.GetNamedString(L"op", L"") == L"ok" && legacyOk.GetNamedNumber(L"revision", 0) == 4 && server.Current().height == 64,
           "legacy commit advances revision to 4 and updates current");
+
+    json::JsonObject preview;
+    preview.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"preview"));
+    preview.SetNamedValue(L"settings", stalePatch);
+    json::JsonObject reply{nullptr};
+    Check(Transact(client.handle, preview, reply) && server.Current().height == 88, "unsaved preview in memory");
+    const auto before = ReadBytes(cfgPath);
+    Check(!server.TryModify([](atrium::Settings& saved, atrium::Settings& current) {
+        saved.height = 50;
+        current.height = 51;
+        return false;
+    }), "declined edit");
+    Check(Transact(client.handle, getReq, state) && state.GetNamedNumber(L"revision", 0) == 4 &&
+              state.GetNamedObject(L"saved").GetNamedNumber(L"height", 0) == 64 && server.Current().height == 88 && ReadBytes(cfgPath) == before,
+          "declined edit preserves file, revision and preview");
+    {
+        HandleCloser held;
+        held.handle = CreateFileW(cfgPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        Check(held.handle != INVALID_HANDLE_VALUE, "hold settings file against replacement");
+        int calls = 0;
+        Check(!server.Modify([&](atrium::Settings& s) { ++calls; s.margin = 12; }) && calls == 1, "failed save skips preview callback");
+        Check(!server.TryModify([](atrium::Settings& saved, atrium::Settings& current) {
+            saved.margin = current.margin = 12;
+            return true;
+        }), "failed conditional save");
+    }
+    Check(Transact(client.handle, getReq, state) && state.GetNamedNumber(L"revision", 0) == 4 &&
+              state.GetNamedObject(L"saved").GetNamedNumber(L"margin", 0) == 24 && server.Current().margin == 24 && ReadBytes(cfgPath) == before,
+          "failed save preserves file, revision and preview");
+    Check(server.TryModify([](atrium::Settings& saved, atrium::Settings& current) {
+        saved.margin = current.margin = 12;
+        return true;
+    }), "accept edit");
+    Check(Transact(client.handle, getReq, state) && state.GetNamedNumber(L"revision", 0) == 5 && server.Current().height == 88 &&
+              server.Current().margin == 12 && atrium::LoadSettingsFrom(cfgPath.wstring()).height == 64 &&
+              atrium::LoadSettingsFrom(cfgPath.wstring()).margin == 12, "accepted edit keeps unsaved preview distinct");
 }
 
 struct ReadyTestState {

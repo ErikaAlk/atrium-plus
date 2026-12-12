@@ -240,7 +240,9 @@ IconImage CropToSquare(const IconImage& src, int size)
     return out;
 }
 
-std::wstring AppExecutable(const std::wstring& path)
+namespace {
+
+std::wstring ResolveAppSource(const std::wstring& path, int* iconIndex)
 {
     std::wstring target = path;
     if (IsLink(path)) {
@@ -249,7 +251,11 @@ std::wstring AppExecutable(const std::wstring& path)
             return {};
         auto file = link.try_as<IPersistFile>();
         wchar_t buf[MAX_PATH * 2] = {};
-        if (!file || FAILED(file->Load(path.c_str(), STGM_READ)) || FAILED(link->GetPath(buf, ARRAYSIZE(buf), nullptr, 0)))
+        if (!file || FAILED(file->Load(path.c_str(), STGM_READ)))
+            return {};
+        if (iconIndex && SUCCEEDED(link->GetIconLocation(buf, ARRAYSIZE(buf), iconIndex)) && *buf)
+            return buf;
+        if (FAILED(link->GetPath(buf, ARRAYSIZE(buf), nullptr, 0)))
             return {};
         target = buf;
     }
@@ -262,6 +268,10 @@ std::wstring AppExecutable(const std::wstring& path)
     }
     return target;
 }
+
+} // namespace
+
+std::wstring AppExecutable(const std::wstring& path) { return ResolveAppSource(path, nullptr); }
 
 bool LoadAtriumIcon(const std::wstring& exePath, int sizePx, IconImage& out)
 {
@@ -283,19 +293,8 @@ bool LoadAtriumIcon(const std::wstring& exePath, int sizePx, IconImage& out)
 bool LoadShellImage(const std::wstring& parsingName, int sizePx, IconImage& out, bool thumbnail)
 {
     if (!thumbnail) {
-        std::wstring source = AppExecutable(parsingName);
         int index = 0;
-        if (IsLink(parsingName)) {
-            winrt::com_ptr<IShellLinkW> link;
-            if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(link.put())))) {
-                if (auto file = link.try_as<IPersistFile>()) {
-                    wchar_t iconPath[MAX_PATH * 2]{};
-                    if (SUCCEEDED(file->Load(parsingName.c_str(), STGM_READ)) && SUCCEEDED(link->GetIconLocation(iconPath, ARRAYSIZE(iconPath), &index)) &&
-                        *iconPath)
-                        source = iconPath;
-                }
-            }
-        }
+        const std::wstring source = ResolveAppSource(parsingName, &index);
         HICON icon = nullptr;
         if (!source.empty() && SHDefExtractIconW(source.c_str(), index, 0, &icon, nullptr, MAKELONG(sizePx, 0)) == S_OK && icon) {
             IconImage raw;

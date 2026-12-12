@@ -259,12 +259,12 @@ std::wstring ExtrasHost::MusicTip() const
 
 void ExtrasHost::OnCatalogChanged(bool listChanged)
 {
-    launchpad_.Refresh();
+    launchpad_.Refresh(listChanged);
     if (listChanged)
         PrewarmLaunchpad();
 }
 
-// Every app's icon read ahead for the main display, so Launchpad opens with them all.
+// 主屏幕上的启动台预取首页图标。
 void ExtrasHost::PrewarmLaunchpad()
 {
     if (!launchpadOn_)

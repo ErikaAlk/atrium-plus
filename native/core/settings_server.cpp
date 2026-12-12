@@ -197,6 +197,19 @@ std::wstring SettingsServer::EffectiveSettingsPath() const { return settingsPath
 
 bool SettingsServer::Modify(const std::function<void(Settings&)>& change)
 {
+    return CommitModification([&](Settings& saved, Settings&) {
+        change(saved);
+        return true;
+    }, change);
+}
+
+bool SettingsServer::TryModify(const std::function<bool(Settings&, Settings&)>& change)
+{
+    return CommitModification(change, {});
+}
+
+bool SettingsServer::CommitModification(const std::function<bool(Settings&, Settings&)>& prepare, const std::function<void(Settings&)>& afterSave)
+{
     std::lock_guard t(txn_);
     Settings saved, current;
     {
@@ -204,20 +217,24 @@ bool SettingsServer::Modify(const std::function<void(Settings&)>& change)
         saved = saved_;
         current = current_;
     }
-    change(saved);
+    if (!prepare(saved, current))
+        return false;
     saved.Clamp();
     if (!Save(saved)) {
         Log(L"settings: could not save %s", EffectiveSettingsPath().c_str());
         return false;
     }
-    change(current);
+    if (afterSave)
+        afterSave(current);
     current.Clamp();
     {
         std::lock_guard g(lock_);
-        saved_ = saved;
+        saved_ = std::move(saved);
+        current_ = std::move(current);
         ++revision_;
     }
-    SetCurrent(current);
+    if (host_)
+        PostMessageW(host_, WM_ATRIUM_SETTINGS, 0, 0);
     return true;
 }
 

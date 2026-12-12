@@ -31,8 +31,11 @@ public:
     // A change made by the core itself (e.g. pinning from the bar's menu):
     // applied to the saved settings and to the current preview, then written.
     bool Modify(const std::function<void(Settings&)>& change);
+    // 同时检查已保存的设置和正在预览的设置。返回 false 时放弃两个副本。
+    bool TryModify(const std::function<bool(Settings& saved, Settings& current)>& change);
 
 private:
+    bool CommitModification(const std::function<bool(Settings&, Settings&)>& prepare, const std::function<void(Settings&)>& afterSave);
     void Run();
     void Serve(HANDLE pipe);
     std::string Handle(const std::string& request);

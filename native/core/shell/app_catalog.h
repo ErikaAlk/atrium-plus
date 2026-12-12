@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -42,6 +43,30 @@ struct CatalogFolder {
     bool folder = true; // in StartPinGroups(): false for unnamed group (top-level tiles)
 };
 
+struct AppSearchKey {
+    explicit AppSearchKey(const CatalogApp& app);
+    std::wstring name, initials, id, target;
+};
+
+class AppQuery {
+public:
+    explicit AppQuery(const std::wstring& query);
+    bool Matches(const AppSearchKey& key) const;
+
+private:
+    std::wstring folded_;
+    bool initials_;
+};
+
+// 每次刷新完成后统一发布，面板在拖动期间可以继续使用原来的次序。
+struct CatalogSnapshot {
+    bool loaded = false, syncSucceeded = false;
+    std::vector<CatalogApp> apps, pins;
+    std::vector<CatalogFolder> pinGroups, folders;
+    std::vector<AppSearchKey> search;
+    std::vector<size_t> launchable;
+};
+
 enum class VisibleIconsOwner { Start, Launchpad };
 
 class AppCatalog {
@@ -54,6 +79,7 @@ public:
 
     void Refresh(bool forceLayout = false); // enumerate again (asynchronous)
     bool Loaded() const;
+    std::shared_ptr<const CatalogSnapshot> Snapshot() const;
     std::vector<CatalogApp> Apps() const; // sorted by name (user locale)
     // Pinned to the Windows start menu (not the taskbar: those are the bar's pins).
     std::vector<CatalogApp> StartPins() const;
@@ -69,7 +95,7 @@ public:
     // The apps of the start menu's own arrangement (start.json): read ahead and kept like the pins'.
     void SetStartIds(std::vector<std::wstring> ids);
     void SetVisibleIcons(VisibleIconsOwner owner, const std::vector<std::pair<std::wstring, int>>& icons);
-    // Icons read ahead behind those on screen and kept like the pins' (Launchpad's apps).
+    // 启动台只预取相邻页面，可见图标优先。
     void PrefetchIcons(const std::vector<std::wstring>& ids, int px);
     // Every one of these icons read (or found missing): asks for those not yet asked for.
     bool IconsReady(const std::vector<std::wstring>& ids, int px);
@@ -94,17 +120,16 @@ private:
     HANDLE stopEvent_ = nullptr;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
-    std::vector<CatalogApp> apps_, startPins_;
-    std::vector<CatalogFolder> startPinGroups_, startFolders_;
+    std::shared_ptr<const CatalogSnapshot> snapshot_ = std::make_shared<CatalogSnapshot>();
     // Worker only: the exported layout and the layout file's time it is from.
     std::vector<std::pair<std::wstring, std::wstring>> layout_; // key (packagedAppId | desktopAppLink), value
     std::vector<StartPinGroup> xmlLayout_;
     FILETIME layoutTime_{};
     bool layoutLoaded_ = false;
-    bool loaded_ = false, refresh_ = false, forceLayout_ = false, stop_ = false;
+    bool refresh_ = false, forceLayout_ = false, stop_ = false;
     int prefetchPx_ = 0;
     void QueuePrefetch(); // under mutex_
-    void PruneIcons(); // under mutex_
+    void PruneIcons(bool discardStale = false); // under mutex_
     bool QueueIcon(const std::pair<std::wstring, int>& key, bool prefetch);
     bool RefreshStartLayout(bool force); // worker only; whether the layout was read again
     // Worker only: whether the apps may have changed since the last enumeration (start menu shortcuts
@@ -115,7 +140,7 @@ private:
     std::vector<CatalogApp> ResolveStartLayoutPins(const std::vector<CatalogApp>& apps, std::vector<CatalogFolder>& pinGroups) const;
     void RunRefresh(bool forceLayout);
     void RunIconJob(const std::pair<std::wstring, int>& job);
-    std::deque<std::pair<std::wstring, int>> iconJobs_;
+    std::deque<std::pair<std::wstring, int>> iconJobs_, prefetchJobs_;
     struct CachedIcon {
         IconImage image;
         uint64_t used = 0;
@@ -126,10 +151,11 @@ private:
     };
     std::map<std::pair<std::wstring, int>, CachedIcon> icons_;
     std::map<std::pair<std::wstring, int>, FailedIcon> failed_;
-    std::set<std::pair<std::wstring, int>> requested_, aheadIcons_;
+    std::set<std::pair<std::wstring, int>> requested_, foreground_;
     std::array<std::set<std::pair<std::wstring, int>>, 2> visibleIcons_;
     std::set<std::wstring> liveIds_, startIds_;
     uint64_t iconUse_ = 0;
+    size_t iconBytes_ = 0;
     // Worker only: the start menu folders' and the user's packages' change notifications.
     std::vector<HANDLE> programsChanges_;
     HKEY packagesKey_ = nullptr;

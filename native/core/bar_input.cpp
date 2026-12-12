@@ -326,7 +326,10 @@ void Bar::EndDrag(bool commit)
     for (int i = 0; i < shown_ && i < int(items_.size()); ++i)
         if (items_[size_t(i)].key == key)
             from = i;
-    const bool moved = commit && from >= 0 && dragInsert_ >= 0 && dragInsert_ != from && dragInsert_ < int(items_.size());
+    if (from >= 0 && items_[size_t(from)].pinned)
+        dragInsert_ = std::min(dragInsert_, int(std::ranges::count(items_, true, &TaskItem::pinned)) - 1);
+    const bool moved = commit && from >= 0 && dragInsert_ >= 0 && dragInsert_ != from && dragInsert_ < int(items_.size()) &&
+                       onReorder && onReorder(key, dragInsert_);
     if (moved) {
         // Show the new order right away; the model confirms it a moment later
         // with the same order, which then needs no relayout.
@@ -342,8 +345,6 @@ void Bar::EndDrag(bool commit)
     }
     scene_.hoverKey = moved ? key : scene_.hoverKey;
     Relayout(); // the dropped icon slides from the pointer into its slot
-    if (moved && onReorder)
-        onReorder(key, dragInsert_);
 }
 
 std::wstring Bar::FileDragOver(POINT screen)
