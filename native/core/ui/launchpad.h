@@ -58,6 +58,7 @@ private:
     // Painting (launchpad.cpp).
     void Paint(Canvas& c);
     void PaintSearch(Canvas& c, const Theme& t, float shown);
+    void PaintPages(Canvas& c, const Theme& t);
     void PaintPage(Canvas& c, const Theme& t, int page, float dx);
     void PaintTile(Canvas& c, const Theme& t, int index, D2D1_RECT_F cell);
     void PaintDots(Canvas& c, const Theme& t);

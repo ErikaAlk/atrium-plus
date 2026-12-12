@@ -240,6 +240,12 @@ private:
     void PlaceIme();
     bool ImeMessage(UINT m, WPARAM w, LPARAM l, LRESULT& result); // the search's composition, inline
     bool TimerMessage(WPARAM w);
+    void MouseMove(POINT pt, WPARAM buttons);
+    bool LeftButtonDown(POINT pt, POINT content);
+    void LeftButtonUp(POINT pt);
+    void MouseWheel(POINT screen, float notches, bool vertical);
+    bool KeyDown(WPARAM key);
+    bool Character(wchar_t ch);
     bool NamingChar(wchar_t ch); // a key typed into a folder's name
     void Restage(); // the content changed: tiles slide in again
     void LoadAccount();

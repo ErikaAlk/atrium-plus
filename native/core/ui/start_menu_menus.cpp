@@ -1,4 +1,4 @@
-// Start menu's popup menus, Windows Start sync and layout refresh.
+// Start menu's popup menus, keyboard navigation, Windows Start sync and layout refresh.
 #include "ui/start_menu.h"
 
 #include "localization.h"
@@ -513,6 +513,98 @@ void StartMenu::PaintHoverTip(Canvas& c, const Theme& t, std::vector<ShapeDip>& 
         c.Stroke(cap, capH / 2.f, Alpha(t.border, tip.opacity), 1.f);
         c.Text(tip.text, D2D1::RectF(cap.left + 10.f, cap.top, cap.right - 10.f, cap.bottom), sz, Alpha(t.text, tip.opacity), DWRITE_FONT_WEIGHT_NORMAL, 1);
     }
+}
+
+bool StartMenu::KeyDown(WPARAM key)
+{
+    if (naming_)
+        return key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN; // the name is typed, not navigated
+    if (powerOpen_ && (key == VK_UP || key == VK_DOWN)) {
+        powerSel_ = std::clamp(powerSel_ < 0 ? 0 : powerSel_ + (key == VK_DOWN ? 1 : -1), 0, int(power_.size()) - 1);
+        surface_.Invalidate();
+        return true;
+    }
+    switch (key) {
+    case VK_UP: MoveSelection(0, -1); return true;
+    case VK_DOWN: MoveSelection(0, 1); return true;
+    case VK_LEFT: MoveSelection(-1, 0); return true;
+    case VK_RIGHT: MoveSelection(1, 0); return true;
+    case VK_F2:
+        StartNaming(); // the open folder's name
+        return true;
+    case VK_PRIOR:
+    case VK_NEXT:
+        if (!Listing() && folder_ < 0) {
+            SetPage(page_ + (key == VK_NEXT ? 1 : -1));
+            return true;
+        }
+        return false;
+    default: return false;
+    }
+}
+
+bool StartMenu::NamingChar(wchar_t ch)
+{
+    if (ch == 27)
+        FinishNaming(false);
+    else if (ch == 13)
+        FinishNaming(true);
+    else if (ch == 8 && !nameDraft_.empty())
+        nameDraft_.pop_back();
+    else if (ch >= 32 && nameDraft_.size() < (namingKey_.starts_with(L"folder:") ? 24u : 64u))
+        nameDraft_ += ch;
+    surface_.Invalidate();
+    return true;
+}
+
+bool StartMenu::Character(wchar_t ch)
+{
+    if (naming_)
+        return NamingChar(ch);
+    if (ch == 27) { // Esc: one step back at a time, then close
+        if (powerOpen_) {
+            powerOpen_ = false;
+            surface_.Invalidate();
+        } else if (folder_ >= 0 && !folderClosing_) {
+            CloseFolder();
+        } else if (!query_.empty()) {
+            Activate(L"clear");
+        } else if (allApps_) {
+            Activate(L"allapps");
+        } else {
+            Close(false);
+        }
+    } else if (ch == 13) {
+        if (powerOpen_) {
+            RunPower(powerSel_);
+        } else if (folder_ >= 0 && !folderClosing_) {
+            if (sel_ >= 0)
+                Activate(L"fapp:" + std::to_wstring(sel_));
+        } else if (Listing()) {
+            const int i = SelectedRow();
+            if (i >= 0)
+                Activate(L"row:" + std::to_wstring(i));
+        } else if (sel_ >= 0) {
+            Activate(L"tile:" + std::to_wstring(sel_));
+        }
+    } else if (ch == 8) {
+        if (!query_.empty()) {
+            query_.pop_back();
+            if (query_.empty())
+                Restage();
+        }
+        RefreshSearch();
+    } else if (ch >= 32 && query_.size() < 64) {
+        searchFocused_ = true;
+        CloseFolder(); // typing searches, wherever the menu was
+        if (query_.empty())
+            Restage(); // the results slide in
+        query_ += ch;
+        powerOpen_ = false;
+        RefreshSearch();
+        PlaceIme();
+    }
+    return true;
 }
 
 bool StartMenu::DismissPowerCard()

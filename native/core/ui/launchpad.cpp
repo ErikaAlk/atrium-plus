@@ -369,24 +369,7 @@ void Launchpad::Paint(Canvas& c)
             visibleIcons_.emplace_back(id, iconPx_);
         PaintSpinner(c, t, a);
     } else {
-        const float r = closing_ || revealedMs_ <= openedMs_ ? 1.f : motion::EaseOut(float((c.now - revealedMs_) / kOpenMs));
-        if (r < 1)
-            c.Continue();
-        c.BeginGroup(r, 1 + 0.08f * (1 - r), w_ / 2, h_ / 2);
-        if (Shown().empty() && !query_.empty())
-            c.Text(Tr(L"No matching apps"), D2D1::RectF(0, h_ / 2 - 14, w_, h_ / 2 + 14), 17, t.subtext, DWRITE_FONT_WEIGHT_NORMAL, 1);
-        else if (folderOpen_ && query_.empty())
-            c.Text(Tr(L"System apps"), D2D1::RectF(0, kSearchTop + kSearchH + 6, w_, grid_.gridTop), 15, t.text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1);
-        const int first = int(std::floor(pageShown_));
-        for (int page = first; page <= first + 1; ++page)
-            if (page >= 0 && page < Pages() && std::abs(float(page) - pageShown_) < 1)
-                PaintPage(c, t, page, (float(page) - pageShown_) * w_);
-        if (gliding_)
-            c.Continue();
-        gliding_ = false;
-        PaintLifted(c, t);
-        PaintDots(c, t);
-        c.EndGroup();
+        PaintPages(c, t);
     }
     c.EndGroup();
     if (visibleIcons_ != askedIcons_) {
@@ -422,6 +405,28 @@ void Launchpad::PaintSearch(Canvas& c, const Theme& t, float shown)
     if (shown >= 1 && searchFocused_ && (blink == INFINITE || (ULONGLONG(c.now) / std::max(1u, blink)) % 2 == 0))
         c.Fill(D2D1::RectF(caretX_, r.top + 9, caretX_ + 1.5f, r.bottom - 9), 0.75f, t.text);
     hits_.push_back({r, kSearch});
+}
+
+void Launchpad::PaintPages(Canvas& c, const Theme& t)
+{
+    const float r = closing_ || revealedMs_ <= openedMs_ ? 1.f : motion::EaseOut(float((c.now - revealedMs_) / kOpenMs));
+    if (r < 1)
+        c.Continue();
+    c.BeginGroup(r, 1 + 0.08f * (1 - r), w_ / 2, h_ / 2);
+    if (Shown().empty() && !query_.empty())
+        c.Text(Tr(L"No matching apps"), D2D1::RectF(0, h_ / 2 - 14, w_, h_ / 2 + 14), 17, t.subtext, DWRITE_FONT_WEIGHT_NORMAL, 1);
+    else if (folderOpen_ && query_.empty())
+        c.Text(Tr(L"System apps"), D2D1::RectF(0, kSearchTop + kSearchH + 6, w_, grid_.gridTop), 15, t.text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1);
+    const int first = int(std::floor(pageShown_));
+    for (int page = first; page <= first + 1; ++page)
+        if (page >= 0 && page < Pages() && std::abs(float(page) - pageShown_) < 1)
+            PaintPage(c, t, page, (float(page) - pageShown_) * w_);
+    if (gliding_)
+        c.Continue();
+    gliding_ = false;
+    PaintLifted(c, t);
+    PaintDots(c, t);
+    c.EndGroup();
 }
 
 void Launchpad::PaintPage(Canvas& c, const Theme& t, int page, float dx)

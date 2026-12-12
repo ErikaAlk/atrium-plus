@@ -241,6 +241,7 @@ void TestPinDrop()
     Check(ApplyPinDrop(saved, preview, -1, 1, profile) && saved == std::vector<PinnedApp>{profile, a, c}, "keep different browser profiles");
     Check(UnpinMatchingPin(saved, 1, profile) && saved == std::vector<PinnedApp>{a, c}, "remove matching profile after reorder");
     std::vector<PinnedApp> full;
+    full.reserve(64);
     for (int i = 0; i < 64; ++i)
         full.push_back({L"", std::to_wstring(i) + L".exe"});
     const auto original = full;
