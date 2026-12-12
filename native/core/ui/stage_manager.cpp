@@ -81,15 +81,6 @@ namespace {
 
 bool Has(const std::vector<std::wstring>& set, const std::wstring& key) { return std::ranges::find(set, key) != set.end(); }
 
-// Each window waits on a card of its own: keyed by its app's key and itself ('|' is in neither an
-// app's path nor its AUMID).
-std::wstring WindowKey(const std::wstring& app, HWND h)
-{
-    wchar_t hex[24];
-    swprintf_s(hex, L"|%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h)));
-    return app + hex;
-}
-
 std::wstring AppOf(const std::wstring& key)
 {
     const size_t bar = key.rfind(L'|');
@@ -171,7 +162,6 @@ StageManager::StageManager(HINSTANCE instance, TaskModel& tasks)
     surface_.message = [this](UINT m, WPARAM w, LPARAM l, LRESULT& r) { return Message(m, w, l, r); };
     if (FAILED(CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_ALL, IID_PPV_ARGS(desktops_.put()))))
         desktops_ = nullptr;
-    Load(); // windows a previous run put away (it may not have ended well)
 }
 
 StageManager::~StageManager()
@@ -197,6 +187,8 @@ void StageManager::SetExcluded(std::vector<std::wstring> apps)
     const bool changed = apps != excluded_;
     if (changed)
         excluded_ = std::move(apps);
+    if (!applied_)
+        return;
     // Anything an excluded app already put away comes back and leaves the stage model. The sweep
     // also runs when the list did not change, since saved state may hold entries from before.
     bool touched = false;
@@ -247,7 +239,13 @@ void StageManager::SetEnabled(bool on)
 {
     if (on == enabled_ && applied_)
         return;
-    applied_ = true;
+    if (!applied_) {
+        // 固定应用会改变任务分组标识，首次应用设置后再核对存档。
+        Load();
+        applied_ = true;
+        if (on && !parked_.empty())
+            SetExcluded(excluded_);
+    }
     enabled_ = on;
     openIntent_.Cancel();
     pressed_ = -1;
@@ -404,7 +402,7 @@ void StageManager::Update(const std::vector<TaskItem>& items)
         const bool rootHere = std::ranges::find(t.windows, root) != t.windows.end();
         for (HWND h : t.windows) {
             TaskItem& w = items_.emplace_back();
-            w.key = WindowKey(t.key, h);
+            w.key = StageWindowKey(t.key, h);
             w.windows.push_back(h);
             // In front: the window itself, or the app's most recent one when what is in front is not one of them.
             w.active = t.active && (rootHere ? h == root : h == t.windows.front());
@@ -524,7 +522,8 @@ void StageManager::Park(HWND window, const std::wstring& key)
     p.down = false;
     if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &p.frame, sizeof(p.frame))))
         GetWindowRect(window, &p.frame);
-    parked_[window] = p;
+    p.marker = MarkStageWindow(window);
+    parked_[window] = std::move(p);
     SetTransitions(window, false); // it goes at once: its picture flies instead
     if (auto fresh = pictures_.find(window);
         fresh != pictures_.end() && fresh->second.picture && fresh->second.picture->ok && GetTickCount64() - fresh->second.taken < kFreshMs) {
@@ -801,7 +800,8 @@ bool StageManager::AdoptMinimized()
                 p.frame = seen->second;
             else if (WINDOWPLACEMENT wp{sizeof(wp)}; GetWindowPlacement(h, &wp))
                 p.frame = wp.rcNormalPosition;
-            parked_[h] = p;
+            p.marker = MarkStageWindow(h);
+            parked_[h] = std::move(p);
             SetTransitions(h, !HasPicture(h)); // picked in the strip, its picture flies back: no zoom of its own
             flyIn.push_back(h);
         }
@@ -920,12 +920,13 @@ std::vector<HWND> StageManager::ParkedInOrder() const
 
 void StageManager::Save()
 {
+    if (!applied_)
+        return;
     json::JsonArray list;
     for (HWND h : ParkedInOrder()) {
-        json::JsonObject o;
-        o.SetNamedValue(L"hwnd", json::JsonValue::CreateNumberValue(double(reinterpret_cast<uintptr_t>(h))));
-        o.SetNamedValue(L"key", json::JsonValue::CreateStringValue(parked_[h].key));
-        list.Append(o);
+        const Parked& p = parked_.at(h);
+        if (p.marker)
+            list.Append(WriteStageWindow(h, p.key, p.owner, p.marker.get_deleter().token));
     }
     json::JsonArray sets;
     for (const Set& set : recent_) {
@@ -949,25 +950,16 @@ void StageManager::Load()
     if (text.empty() || !json::JsonObject::TryParse(text, root))
         return;
     saved_ = text;
+    const auto tasks = tasks_.Snapshot(true);
     if (root.HasKey(L"parked") && root.GetNamedValue(L"parked").ValueType() == json::JsonValueType::Array)
         for (const auto& v : root.GetNamedArray(L"parked")) {
             if (v.ValueType() != json::JsonValueType::Object)
                 continue;
-            auto o = v.GetObject();
-            if (!o.HasKey(L"hwnd") || !o.HasKey(L"key") || o.GetNamedValue(L"hwnd").ValueType() != json::JsonValueType::Number ||
-                o.GetNamedValue(L"key").ValueType() != json::JsonValueType::String)
+            const auto record = ReadStageWindow(v.GetObject(), tasks);
+            if (!record || parked_.contains(record->window))
                 continue;
-            HWND h = reinterpret_cast<HWND>(uintptr_t(o.GetNamedNumber(L"hwnd")));
-            Parked p;
-            p.owner = WindowOwner(h);
-            if (!p.owner || !IsWindowVisible(h) || !IsIconic(h))
-                continue;
-            p.key = std::wstring(o.GetNamedString(L"key"));
-            if (p.key.find(L'|') == std::wstring::npos)
-                p.key = WindowKey(p.key, h); // kept by an earlier version, by app
-            p.seq = ++seq_;
-            parked_[h] = p;
-            disabledTransitions_[h] = p.owner;
+            parked_[record->window] = Parked{record->key, ++seq_, 0, true, {}, record->owner, MarkStageWindow(record->window, record->token)};
+            disabledTransitions_[record->window] = record->owner;
         }
     if (root.HasKey(L"sets") && root.GetNamedValue(L"sets").ValueType() == json::JsonValueType::Array)
         for (const auto& v : root.GetNamedArray(L"sets")) {

@@ -26,6 +26,7 @@
 #include "ui/stage_merge.h"
 #include "ui/stage_scroll.h"
 #include "ui/stage_open.h"
+#include "ui/stage_state.h"
 #include "stage_excluded.h"
 #include "ui/surface.h"
 #include "ui/window_snapshot.h"
@@ -99,7 +100,11 @@ private:
         bool down = true; // minimized (it waits for its picture first)
         RECT frame{};     // where it was on the screen, px (it comes back there)
         uint64_t owner = 0;
-        bool Current(HWND h) const { return owner && owner == WindowOwner(h); }
+        StageMarker marker;
+        bool Current(HWND h) const
+        {
+            return owner && owner == WindowOwner(h) && (!marker || StageWindowToken(h) == marker.get_deleter().token);
+        }
     };
     struct Picture {
         std::shared_ptr<const WindowPicture> picture;
@@ -160,12 +165,7 @@ private:
     static constexpr float kBoxW = 172, kBoxH = 112, kTilt = 22;
 
     static bool Transient(HWND h);
-    static uint64_t WindowOwner(HWND window)
-    {
-        DWORD pid = 0;
-        const DWORD thread = GetWindowThreadProcessId(window, &pid);
-        return thread ? (uint64_t(pid) << 32) | thread : 0;
-    }
+    static uint64_t WindowOwner(HWND window) { return StageWindowOwner(window); }
     void SetTransitions(HWND h, bool on);
     static std::wstring AppKeyOf(const std::wstring& key);
     static bool HasKey(const Set& set, const std::wstring& key);

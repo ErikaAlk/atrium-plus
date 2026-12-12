@@ -1,6 +1,7 @@
 #include "shell/app_processes.h"
 #include "shell/task_model.h"
 #include "shell/task_rules.h"
+#include "ui/stage_state.h"
 
 #include <windows.h>
 #include <shlobj.h>
@@ -250,6 +251,89 @@ void CheckTaskRules()
     Require(ImagesVisuallyDifferent(empty, badge32), "empty vs valid image is safe");
 }
 
+using Window = std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)>;
+
+void StageProbe(const std::wstring& name)
+{
+    const Window window(CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_APPWINDOW, L"STATIC", name.c_str(), WS_OVERLAPPEDWINDOW | WS_MINIMIZE | WS_VISIBLE,
+                                        0, 0, 400, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr), DestroyWindow);
+    Handle ready(OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str()), CloseHandle);
+    Require(window && IsIconic(window.get()) && ready && SetEvent(ready.get()), "create minimized stage probe");
+    Require(SetTimer(window.get(), 1, 10000, nullptr) != 0, "bound stage probe lifetime");
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0 && msg.message != WM_CLOSE && msg.message != WM_TIMER)
+        DispatchMessageW(&msg);
+}
+
+void CheckStageRecovery(const wchar_t* self)
+{
+    winrt::init_apartment();
+    const auto name = L"Atrium-stage-test-" + std::to_wstring(GetCurrentProcessId());
+    Handle ready(CreateEventW(nullptr, FALSE, FALSE, name.c_str()), CloseHandle);
+    Require(bool(ready), "create stage readiness event");
+    const auto process = Spawn(self, {L"--stage-probe", name});
+    Require(WaitForSingleObject(ready.get(), 5000) == WAIT_OBJECT_0, "wait for stage probe");
+    HWND h = FindWindowW(L"STATIC", name.c_str());
+    DWORD pid = 0;
+    const DWORD tid = GetWindowThreadProcessId(h, &pid);
+    Require(tid && pid == GetProcessId(process.get()) && IsIconic(h), "inspect only the isolated minimized window");
+    const Window host(CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr), DestroyWindow);
+    Require(bool(host), "create stage test host");
+    TaskModel model(host.get(), {});
+    model.SetShowRunning(false);
+    const auto items = model.Snapshot(true);
+    const auto task = std::ranges::find_if(items, [h](const TaskItem& item) { return std::ranges::find(item.windows, h) != item.windows.end(); });
+    Require(task != items.end(), "the initial full task snapshot includes the minimized probe");
+    namespace json = winrt::Windows::Data::Json;
+    json::JsonObject record;
+    record.SetNamedValue(L"hwnd", json::JsonValue::CreateNumberValue(double(reinterpret_cast<uintptr_t>(h))));
+    record.SetNamedValue(L"key", json::JsonValue::CreateStringValue(task->key));
+    const auto legacy = ReadStageWindow(record, items);
+    Require(legacy && legacy->key == StageWindowKey(task->key, h), "legacy application key resolves to its window");
+    Require(!ReadStageWindow(record, model.Snapshot()), "a legacy record requires its matching task");
+    record.SetNamedValue(L"key", json::JsonValue::CreateStringValue(StageWindowKey(L"other.exe", h)));
+    Require(!ReadStageWindow(record, items), "a reused window handle must not restore another application");
+    const auto key = StageWindowKey(task->key, h);
+    record.SetNamedValue(L"key", json::JsonValue::CreateStringValue(key));
+    Require(ReadStageWindow(record, items).has_value(), "legacy per-window key remains valid");
+    record.SetNamedValue(L"key", json::JsonValue::CreateStringValue(StageWindowKey(task->key, host.get())));
+    Require(!ReadStageWindow(record, items), "legacy key must identify the same handle");
+    auto marker = MarkStageWindow(h);
+    Require(bool(marker), "associate a lifetime token with the stage probe");
+    const auto owner = StageWindowOwner(h);
+    const auto saved = WriteStageWindow(h, key, owner, marker.get_deleter().token).Stringify();
+    const auto restored = ReadStageWindow(json::JsonObject::Parse(saved), items);
+    Require(restored && restored->window == h && restored->owner == owner && restored->key == key, "read back the original window identity");
+    Require(ReadStageWindow(json::JsonObject::Parse(saved), model.Snapshot()).has_value(), "token identifies a window absent from the task list");
+    model.SetPins({PinnedApp{L"Stage probe", self, {}, L"Atrium.Stage.Probe"}});
+    record = json::JsonObject::Parse(saved);
+    record.SetNamedValue(L"key", json::JsonValue::CreateStringValue(StageWindowKey(L"atrium.stage.probe", h)));
+    Require(!ReadStageWindow(record, items) && ReadStageWindow(record, model.Snapshot(true)), "restore after the pinned grouping key is applied");
+    for (const auto* field : {L"key", L"hwnd"}) {
+        record = json::JsonObject::Parse(saved);
+        record.SetNamedValue(field, json::JsonValue::CreateBooleanValue(true));
+        Require(!ReadStageWindow(record, items), "reject incorrectly typed window data");
+    }
+    for (const auto* field : {L"pid", L"tid", L"token"}) {
+        record = json::JsonObject::Parse(saved);
+        record.SetNamedValue(field, json::JsonValue::CreateNumberValue(record.GetNamedNumber(field) + 1));
+        Require(!ReadStageWindow(record, items), "reject a different owner or window token");
+        record.Remove(field);
+        Require(!ReadStageWindow(record, items), "reject partial window identity");
+        record.SetNamedValue(field, json::JsonValue::CreateStringValue(L"invalid"));
+        Require(!ReadStageWindow(record, items), "reject incorrectly typed window identity");
+    }
+    record = json::JsonObject::Parse(saved);
+    for (const double invalid : {-1.0, 0.0, 1e100, 0x1p64, double(reinterpret_cast<uintptr_t>(h)) + 0.5}) {
+        record.SetNamedValue(L"hwnd", json::JsonValue::CreateNumberValue(invalid));
+        Require(!ReadStageWindow(record, items), "reject invalid handle numbers before conversion");
+    }
+    marker.reset();
+    Require(!StageWindowToken(h) && !ReadStageWindow(json::JsonObject::Parse(saved), items), "even matching owner IDs require the saved window token");
+    Require(PostMessageW(h, WM_CLOSE, 0, 0) && WaitForSingleObject(process.get(), 5000) == WAIT_OBJECT_0, "close the stage probe");
+    std::cout << "PASS: stage recovery with an isolated minimized window\n";
+}
+
 void CheckTaskPins()
 {
     // 只使用消息窗口接收任务模型的通知，不显示测试界面。
@@ -301,6 +385,10 @@ void CheckHiddenMainWindow()
 int wmain(int argc, wchar_t** argv)
 {
     try {
+        if (argc == 3 && std::wstring(argv[1]) == L"--stage-probe") {
+            StageProbe(argv[2]);
+            return 0;
+        }
         if (argc >= 3 && std::wstring(argv[1]) == L"--probe") {
             if (argc > 3) {
                 std::vector<std::wstring> arguments{L"--probe", argv[2]};
@@ -314,11 +402,16 @@ int wmain(int argc, wchar_t** argv)
             Sleep(INFINITE);
             return 0;
         }
+        wchar_t self[32768]{};
+        Require(GetModuleFileNameW(nullptr, self, ARRAYSIZE(self)) != 0, "read test executable path");
+        if (argc > 1 && std::wstring(argv[1]) == L"--stage-recovery") {
+            CheckStageRecovery(self);
+            return 0;
+        }
         CheckTaskPins();
         if (argc > 1 && std::wstring(argv[1]) == L"--task-pins")
             return 0;
-        wchar_t self[32768]{};
-        Require(GetModuleFileNameW(nullptr, self, ARRAYSIZE(self)) != 0, "read test executable path");
+        CheckStageRecovery(self);
         CheckSharedFolders();
         CheckTermination(self);
         CheckTaskRules();
