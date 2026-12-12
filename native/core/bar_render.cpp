@@ -427,6 +427,9 @@ struct BarRender {
                 backdropBrightest = *std::max_element(rb->luma.begin(), rb->luma.end());
             SampleBarInks(snap.scene, *snap.settings, snap.window, *rb, darkClock, darkApps);
             dotBackdrop = std::move(*rb);
+        } else if (drawnGeneration != snap.generation && !dotBackdrop.luma.empty()) {
+            // 调整玻璃颜色或布局时，屏幕上的原始像素可能一直没有变化。
+            SampleBarInks(snap.scene, *snap.settings, snap.window, dotBackdrop, darkClock, darkApps);
         }
         auto ink = [&](bool autoDark) { return snap.settings->textColor == L"dark" || (snap.settings->textColor == L"auto" && autoDark); };
         const bool dark = ink(darkClock), darkIcons = ink(darkApps);

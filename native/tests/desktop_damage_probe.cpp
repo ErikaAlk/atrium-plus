@@ -62,6 +62,19 @@ RECT BarArea(RECT bounds)
     return {0, std::max(0L, height - 192), bounds.right - bounds.left, height};
 }
 
+ID3D11Texture2D* NextFrame(atrium::BackdropSource& capture, HANDLE wake)
+{
+    const auto deadline = GetTickCount64() + 5000;
+    while (!capture.Lost()) {
+        const auto now = GetTickCount64();
+        if (now >= deadline || WaitForSingleObject(wake, DWORD(deadline - now)) != WAIT_OBJECT_0)
+            return nullptr;
+        if (auto* frame = capture.Acquire())
+            return frame;
+    }
+    return nullptr;
+}
+
 bool Run()
 {
     HMONITOR monitor = MonitorFromPoint({}, MONITOR_DEFAULTTOPRIMARY);
@@ -87,13 +100,13 @@ bool Run()
             ResetEvent(wake.get());
             capture->SetPaused(false);
         }
-        if (WaitForSingleObject(wake.get(), 5000) != WAIT_OBJECT_0 || capture->Lost()) {
+        auto* frame = NextFrame(*capture, wake.get());
+        if (!frame) {
             std::cerr << "等待桌面变化超时或显示器状态改变。\n";
             return false;
         }
-        auto* frame = capture->Acquire();
         const bool first = i == 0 || i == kFrames / 2;
-        if (!frame || !bar.Check(gpu, *capture, frame, first) || !corner.Check(gpu, *capture, frame, first)) {
+        if (!bar.Check(gpu, *capture, frame, first) || !corner.Check(gpu, *capture, frame, first)) {
             std::cerr << "画面或变化范围校验失败，序号 " << i + 1 << '\n';
             return false;
         }
@@ -101,6 +114,10 @@ bool Run()
     }
     std::cout << "采集 " << kFrames << " 帧，任务栏 " << bar.area.right - bar.area.left << "×" << bar.area.bottom - bar.area.top << "，省略 " << bar.skipped
               << " 帧，变化 " << bar.changes << " 帧。左上角省略 " << corner.skipped << " 帧，变化 " << corner.changes << " 帧。\n";
+    if (!bar.skipped && !corner.skipped) {
+        std::cerr << "系统没有提供可复用的画面区域，未验证省略处理的分支。\n";
+        return false;
+    }
     return true;
 }
 
