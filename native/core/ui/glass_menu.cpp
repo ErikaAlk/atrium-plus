@@ -144,7 +144,6 @@ void GlassMenu::Paint(Canvas& c)
     if (c.panel)
         c.Fill(D2D1::RectF(0, 0, w, h), kRadius, t.panel);
     rows_.assign(entries_.size(), D2D1::RectF(0, 0, 0, 0));
-    const float plateR = kRadius - kPad;
     viewH_ = h;
     scroll_ = std::clamp(scroll_, 0.f, std::max(0.f, contentH_ - h));
     c.Clip(D2D1::RectF(0, kPad / 2, w, h - kPad / 2));
@@ -157,39 +156,46 @@ void GlassMenu::Paint(Canvas& c)
             continue;
         }
         const float rowH = e.header ? kHeaderH : kRowH;
-        D2D1_RECT_F row = D2D1::RectF(kPad, y, w - kPad, y + rowH);
-        rows_[i] = row;
+        rows_[i] = D2D1::RectF(kPad, y, w - kPad, y + rowH);
         y += rowH;
-        float textLeft = row.left + 12 + (marks_ ? kGutter : 0);
-        if (e.header) {
-            c.Text(e.text, D2D1::RectF(textLeft, row.top, row.right - 12, row.bottom), 12, t.subtext, DWRITE_FONT_WEIGHT_MEDIUM);
-            continue;
-        }
-        auto& f = hoverAnim_[int(i)];
-        float hv = f.Step(int(i) == hover_ && !e.disabled, c.now);
-        if (f.moving)
-            c.Continue();
-        if (hv > 0.001f)
-            c.Fill(row, plateR, Alpha(t.hover, hv));
-        if (int(i) == pressed_ && !e.disabled)
-            c.Fill(row, plateR, t.press);
-        const D2D1_COLOR_F ink = e.disabled ? t.faint : t.text;
-        float cy = (row.top + row.bottom) / 2;
-        if (!e.icon.Empty())
-            c.Image(L"menu|" + std::to_wstring(i), e.icon, D2D1::RectF(row.left + 10, cy - 8, row.left + 26, cy + 8), e.disabled ? 0.45f : 1);
-        else if (e.checked)
-            c.Glyph(L"\uE73E", D2D1::RectF(row.left + 8, cy - 9, row.left + 26, cy + 9), 12, ink);
-        if (reorder_) {
-            for (int offset : {-3, 0, 3})
-                c.Line(row.right - 21, cy + offset, row.right - 10, cy + offset, t.subtext);
-            if (dragging_ && int(i) == hover_ && hover_ != pressed_) {
-                float lineY = hover_ < pressed_ ? row.top : row.bottom;
-                c.Line(row.left + 8, lineY, row.right - 8, lineY, t.accent, 2);
-            }
-        }
-        c.Text(e.text, D2D1::RectF(textLeft, row.top, row.right - (reorder_ ? 30 : 12), row.bottom), kTextPx, ink);
+        PaintRow(c, i, rows_[i]);
     }
     c.Unclip();
+}
+
+void GlassMenu::PaintRow(Canvas& c, size_t index, D2D1_RECT_F row)
+{
+    const MenuEntry& e = entries_[index];
+    const Theme& t = c.theme;
+    const float textLeft = row.left + 12 + (marks_ ? kGutter : 0);
+    if (e.header) {
+        c.Text(e.text, D2D1::RectF(textLeft, row.top, row.right - 12, row.bottom), 12, t.subtext, DWRITE_FONT_WEIGHT_MEDIUM);
+        return;
+    }
+    const float plateR = kRadius - kPad;
+    auto& f = hoverAnim_[int(index)];
+    const float hv = f.Step(int(index) == hover_ && !e.disabled, c.now);
+    if (f.moving)
+        c.Continue();
+    if (hv > 0.001f)
+        c.Fill(row, plateR, Alpha(t.hover, hv));
+    if (int(index) == pressed_ && !e.disabled)
+        c.Fill(row, plateR, t.press);
+    const D2D1_COLOR_F ink = e.disabled ? t.faint : t.text;
+    const float cy = (row.top + row.bottom) / 2;
+    if (!e.icon.Empty())
+        c.Image(L"menu|" + std::to_wstring(index), e.icon, D2D1::RectF(row.left + 10, cy - 8, row.left + 26, cy + 8), e.disabled ? 0.45f : 1);
+    else if (e.checked)
+        c.Glyph(L"\uE73E", D2D1::RectF(row.left + 8, cy - 9, row.left + 26, cy + 9), 12, ink);
+    if (reorder_) {
+        for (int offset : {-3, 0, 3})
+            c.Line(row.right - 21, cy + offset, row.right - 10, cy + offset, t.subtext);
+        if (dragging_ && int(index) == hover_ && hover_ != pressed_) {
+            const float lineY = hover_ < pressed_ ? row.top : row.bottom;
+            c.Line(row.left + 8, lineY, row.right - 8, lineY, t.accent, 2);
+        }
+    }
+    c.Text(e.text, D2D1::RectF(textLeft, row.top, row.right - (reorder_ ? 30 : 12), row.bottom), kTextPx, ink);
 }
 
 int GlassMenu::RowAt(POINT pt) const
@@ -227,6 +233,25 @@ void GlassMenu::Move(int step)
             return;
         }
     }
+}
+
+void GlassMenu::ReleaseButton(POINT pt, bool leftButton)
+{
+    const int to = RowAt(pt);
+    const int from = pressed_;
+    const bool reorder = dragging_ && leftButton;
+    dragging_ = false;
+    pressed_ = -1;
+    if (GetCapture() == surface_.Hwnd())
+        ReleaseCapture();
+    surface_.Invalidate();
+    if (reorder && from >= 0 && to >= 0 && from != to) {
+        reorder_(entries_[from].id, entries_[to].id);
+        const int step = to > from ? 1 : -1;
+        for (int i = from; i != to; i += step)
+            std::swap(entries_[i].text, entries_[i + step].text);
+    } else if (!reorder && to >= 0 && to == from)
+        Pick(to);
 }
 
 bool GlassMenu::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
@@ -271,25 +296,7 @@ bool GlassMenu::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
         surface_.Invalidate();
         return true;
     case WM_LBUTTONUP:
-    case WM_RBUTTONUP: {
-        int h = RowAt(pt);
-        bool same = h >= 0 && h == pressed_;
-        const int from = pressed_;
-        const bool reorder = dragging_ && m == WM_LBUTTONUP;
-        dragging_ = false;
-        pressed_ = -1;
-        if (GetCapture() == surface_.Hwnd())
-            ReleaseCapture();
-        surface_.Invalidate();
-        if (reorder && from >= 0 && h >= 0 && from != h) {
-            reorder_(entries_[from].id, entries_[h].id);
-            const int step = h > from ? 1 : -1;
-            for (int i = from; i != h; i += step)
-                std::swap(entries_[i].text, entries_[i + step].text);
-        } else if (!reorder && same)
-            Pick(h);
-        return true;
-    }
+    case WM_RBUTTONUP: ReleaseButton(pt, m == WM_LBUTTONUP); return true;
     case WM_CAPTURECHANGED:
         if (reorder_) {
             dragging_ = false;

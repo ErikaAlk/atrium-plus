@@ -63,6 +63,9 @@ private:
         bool restoreTransitions = false;
         bool pictureShown = false; // the picture taken from the thumbnail drawn once: the slices can go
     };
+    void HandleMouseInput(HRAWINPUT handle);
+    void ReceivePictures();
+    void TrimPictures(HWND foreground);
     void Watch();                                              // kWatchTimer: the window in front, its picture, its animations
     void Release(HWND window, bool restoreTransitions = true); // its own animations back (unless another owner took it)
     void Hold(HWND window);                                    // its own animations off

@@ -42,7 +42,9 @@ public:
 
 private:
     void Paint(Canvas& c);
+    void PaintRow(Canvas& c, size_t index, D2D1_RECT_F row);
     bool Message(UINT m, WPARAM w, LPARAM l, LRESULT& result);
+    void ReleaseButton(POINT pt, bool leftButton);
     int RowAt(POINT pt) const; // entry index, -1 for none
     void Move(int step);           // keyboard selection
     void Pick(int index);

@@ -16,16 +16,57 @@
 
 namespace atrium {
 
+namespace {
+
+using SliceQuad = std::array<D2D1_POINT_2F, 4>;
+
+struct SliceEdge {
+    float axis, low, high;
+};
+
+// 按原图的左上、右上、右下、左下排列顶点。向上或向左收起时，靠近图标的一边对应原图的起始边。
+SliceQuad SliceCorners(bool vertical, float sign, SliceEdge first, SliceEdge last)
+{
+    if (sign < 0)
+        std::swap(first, last);
+    if (vertical)
+        return {D2D1::Point2F(first.low, first.axis), D2D1::Point2F(first.high, first.axis), D2D1::Point2F(last.high, last.axis),
+                D2D1::Point2F(last.low, last.axis)};
+    return {D2D1::Point2F(first.axis, first.low), D2D1::Point2F(last.axis, last.low), D2D1::Point2F(last.axis, last.high),
+            D2D1::Point2F(first.axis, first.high)};
+}
+
+} // namespace
+
 // A window with no picture of its own (minimized before it was in front, or before Atrium started) pours as
 // slices of its compositor thumbnail at first. The compositor redraws each slice from the whole window, so these
 // frames come slowly; meanwhile one whole thumbnail in a window off the screen is captured, and the flight goes on
 // with that picture.
 struct GenieThumbnails {
+    GenieThumbnails() = default;
+    GenieThumbnails(const GenieThumbnails&) = delete;
+    GenieThumbnails& operator=(const GenieThumbnails&) = delete;
+
     std::vector<HTHUMBNAIL> rows;
     SIZE size{};
     HWND host = nullptr;          // off the screen: the whole thumbnail, to be captured
     HTHUMBNAIL hostThumbnail = nullptr;
     ULONGLONG asked = 0;          // when its capture was asked for
+    void UpdateRow(int index, D2D1_RECT_F src, const SliceQuad& quad, POINT clientOrigin, float scale, float opacity, bool shown) const
+    {
+        DWM_THUMBNAIL_PROPERTIES part{};
+        part.dwFlags = DWM_TNP_RECTSOURCE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE;
+        part.rcSource = {LONG(std::lround(src.left)), LONG(std::lround(src.top)), LONG(std::lround(src.right)), LONG(std::lround(src.bottom))};
+        part.rcDestination = {LONG(std::lround(quad[0].x * scale)), LONG(std::lround(quad[0].y * scale)), LONG(std::lround(quad[2].x * scale)),
+                              LONG(std::lround(quad[2].y * scale))};
+        OffsetRect(&part.rcDestination, clientOrigin.x, clientOrigin.y);
+        part.opacity = BYTE(std::lround(255 * opacity));
+        part.fVisible = shown && part.opacity && !IsRectEmpty(&part.rcDestination) && !IsRectEmpty(&part.rcSource);
+        if (!part.fVisible)
+            part.dwFlags = DWM_TNP_VISIBLE;
+        DwmUpdateThumbnailProperties(rows[index], &part);
+    }
+
     void ReleaseHost()
     {
         if (hostThumbnail)
@@ -126,23 +167,7 @@ GenieMinimize::GenieMinimize(HINSTANCE instance, std::function<std::optional<REC
             return true;
         }
         if (m == WM_INPUT && enabled_ && held_) {
-            RAWINPUT input{};
-            UINT size = sizeof(input);
-            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(l), RID_INPUT, &input, &size, sizeof(RAWINPUTHEADER)) == sizeof(input) &&
-                input.header.dwType == RIM_TYPEMOUSE) {
-                const USHORT buttons = input.data.mouse.usButtonFlags;
-                if (buttons & RI_MOUSE_LEFT_BUTTON_DOWN) {
-                    POINT pt{};
-                    GetCursorPos(&pt);
-                    const RECT r = Frame(held_);
-                    const int edge = MulDiv(200, GetDpiForWindow(held_), 96);
-                    if (GetForegroundWindow() == held_ && PtInRect(&r, pt) && pt.y - r.top < edge / 3 && (pt.x - r.left < edge || r.right - pt.x < edge)) {
-                        Prepare(held_);
-                    }
-                }
-                if ((buttons & RI_MOUSE_LEFT_BUTTON_UP) && prepared_)
-                    SetTimer(surface_.Hwnd(), kButtonTimer, 100, nullptr);
-            }
+            HandleMouseInput(reinterpret_cast<HRAWINPUT>(l));
             return false;
         }
         if (m == WM_TIMER && w == kButtonTimer) {
@@ -159,21 +184,25 @@ GenieMinimize::GenieMinimize(HINSTANCE instance, std::function<std::optional<REC
         } else if (m == WM_GENIE_RESTORE) {
             RunRestores();
         } else if (m == WM_GENIE_PICTURE) {
-            for (WindowSnapshots::Result& r : snapshots_.Take())
-                if (TakeHostPicture(r)) {
-                    continue;
-                } else if (r.large.ok && pictures_.contains(r.window)) {
-                    pictures_[r.window].large = std::make_shared<const WindowPicture>(std::move(r.large));
-                    if (r.window == pending_)
-                        RunPending();
-                    else if (r.window == front_ && Minimizable(r.window) && target_(r.window) && !(skip_ && skip_(r.window)))
-                        Hold(r.window);
-                }
+            ReceivePictures();
         } else {
             return false;
         }
         return true;
     };
+}
+
+void GenieMinimize::ReceivePictures()
+{
+    for (WindowSnapshots::Result& r : snapshots_.Take()) {
+        if (TakeHostPicture(r) || !r.large.ok || !pictures_.contains(r.window))
+            continue;
+        pictures_[r.window].large = std::make_shared<const WindowPicture>(std::move(r.large));
+        if (r.window == pending_)
+            RunPending();
+        else if (r.window == front_ && Minimizable(r.window) && target_(r.window) && !(skip_ && skip_(r.window)))
+            Hold(r.window);
+    }
 }
 
 GenieMinimize::~GenieMinimize()
@@ -290,6 +319,25 @@ void GenieMinimize::Hold(HWND window)
     held_ = window;
 }
 
+void GenieMinimize::TrimPictures(HWND foreground)
+{
+    std::erase_if(pictures_, [](const auto& kv) { return !IsWindow(kv.first); });
+    // 给刚离开前台的窗口保留图像，异步最小化通知可能晚于前台切换。
+    if (pictures_.size() <= kBackgroundPictures)
+        return;
+    size_t background = 0;
+    auto oldest = pictures_.end();
+    for (auto it = pictures_.begin(); it != pictures_.end(); ++it) {
+        if (it->first == foreground || IsIconic(it->first) || std::ranges::any_of(flights_, [h = it->first](const Flight& f) { return f.window == h; }))
+            continue;
+        ++background;
+        if (oldest == pictures_.end() || it->second.lastSeen < oldest->second.lastSeen)
+            oldest = it;
+    }
+    if (background > kBackgroundPictures)
+        pictures_.erase(oldest);
+}
+
 // The window in front: its picture kept fresh, and its own minimize animation off once there is one.
 void GenieMinimize::Watch()
 {
@@ -313,22 +361,7 @@ void GenieMinimize::Watch()
         if (root)
             pictures_[root].taken = 0;
     }
-    const auto inFlight = [&](HWND h) { return std::ranges::any_of(flights_, [h](const Flight& f) { return f.window == h; }); };
-    std::erase_if(pictures_, [](const auto& kv) { return !IsWindow(kv.first); });
-    // 给刚离开前台的窗口保留图像，异步最小化通知可能晚于前台切换。
-    if (pictures_.size() > kBackgroundPictures) {
-        size_t background = 0;
-        auto oldest = pictures_.end();
-        for (auto it = pictures_.begin(); it != pictures_.end(); ++it) {
-            if (it->first == root || IsIconic(it->first) || inFlight(it->first))
-                continue;
-            ++background;
-            if (oldest == pictures_.end() || it->second.lastSeen < oldest->second.lastSeen)
-                oldest = it;
-        }
-        if (background > kBackgroundPictures)
-            pictures_.erase(oldest);
-    }
+    TrimPictures(root);
     if (!root)
         return;
     if (prepared_ && prepared_->window == root) {
@@ -746,33 +779,13 @@ void GenieMinimize::PaintFlight(Canvas& c, const Flight& f, float t, float alpha
         float lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
         sides(p0, lo0, hi0);
         sides(p1, lo1, hi1);
-        // Back to the screen: the slice's corners for its source's top left, top right, bottom right, bottom
-        // left; its source rows (far side v = 0) in the picture.
         const float s0 = sign > 0 ? v0 : 1 - v1, s1 = sign > 0 ? v1 : 1 - v0;
-        const float y0 = sign * p0, y1 = sign * p1; // the far end and the near end, on the screen's axis
-        // The source's top is the slice's far end when the icon is below (or right), its near end when above.
-        std::array<D2D1_POINT_2F, 4> quad{};
-        if (vertical)
-            quad = sign > 0 ? std::array{D2D1::Point2F(lo0, y0), D2D1::Point2F(hi0, y0), D2D1::Point2F(hi1, y1), D2D1::Point2F(lo1, y1)} :
-                              std::array{D2D1::Point2F(lo1, y1), D2D1::Point2F(hi1, y1), D2D1::Point2F(hi0, y0), D2D1::Point2F(lo0, y0)};
-        else
-            quad = sign > 0 ? std::array{D2D1::Point2F(y0, lo0), D2D1::Point2F(y1, lo1), D2D1::Point2F(y1, hi1), D2D1::Point2F(y0, hi0)} :
-                              std::array{D2D1::Point2F(y1, lo1), D2D1::Point2F(y0, lo0), D2D1::Point2F(y0, hi0), D2D1::Point2F(y1, hi1)};
+        const auto quad = SliceCorners(vertical, sign, {sign * p0, lo0, hi0}, {sign * p1, lo1, hi1});
         if (f.picture && shown)
             c.ImageQuad(f.key, f.picture->image, source(float(f.picture->width), float(f.picture->height), float(kPicturePad), s0, s1), quad, opacity);
         if (f.thumbnails) {
             const D2D1_RECT_F src = source(float(f.thumbnails->size.cx), float(f.thumbnails->size.cy), 0, s0, s1);
-            DWM_THUMBNAIL_PROPERTIES part{};
-            part.dwFlags = DWM_TNP_RECTSOURCE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE;
-            part.rcSource = {LONG(std::lround(src.left)), LONG(std::lround(src.top)), LONG(std::lround(src.right)), LONG(std::lround(src.bottom))};
-            part.rcDestination = {LONG(std::lround(quad[0].x * c.scale)), LONG(std::lround(quad[0].y * c.scale)), LONG(std::lround(quad[2].x * c.scale)),
-                                  LONG(std::lround(quad[2].y * c.scale))};
-            OffsetRect(&part.rcDestination, clientOrigin.x, clientOrigin.y);
-            part.opacity = BYTE(std::lround(255 * opacity));
-            part.fVisible = shown && part.opacity && !IsRectEmpty(&part.rcDestination) && !IsRectEmpty(&part.rcSource);
-            if (!part.fVisible)
-                part.dwFlags = DWM_TNP_VISIBLE;
-            DwmUpdateThumbnailProperties(f.thumbnails->rows[i], &part);
+            f.thumbnails->UpdateRow(i, src, quad, clientOrigin, c.scale, opacity, shown);
         }
     }
 }

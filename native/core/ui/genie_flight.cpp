@@ -30,6 +30,25 @@ void GenieMinimize::DiscardPrepared()
     SetTimer(surface_.Hwnd(), kIdleTimer, kIdleMs, nullptr);
 }
 
+void GenieMinimize::HandleMouseInput(HRAWINPUT handle)
+{
+    RAWINPUT input{};
+    UINT size = sizeof(input);
+    if (GetRawInputData(handle, RID_INPUT, &input, &size, sizeof(RAWINPUTHEADER)) != sizeof(input) || input.header.dwType != RIM_TYPEMOUSE)
+        return;
+    const USHORT buttons = input.data.mouse.usButtonFlags;
+    if (buttons & RI_MOUSE_LEFT_BUTTON_DOWN) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        const RECT r = Frame(held_);
+        const int edge = MulDiv(200, GetDpiForWindow(held_), 96);
+        if (GetForegroundWindow() == held_ && PtInRect(&r, pt) && pt.y - r.top < edge / 3 && (pt.x - r.left < edge || r.right - pt.x < edge))
+            Prepare(held_);
+    }
+    if ((buttons & RI_MOUSE_LEFT_BUTTON_UP) && prepared_)
+        SetTimer(surface_.Hwnd(), kButtonTimer, 100, nullptr);
+}
+
 void GenieMinimize::Prepare(HWND window)
 {
     if (!flights_.empty() || prepared_)

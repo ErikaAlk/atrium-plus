@@ -5,6 +5,6 @@
 
 inline UINT FinderWillMinimizeMessage()
 {
-    static const UINT message = RegisterWindowMessageW(L"Atrium.Finder.WillMinimize");
-    return message;
+    static const UINT kMessage = RegisterWindowMessageW(L"Atrium.Finder.WillMinimize");
+    return kMessage;
 }
