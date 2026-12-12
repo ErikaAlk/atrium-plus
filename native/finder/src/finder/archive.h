@@ -1,7 +1,10 @@
 #pragma once
 #include <windows.h>
 #include <objbase.h>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
+#include <mutex>
 #include <set>
 #include <stop_token>
 #include <string>
@@ -22,7 +25,22 @@ inline std::wstring Numbered(const std::wstring& base, unsigned index) {
 struct CleanupIssue {
     fs::path folder;
     DWORD error = ERROR_SUCCESS;
+    DWORD publishError = ERROR_SUCCESS;
 };
+
+inline DWORD FileIdentity(const fs::path& path, BY_HANDLE_FILE_INFORMATION& info) {
+    HANDLE check = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (check == INVALID_HANDLE_VALUE) return GetLastError();
+    const DWORD error = GetFileInformationByHandle(check, &info) ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(check);
+    return error;
+}
+
+inline bool SameFile(const BY_HANDLE_FILE_INFORMATION& original, const BY_HANDLE_FILE_INFORMATION& current) {
+    return !(current.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && current.dwVolumeSerialNumber == original.dwVolumeSerialNumber &&
+           current.nFileIndexHigh == original.nFileIndexHigh && current.nFileIndexLow == original.nFileIndexLow;
+}
 
 // 禁止临时目录被移走。清理前再次核对路径指向的卷和文件编号，目录本身通过原句柄删除。
 class Staging {
@@ -30,19 +48,17 @@ class Staging {
     HANDLE handle = INVALID_HANDLE_VALUE;
     CleanupIssue* issue;
     void Report(DWORD error) noexcept {
-        if (issue) *issue = {std::move(path), error};
+        if (issue) {
+            issue->folder = std::move(path);
+            issue->error = error;
+        }
     }
     DWORD Cleanup() const {
         BY_HANDLE_FILE_INFORMATION original{}, current{};
         if (!GetFileInformationByHandle(handle, &original)) return GetLastError();
-        HANDLE check = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (check == INVALID_HANDLE_VALUE) return GetLastError();
-        const DWORD error = GetFileInformationByHandle(check, &current) ? ERROR_SUCCESS : GetLastError();
-        CloseHandle(check);
+        const DWORD error = FileIdentity(path, current);
         if (error) return error;
-        if ((current.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || current.dwVolumeSerialNumber != original.dwVolumeSerialNumber ||
-            current.nFileIndexHigh != original.nFileIndexHigh || current.nFileIndexLow != original.nFileIndexLow) return ERROR_FILE_INVALID;
+        if (!SameFile(original, current)) return ERROR_FILE_INVALID;
         std::error_code ec;
         for (fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
             fs::remove_all(it->path(), ec);
@@ -88,13 +104,35 @@ public:
     }
 };
 
-inline std::wstring Publish(const fs::path& temporary, const std::wstring& base, const std::wstring& extension, std::stop_token stop = {}) {
+inline std::wstring Publish(const fs::path& temporary, const std::wstring& base, const std::wstring& extension,
+                            std::stop_token stop = {}, CleanupIssue* issue = nullptr) {
     if (base.empty() || base.back() == L'\\' || base.back() == L'/') return {};
+    auto fail = [&](DWORD error) {
+        if (issue) issue->publishError = error;
+        return std::wstring{};
+    };
+    BY_HANDLE_FILE_INFORMATION original{};
+    if (DWORD error = FileIdentity(temporary, original)) return fail(error);
+    if (original.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return fail(ERROR_FILE_INVALID);
+    int retries = 0;
     for (unsigned index = 1; index != 0 && !stop.stop_requested(); ++index) {
         auto path = Numbered(base, index) + extension;
-        if (MoveFileExW(temporary.c_str(), path.c_str(), 0)) return path;
-        const auto error = GetLastError();
-        if (!NameOccupied(error) && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return {};
+        while (!stop.stop_requested()) {
+            if (MoveFileExW(temporary.c_str(), path.c_str(), 0)) return path;
+            const DWORD error = GetLastError();
+            if (NameOccupied(error) || GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) break;
+            // 子文件正在被读取时，目录改名也可能返回拒绝访问。只在目标确实空闲时等待，最多约一秒。
+            if (GetLastError() != ERROR_FILE_NOT_FOUND || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) || retries >= 8)
+                return fail(error);
+            std::mutex mutex;
+            std::unique_lock lock(mutex);
+            std::condition_variable_any wake;
+            wake.wait_for(lock, stop, std::chrono::milliseconds(5 << retries++), [] { return false; });
+            if (stop.stop_requested()) return {};
+            BY_HANDLE_FILE_INFORMATION current{};
+            if (DWORD read = FileIdentity(temporary, current)) return fail(read);
+            if (!SameFile(original, current)) return fail(ERROR_FILE_INVALID);
+        }
     }
     return {};
 }
@@ -148,7 +186,7 @@ inline std::wstring Extract(const fs::path& source, CleanupIssue* issue = nullpt
     if (staging.Path().empty()) return {};
     const auto content = staging.Path() / L"content";
     if (!CreateDirectoryW(content.c_str(), nullptr) || !RunTar(L"-xkf \"" + archive.native() + L"\" -C \"" + content.native() + L"\"")) return {};
-    return Publish(content, base.native(), L"");
+    return Publish(content, base.native(), L"", {}, issue);
 }
 
 inline DWORD CALLBACK CopyProgress(LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD, HANDLE, HANDLE, LPVOID data) {
@@ -244,7 +282,7 @@ inline std::wstring Compress(const std::vector<std::wstring>& paths, const fs::p
     if (source.empty()) return {};
     const auto temporary = staging.Path() / L"archive.zip";
     if (!RunTar(L"-a -c --options hdrcharset=UTF-8 -f \"" + temporary.native() + L"\"" + source, stop)) return {};
-    return Publish(temporary, target.native(), L".zip", stop);
+    return Publish(temporary, target.native(), L".zip", stop, issue);
 }
 
 }

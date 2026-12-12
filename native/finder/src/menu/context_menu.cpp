@@ -1382,7 +1382,12 @@ static std::vector<MItem> FullList(const std::vector<MItem>& raw) {
     return out;
 }
 
-static HRESULT InvokeCmd(HWND h, ShellMenu& sm, UINT cmd, POINT pt, const std::wstring& folder) {
+static void ExecuteCommand(ShellMenu& sm, CMINVOKECOMMANDINFOEX& ici, ctxmenu::Result& result) {
+    result.commandFlags = ici.fMask;
+    result.hr = sm.cm->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&ici));
+}
+
+static void InvokeCmd(HWND h, ShellMenu& sm, UINT cmd, POINT pt, const std::wstring& folder, ctxmenu::Result& result) {
     CMINVOKECOMMANDINFOEX ici{ sizeof(ici) };
     ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
     if (GetKeyState(VK_CONTROL) < 0) ici.fMask |= CMIC_MASK_CONTROL_DOWN;
@@ -1393,7 +1398,7 @@ static HRESULT InvokeCmd(HWND h, ShellMenu& sm, UINT cmd, POINT pt, const std::w
     ici.lpDirectoryW = folder.c_str();
     ici.nShow = SW_SHOWNORMAL;
     ici.ptInvoke = pt;
-    return sm.cm->InvokeCommand((CMINVOKECOMMANDINFO*)&ici);
+    ExecuteCommand(sm, ici, result);
 }
 
 static void PickFont() {
@@ -1514,7 +1519,7 @@ ctxmenu::Result ctxmenu::Show(HWND owner, POINT pt, const std::wstring& folder,
         res.chosen = true;
         res.verb = VerbOf(sm, r->cmd);
         if (res.verb == L"rename" && !bg) res.rename = true;
-        else res.hr = InvokeCmd(owner, sm, r->cmd, pt, folder);
+        else InvokeCmd(owner, sm, r->cmd, pt, folder, res);
         Log(L"Executado: %ls (id %u) → %ls 0x%08X", res.verb.empty() ? L"(sem verbo)" : res.verb.c_str(), r->cmd,
             SUCCEEDED(res.hr) ? L"OK" : L"erro", (unsigned)res.hr);
     }
@@ -1540,20 +1545,26 @@ bool ctxmenu::DumpToLog(HWND owner, const std::wstring& path, bool background) {
     return true;
 }
 
-HRESULT ctxmenu::InvokeVerb(HWND owner, const std::wstring& folder, const std::vector<std::wstring>& paths, const char* verb) {
-    ShellMenu sm;
-    if (!LoadShellMenu(owner, folder, paths, CMF_NORMAL | CMF_CANRENAME, sm)) return E_FAIL;
-    std::wstring wverb(verb, verb + strlen(verb));
+ctxmenu::Result ctxmenu::InvokeVerb(HWND owner, const std::wstring& folder, const std::vector<std::wstring>& paths, const char* verb) {
+    Result result;
+    result.verb.assign(verb, verb + strlen(verb));
     CMINVOKECOMMANDINFOEX ici{ sizeof(ici) };
     ici.fMask = CMIC_MASK_UNICODE;
+    if (result.verb == L"delete" && GetKeyState(VK_SHIFT) < 0) ici.fMask |= CMIC_MASK_SHIFT_DOWN;
+    ShellMenu sm;
+    if (!LoadShellMenu(owner, folder, paths, CMF_NORMAL | CMF_CANRENAME, sm)) {
+        result.hr = E_FAIL;
+        return result;
+    }
+    result.chosen = true;
     ici.hwnd = owner;
     ici.lpVerb = verb;
-    ici.lpVerbW = wverb.c_str();
+    ici.lpVerbW = result.verb.c_str();
     ici.lpDirectoryW = folder.c_str();
     ici.nShow = SW_SHOWNORMAL;
-    HRESULT hr = sm.cm->InvokeCommand((CMINVOKECOMMANDINFO*)&ici);
-    Log(L"Executado (atalho): %ls → 0x%08X", wverb.c_str(), (unsigned)hr);
-    return hr;
+    ExecuteCommand(sm, ici, result);
+    Log(L"Executado (atalho): %ls → 0x%08X", result.verb.c_str(), (unsigned)result.hr);
+    return result;
 }
 
 static std::vector<MItem> ToMItems(const std::vector<ctxmenu::Item>& in) {

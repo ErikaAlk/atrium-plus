@@ -14,6 +14,15 @@
 namespace fs = std::filesystem;
 using Microsoft::WRL::ComPtr;
 
+static_assert(ctxmenu::CanUndoDelete(CMIC_MASK_UNICODE, S_OK));
+static_assert(ctxmenu::CanUndoDelete(CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE, S_OK));
+static_assert(!ctxmenu::CanUndoDelete(CMIC_MASK_UNICODE | CMIC_MASK_SHIFT_DOWN, S_OK));
+static_assert(!ctxmenu::CanUndoDelete(CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | CMIC_MASK_CONTROL_DOWN | CMIC_MASK_SHIFT_DOWN, S_OK));
+static_assert(!ctxmenu::CanUndoDelete(CMIC_MASK_UNICODE, S_FALSE));
+static_assert(!ctxmenu::CanUndoDelete(CMIC_MASK_UNICODE, E_FAIL));
+static_assert(!ctxmenu::CanUndoDelete(CMIC_MASK_UNICODE, E_ABORT));
+static_assert(!ctxmenu::CanUndoDelete(CMIC_MASK_UNICODE, __HRESULT_FROM_WIN32(ERROR_CANCELLED)));
+
 static bool CheckSelection(const std::vector<std::wstring>& paths) {
     ComPtr<IDataObject> object;
     if (FAILED(ctxmenu::GetUIObject(nullptr, paths, IID_PPV_ARGS(&object)))) return false;
@@ -97,6 +106,8 @@ static bool CheckCancelledCopy(const fs::path& root) {
     for (int i = 0; i < 128; ++i) std::ofstream(source / std::to_wstring(i)) << "source";
     finder_archive::CleanupIssue issue;
     fs::path staged;
+    std::error_code ec;
+    HANDLE removed;
     {
         finder_archive::Staging staging(root, &issue);
         staged = staging.Path();
@@ -104,13 +115,50 @@ static bool CheckCancelledCopy(const fs::path& root) {
         const auto target = staged / source.filename();
         std::stop_source stop;
         auto copying = std::async(std::launch::async, [&] { return finder_archive::CopySource(source, target, stop.get_token()); });
-        while (!fs::exists(target) && copying.wait_for(std::chrono::seconds(0)) != std::future_status::ready) std::this_thread::yield();
+        while (!fs::exists(target, ec) && !ec && copying.wait_for(std::chrono::seconds(0)) != std::future_status::ready) std::this_thread::yield();
         stop.request_stop();
-        if (copying.get() || !fs::is_directory(target)) return false;
+        if (copying.get() || ec || !fs::is_directory(target, ec)) return false;
+        // Windows 接受删除申请后，直到最后一个共享句柄关闭，目录仍可能处于待删除状态。
+        removed = FindFirstChangeNotificationW(root.c_str(), FALSE, FILE_NOTIFY_CHANGE_DIR_NAME);
+        if (removed == INVALID_HANDLE_VALUE) return false;
     }
-    if (issue.error || fs::exists(staged)) return false;
+    const DWORD changed = WaitForSingleObject(removed, 5000);
+    FindCloseChangeNotification(removed);
+    if (issue.error || changed != WAIT_OBJECT_0 || fs::exists(staged, ec) || ec) return false;
     for (int i = 0; i < 128; ++i) if (Read(source / std::to_wstring(i)) != "source") return false;
-    return fs::remove_all(source) == 129;
+    return fs::remove_all(source, ec) == 129 && !ec;
+}
+
+static bool CheckPublishWhileOpen(const fs::path& root) {
+    const auto folder = root / L"新解压";
+    const auto dest = root / L"完成解压";
+    if (!fs::create_directory(folder)) return false;
+    auto file = folder / L"并发读取.txt";
+    std::ofstream(file) << "concurrent";
+    HANDLE read = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (read == INVALID_HANDLE_VALUE) return false;
+    const BOOL moved = MoveFileExW(folder.c_str(), dest.c_str(), 0);
+    const DWORD error = moved ? ERROR_SUCCESS : GetLastError();
+    std::fprintf(stderr, "Directory move while child is open: %lu\n", error);
+    if (moved || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) {
+        CloseHandle(read);
+        return false;
+    }
+    std::stop_source stop;
+    auto cancelled = std::async(std::launch::async, [&] { return finder_archive::Publish(folder, dest.native(), L"", stop.get_token()); });
+    const auto waiting = cancelled.wait_for(std::chrono::milliseconds(40));
+    stop.request_stop();
+    if (waiting != std::future_status::timeout || !cancelled.get().empty() || fs::exists(dest)) {
+        CloseHandle(read);
+        return false;
+    }
+    auto published = std::async(std::launch::async, [&] { return finder_archive::Publish(folder, dest.native(), L""); });
+    const auto status = published.wait_for(std::chrono::milliseconds(40));
+    CloseHandle(read);
+    if (published.get() != dest.native() || status != std::future_status::timeout) return false;
+    const auto output = dest / file.filename();
+    return Read(output) == "concurrent" && fs::remove(output) && fs::remove(dest);
 }
 
 static bool CheckDamagedArchive(const fs::path& root, const fs::path& first) {
@@ -203,6 +251,7 @@ static int CheckFiles(const fs::path& other) {
     const auto root = fs::current_path() / (L"finder-test-" + std::to_wstring(GetTickCount64()));
     if (!fs::create_directory(root)) return 2;
     if (!CheckLockedDirectory(root)) return 23;
+    if (!CheckPublishWhileOpen(root)) return 26;
     if (!CheckCancelledCopy(root)) return 24;
     if (!CheckSearchChanges(root)) return 25;
     const auto base = (root / L"压缩测试").wstring();
@@ -231,8 +280,12 @@ static int CheckFiles(const fs::path& other) {
     const auto zip2 = finder_archive::Compress(paths, base);
     const auto zip1 = future.get();
     if (zip1.empty() || zip2.empty() || zip1 == zip2 || Read(root / L"压缩测试.zip") != "existing") return 5;
-    auto dest = fs::path(finder_archive::Extract(zip1));
-    if (dest != fs::path(zip1).replace_extension().wstring() + L" 2") return 6;
+    finder_archive::CleanupIssue cleanup;
+    auto dest = fs::path(finder_archive::Extract(zip1, &cleanup));
+    if (cleanup.error || dest != fs::path(zip1).replace_extension().wstring() + L" 2") {
+        std::fprintf(stderr, "Extracted: %d, cleanup: %lu, publish: %lu\n", int(!dest.empty()), cleanup.error, cleanup.publishError);
+        return 6;
+    }
     const auto out1 = dest / first.lexically_relative(root);
     const auto out2 = dest / second.lexically_relative(root);
     const auto out3 = dest / third.lexically_relative(root);

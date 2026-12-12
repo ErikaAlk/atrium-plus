@@ -3,6 +3,7 @@
 // (IContextMenu), e executa o comando escolhido pela extensão original.
 #pragma once
 #include <windows.h>
+#include <shlobj.h>
 #include <cstdio>
 #include <functional>
 #include <string>
@@ -44,12 +45,18 @@ bool IsOpen();
 // Fecha o menu aberto (ex.: a janela dona recebeu WM_ACTIVATEAPP com wParam = FALSE).
 void Close();
 
+// 只接受明确成功的普通删除。确认窗口关闭后的按键状态与这次命令无关。
+inline constexpr bool CanUndoDelete(DWORD commandFlags, HRESULT status) {
+    return status == S_OK && !(commandFlags & CMIC_MASK_SHIFT_DOWN);
+}
+
 struct Result {
     bool chosen = false;   // um comando foi escolhido
     bool rename = false;   // escolheu Renomear: a janela dona faz a edição no lugar
     std::wstring verb;     // verbo canônico ("copy", "delete", ...) quando a extensão informa
     HRESULT hr = S_OK;
     int extra = 0;         // id do item do app escolhido (ExtraNext); 0 = nenhum
+    DWORD commandFlags = 0;
 };
 
 // 非空路径列表用于项目菜单，空列表用于目录背景菜单。
@@ -80,7 +87,7 @@ void ExtraNext(const std::vector<Item>& items);
 HRESULT GetUIObject(HWND owner, const std::vector<std::wstring>& paths, REFIID riid, void** out);
 
 // Executa um verbo canônico ("copy", "cut", "delete", "properties"...) sem mostrar menu.
-HRESULT InvokeVerb(HWND owner, const std::wstring& folder, const std::vector<std::wstring>& paths, const char* verb);
+Result InvokeVerb(HWND owner, const std::wstring& folder, const std::vector<std::wstring>& paths, const char* verb);
 
 // Grava no log a árvore original e a reorganizada (diagnóstico).
 bool DumpToLog(HWND owner, const std::wstring& path, bool background);

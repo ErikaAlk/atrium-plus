@@ -1704,11 +1704,13 @@ static void EndRename(bool commit) {
 // Desfazer (Ctrl+Z), como no Finder: traz de volta o que foi para a Lixeira (no mesmo lugar) e desfaz
 // renomear. Excluir permanente (Shift) não tem volta, como no Mac.
 
-// depois de excluir: os que sumiram foram para a Lixeira
-static void RecordTrash(const std::vector<std::wstring>& paths, const search::Selection& before, bool permanent) {
+static void RecordTrash(const std::vector<std::wstring>& paths, const search::Selection& before, const ctxmenu::Result& command) {
+    if (!command.chosen || command.verb != L"delete") return;
+    const bool allowUndo = ctxmenu::CanUndoDelete(command.commandFlags, command.hr);
+    if (!allowUndo && !g_searching) return;
     UndoOp op{ UndoOp::Trash };
     auto changes = before.AfterDelete(paths);
-    if (!permanent) for (auto& path : changes.removed) op.items.emplace_back(std::move(path), L"");
+    if (allowUndo) for (auto& path : changes.removed) op.items.emplace_back(std::move(path), L"");
     if (g_searching) {
         op.query = g_search.text;
         op.scope = SearchFolder();
@@ -4817,11 +4819,10 @@ static void RunVerb(const char* verb) {
     if (paths.empty()) return;
     std::wstring folder = g_folder.empty() ? Parent(paths[0]) : g_folder;
     const bool deleting = !strcmp(verb, "delete");
-    const bool permanent = GetKeyState(VK_SHIFT) < 0;
     search::Selection before(paths, deleting && g_searching);
-    HRESULT hr = ctxmenu::InvokeVerb(g_hwnd, folder, paths, verb);
-    if (FAILED(hr)) Flash(Tr(L"Não foi possível concluir a ação"));
-    if (deleting && (SUCCEEDED(hr) || g_searching)) RecordTrash(paths, before, permanent);
+    auto result = ctxmenu::InvokeVerb(g_hwnd, folder, paths, verb);
+    if (FAILED(result.hr)) Flash(Tr(L"Não foi possível concluir a ação"));
+    RecordTrash(paths, before, result);
 }
 
 static void RemoveFavorite(int fav);
@@ -4937,6 +4938,7 @@ struct ArchiveTask {
 static std::map<UINT_PTR, ArchiveTask> g_archiveTasks;
 
 static void ReportCleanup(HWND owner, const finder_archive::CleanupIssue& issue) {
+    if (issue.publishError) Log(L"归档结果改名失败，系统错误 %lu", issue.publishError);
     if (!issue.error) return;
     auto message = L"无法清理临时文件夹（错误 " + std::to_wstring(issue.error) + L"）。请检查以下位置的剩余文件。\n" + issue.folder.native();
     Log(L"%ls", message.c_str());
@@ -5241,7 +5243,7 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
         search::Selection before(paths, g_searching);
         auto r = ctxmenu::Show(g_hwnd, screen, base, paths, false);
         if (r.rename && paths.size() == 1) { for (int i = 0; i < (int)g_items.size(); i++) if (SamePath(g_items[i].path, paths[0])) { StartRename(i); break; } }
-        else if (r.chosen && r.verb == L"delete") RecordTrash(paths, before, GetKeyState(VK_SHIFT) < 0);
+        else RecordTrash(paths, before, r);
         break;
     }
     }
@@ -5306,7 +5308,7 @@ static void ShowContextMenu(POINT screen, bool keyboard, bool keepPoint = false)
     } else if (r.chosen && FAILED(r.hr)) {
         Flash(Tr(L"A ação falhou (0x") + std::to_wstring((unsigned)r.hr) + L")");
     }
-    if (r.chosen && r.verb == L"delete" && (SUCCEEDED(r.hr) || g_searching)) RecordTrash(paths, before, GetKeyState(VK_SHIFT) < 0);
+    RecordTrash(paths, before, r);
     Invalidate();
 }
 
@@ -7111,7 +7113,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ReportCleanup(h, job.mapped().cleanup);
         const auto& z = job.mapped().zip;
         Log(L"comprimir: %ls %ls", !z.empty() ? L"pronto" : L"FALHOU", z.c_str());
-        if (z.empty()) { Flash(Tr(L"Não foi possível comprimir")); return 0; }
+        if (z.empty()) {
+            const DWORD error = job.mapped().cleanup.publishError;
+            if (error) Flash(L"无法保存压缩包（系统错误 " + std::to_wstring(error) + L"）");
+            else Flash(Tr(L"Não foi possível comprimir"));
+            return 0;
+        }
         if (SamePath(Parent(z), g_folder)) { g_selectAfterReload = z.substr(z.find_last_of(L'\\') + 1); Reload(); }
         return 0;
     }
@@ -7568,6 +7575,11 @@ static bool ResolveStart(Launch& L) {
             if (!dest.empty()) {
                 start = dest;
                 at = FILE_ATTRIBUTE_DIRECTORY;
+            }
+            else if (issue.publishError) {
+                auto text = L"无法保存解压结果（系统错误 " + std::to_wstring(issue.publishError) + L"）。请检查目标文件夹的占用情况和权限。";
+                MessageBoxW(nullptr, text.c_str(), L"访达", MB_ICONERROR);
+                return false;
             }
             else {
                 MessageBoxW(nullptr, L"解压失败。请检查压缩包是否损坏、是否需要密码，以及目标文件夹的权限和可用空间。", L"访达", MB_ICONERROR);
