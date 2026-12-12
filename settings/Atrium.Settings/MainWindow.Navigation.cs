@@ -43,8 +43,7 @@ public sealed partial class MainWindow
         if (_mains[index] == MainWidgets)
         {
             if (WidgetGallery.Children.Count == 0) BuildWidgetGallery(); // built when first shown
-            else RefreshGallery();
-            ShowWidgetMap();
+            ReloadWidgetLayout();
         }
         if (_mains[index] == MainNotify) ShowNotifyPreview(true);
         if (_mains[index] == MainStatus) BuildModuleGallery(); // follows the settings each time it shows

@@ -104,12 +104,18 @@ public sealed partial class MainWindow
         });
         _fixedSwatchWorker.Post(new SwatchPhoto(Photo.Generation, Photo.Capture()));
         // A new picture: the swatches again, over it.
-        PhotoChanged += () =>
-        {
-            _fixedSwatchWorker.Post(new SwatchPhoto(Photo.Generation, Photo.Capture()));
-            _swatchSettings = CurrentSettings.Clone();
-            _swatchWorker?.Post(_swatchSettings);
-        };
+        PhotoChanged += () => _fixedSwatchWorker.Post(new SwatchPhoto(Photo.Generation, Photo.Capture()));
+        PhotoChanged += InvalidateGlassPreviews;
+    }
+
+    private Action? _refreshComparison;
+
+    private void InvalidateGlassPreviews()
+    {
+        _swatchSettings = null;
+        UpdateCustomSwatch();
+        _refreshComparison?.Invoke();
+        if (_page == 4) ShowWidgetMap();
     }
 
     private double RasterScale => Math.Clamp(HeroFrame.XamlRoot?.RasterizationScale ?? 1.0, 1.0, 2.0);
@@ -451,6 +457,7 @@ public sealed partial class MainWindow
     private void ApplyFrames()
     {
         Interlocked.Exchange(ref _uiPending, 0);
+        if (_updatesClosed) return;
         if (Interlocked.Exchange(ref _photoPending, null) is { } bg)
         {
             _photoBmp = new WriteableBitmap(bg.Width, bg.Height);

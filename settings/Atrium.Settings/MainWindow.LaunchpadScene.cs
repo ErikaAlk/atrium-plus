@@ -123,7 +123,7 @@ public sealed partial class MainWindow
                 _dots[i].Fill = i == 0 ? _ink.Text : _ink.Faint;
                 Put(_dots[i], CW / 2 + (i - 1) * 18 - 4, CH - DotsFromBottom - 4, 8, 8);
             }
-            return _opened == double.MaxValue || Now - _opened < OpenMs;
+            return IsOpen && (_opened == double.MaxValue || Now - _opened < OpenMs);
         }
     }
 }

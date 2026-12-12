@@ -45,7 +45,8 @@ public sealed partial class MainWindow
     // elements below): one image instead of a hundred elements, with an exact outline for its shadow.
     private readonly Dictionary<string, BitmapImage> _stageArt = [];
     private Task? _stageArtLoading;
-    private int _stageResize;
+    private int _stageResize, _stageReplay;
+    private bool _stageWaitingForArt, _stageAnimate;
     private Grid? _stageCenter, _stageBar;
     private Canvas? _stageLayer; // the strip: slides out of the edge as a whole
     private Image? _stageBarGlass;
@@ -67,7 +68,7 @@ public sealed partial class MainWindow
     {
         int id = ++_stageResize;
         await Task.Delay(120);
-        if (id == _stageResize && _page == 5) ShowStagePreview(false);
+        if (!_updatesClosed && id == _stageResize && _page == 5) ShowStagePreview(false);
     }
 
     private static string StageArtPath(string name) => System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Stage", name + ".png");
@@ -81,6 +82,7 @@ public sealed partial class MainWindow
         {
             foreach (string name in new[] { $"window-{a}", $"icon-{a}" })
             {
+                if (_updatesClosed) return;
                 try
                 {
                     var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(StageArtPath(name));
@@ -99,22 +101,36 @@ public sealed partial class MainWindow
     private async void OnStageReplay(object sender, RoutedEventArgs e)
     {
         if (_stageStrip.Count == 0) return;
+        int id = ++_stageReplay;
+        var picked = _stageStrip[0];
         if (!_stageOut)
         {
             // Auto-hidden: out of the edge first, as the pointer would bring it.
             StageReveal(true, true);
             await Task.Delay(420);
-            StagePick(_stageStrip[0], false);
+            if (_updatesClosed || id != _stageReplay || _page != 5 || !_stageStrip.Contains(picked)) return;
+            StagePick(picked, false);
             await Task.Delay(1400);
-            StageHideSoon();
+            if (!_updatesClosed && id == _stageReplay && _page == 5) StageHideSoon();
             return;
         }
-        StagePick(_stageStrip[0], false);
+        StagePick(picked, false);
+    }
+
+    private async void WaitForStageArt()
+    {
+        if (_stageWaitingForArt) return;
+        _stageWaitingForArt = true;
+        await LoadStageArt();
+        _stageWaitingForArt = false;
+        if (!_updatesClosed && _page == 5) ShowStagePreview(_stageAnimate);
     }
 
     // Lays the desktop out again from the model; `animate`: the stage and the strip come in.
     private void ShowStagePreview(bool animate)
     {
+        if (_updatesClosed || _page != 5) return;
+        ++_stageReplay;
         if (ContinuousCorners.Original(StagePreview) is not ImageBrush) StagePreview.Background = PhotoBrush();
         if (!_stagePointerHooked)
         {
@@ -139,7 +155,8 @@ public sealed partial class MainWindow
         if (_stageArtLoading is not { IsCompleted: true })
         {
             // The first time, a moment before the pictures are decoded.
-            LoadStageArt().ContinueWith(_ => DispatcherQueue.TryEnqueue(() => { if (_page == 5) ShowStagePreview(animate); }), TaskScheduler.Default);
+            _stageAnimate = animate;
+            WaitForStageArt();
             return;
         }
         _stageBuilt = true;
@@ -283,7 +300,7 @@ public sealed partial class MainWindow
         int id = ++_stageHideId;
         _stageHidePending = true;
         await Task.Delay(350);
-        if (id != _stageHideId || !_stageOut || !CurrentSettings.StageAutoHide) return;
+        if (_updatesClosed || _page != 5 || id != _stageHideId || !_stageOut || !CurrentSettings.StageAutoHide) return;
         _stageHidePending = false;
         StageReveal(false, true);
     }
@@ -351,7 +368,11 @@ public sealed partial class MainWindow
         {
             bool shift = (e.KeyModifiers & VirtualKeyModifiers.Shift) != 0;
             var picked = _stageStrip.FirstOrDefault(s => StageKey(s) == key);
-            if (picked != null) StagePick(picked, shift);
+            if (picked != null)
+            {
+                ++_stageReplay;
+                StagePick(picked, shift);
+            }
             e.Handled = true;
         };
         _stageCards[key] = card;

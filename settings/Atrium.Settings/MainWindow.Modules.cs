@@ -272,7 +272,9 @@ public sealed partial class MainWindow
         private bool _open, _popPending;
         private long _last;
         private int _posted, _applied;
-        private string _postedKey = "";
+        private readonly record struct FrameKey(double W, double H, double Rs, bool Moving, int Generation, GlassSpec Spec, GlassTile Bar);
+        private FrameKey? _postedKey;
+        private GlassTile[] _postedTiles = [];
         private bool _postedLow;
         // In motion the glass is rendered at a share of the resolution, smaller if a frame took long.
         private static readonly double[] MotionScales = [0.5, 0.35];
@@ -343,14 +345,15 @@ public sealed partial class MainWindow
             visual.Opacity = 0;
             _popPending = _open;
             _shown = null;
-            _postedKey = "";
+            _applied = _posted;
+            _postedKey = null;
             Entered();
             if (Fit()) Kick();
         }
 
         public void Leave() { if (!Active) return; Active = false; StopTicking(); Left(); }
         public void Stop() { Leave(); _worker.Stop(); }
-        public void Resize() { if (!Active) return; _postedKey = ""; if (Fit()) Kick(); }
+        public void Resize() { if (!Active) return; _postedKey = null; if (Fit()) Kick(); }
 
         public void Refresh()
         {
@@ -384,11 +387,12 @@ public sealed partial class MainWindow
             if (open != _open)
             {
                 _open = open;
+                _popPending = false;
                 if (open) PopIn();
                 else PopOut();
             }
             Refreshed();
-            _postedKey = ""; // the material or the picture may have changed
+            _postedKey = null; // the material or the picture may have changed
             Kick();
         }
 
@@ -464,18 +468,18 @@ public sealed partial class MainWindow
         private void Post(bool moving)
         {
             if (Bar == null) return;
-            var (tiles, state) = Pieces();
-            var all = new GlassTile[tiles.Length + 1];
-            all[0] = BarTile(Bar);
-            tiles.CopyTo(all, 1);
             double rs = Math.Clamp(M.Content.XamlRoot?.RasterizationScale ?? 1, 1, 2);
             if (moving && !_postedLow) _motion = 1; // a motion starts on the smaller one: the first frames come at once
             double r = moving ? rs * MotionScales[_motion] : rs;
-            string key = string.Join(";", all) + $"|{r}|{W}x{H}|{Photo.Generation}|{GlassSpec.For(M.CurrentSettings, S * rs)}";
-            if (key == _postedKey) return;
+            var key = new FrameKey(W, H, r, moving, Photo.Generation, GlassSpec.For(M.CurrentSettings, S * rs), BarTile(Bar));
+            // 只有标记在运动时，玻璃的位置、缩放和材质都保持不变。
+            if (!moving && key == _postedKey) return;
+            var (tiles, state) = Pieces();
+            if (key == _postedKey && tiles.AsSpan().SequenceEqual(_postedTiles)) return;
             _postedKey = key;
+            _postedTiles = tiles;
             _postedLow = moving;
-            _worker.Post(new GlassJob(++_posted, W, H, r, moving, S, Photo.Capture(), Photo.Generation, M.CurrentSettings.Clone(), all, (Bar, state)));
+            _worker.Post(new GlassJob(++_posted, W, H, r, moving, S, Photo.Capture(), key.Generation, M.CurrentSettings.Clone(), [key.Bar, .. tiles], (Bar, state)));
         }
 
         private void Render(GlassJob j)
@@ -527,7 +531,7 @@ public sealed partial class MainWindow
 
         private void Apply(GlassFrame f)
         {
-            if (!Active || f.Id < _applied) return;
+            if (!Active || f.Id <= _applied) return;
             _applied = f.Id;
             if (f.Low) _motion = _motion == 0 && f.Ms > 16 ? 1 : _motion == 1 && f.Ms < 7 ? 0 : _motion;
             Show(_barGlass, f.Tiles[0], f.Overlays[0], f.Rs);
@@ -672,7 +676,7 @@ public sealed partial class MainWindow
             {
                 if (M._updatesClosed) return;
                 between();
-                _postedKey = "";
+                _postedKey = null;
                 if (Active && _open) PopIn();
             };
             timer.Start();
@@ -775,7 +779,7 @@ public sealed partial class MainWindow
             Box(_count, m, footTop, w - m - bw - 10 - m, FooterH);
             Put(_button, w - m - bw, footTop, bw, FooterH);
             Box(_system, w - m - bw, footTop, bw, FooterH);
-            return moving;
+            return IsOpen && moving;
         }
     }
 }

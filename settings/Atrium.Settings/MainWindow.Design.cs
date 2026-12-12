@@ -439,7 +439,7 @@ public sealed partial class MainWindow
                 var b = RenderMaterial(BarSettings.Frosted(), w, H, rs, photo.Value);
                 DispatcherQueue.TryEnqueue(() =>
                 {
-                    if (mine != request || photoGeneration != Photo.Generation) return;
+                    if (_updatesClosed || mine != request || photoGeneration != Photo.Generation) return;
                     liquid.Background = a.Brush();
                     frosted.Background = b.Brush();
                     Ready("design", photoGeneration);
@@ -452,7 +452,7 @@ public sealed partial class MainWindow
             Place();
             if (Math.Abs(width - rendered) >= 48) Render();
         };
-        PhotoChanged += () => { if (width > 0) Render(); };
+        _refreshComparison = () => { if (width > 0) Render(); };
         _compareBuilt = true;
         return stage;
     }

@@ -1,5 +1,5 @@
 using System.Numerics;
-using System.Text.Json.Nodes;
+using System.Text.Json;
 using Microsoft.UI;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml;
@@ -393,6 +393,10 @@ public sealed partial class MainWindow
     // The core's grid (native/core/ui/desktop_widgets.cpp): cells 164, gaps 16, margins 24, a row's room for the bar.
     private const double WCell = 164, WGap = 16, WMargin = 24;
     private FileSystemWatcher? _widgetWatcher;
+    private sealed record WidgetCell(string Kind, string Size, int Col, int Row, IReadOnlyList<string> Cities);
+    private WidgetCell[]? _widgetLayout;
+    private bool _readingLayout;
+    private int _layoutVersion;
 
     private static string WidgetsPath => Path.Combine(Path.GetDirectoryName(CoreClient.SettingsPath)!, "widgets.json");
 
@@ -560,24 +564,59 @@ public sealed partial class MainWindow
         visual.StartAnimation("Scale", scale);
     }
 
+    private void ReloadWidgetLayout()
+    {
+        if (_updatesClosed) return;
+        _widgetLayout = null;
+        _layoutVersion++;
+        if (_page == 4) ShowWidgetMap();
+    }
+
+    private async void LoadWidgetLayout()
+    {
+        if (_readingLayout) return;
+        _readingLayout = true;
+        // 同一批文件通知只读取最新布局。缩放和切换材质复用已读数据。
+        await Task.Yield();
+        while (!_updatesClosed && _page == 4)
+        {
+            int version = _layoutVersion;
+            var cells = await Task.Run(ReadWidgets);
+            if (_updatesClosed || _page != 4) break;
+            if (version != _layoutVersion) continue;
+            _widgetLayout = cells;
+            ShowWidgetMap();
+            break;
+        }
+        _readingLayout = false;
+    }
+
     private void ShowWidgetMap()
     {
+        if (_updatesClosed || _page != 4) return;
+        RefreshGallery();
         if (_widgetWatcher == null && Directory.Exists(Path.GetDirectoryName(WidgetsPath)))
         {
             // The core rewrites the file when a widget is moved, resized, added or removed.
             _widgetWatcher = new FileSystemWatcher(Path.GetDirectoryName(WidgetsPath)!, "widgets.json")
             {
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
-                EnableRaisingEvents = true,
             };
-            void OnChanged(object _1, FileSystemEventArgs _2) => DispatcherQueue.TryEnqueue(() => { if (_page == 4) ShowWidgetMap(); });
+            void OnChanged(object _1, FileSystemEventArgs _2) => DispatcherQueue.TryEnqueue(ReloadWidgetLayout);
             _widgetWatcher.Changed += OnChanged;
             _widgetWatcher.Created += OnChanged;
-            _widgetWatcher.Renamed += (_, _) => DispatcherQueue.TryEnqueue(() => { if (_page == 4) ShowWidgetMap(); });
+            _widgetWatcher.Deleted += OnChanged;
+            _widgetWatcher.Renamed += OnChanged;
+            _widgetWatcher.EnableRaisingEvents = true;
+        }
+        if (_widgetLayout == null)
+        {
+            LoadWidgetLayout();
+            return;
         }
 
         // Match the selected desktop's grid, including mixed scaling.
-        var displays = DesktopDisplay.Read();
+        var displays = _displays;
         var display = displays.FirstOrDefault(d => d.Id == CurrentSettings.DesktopDisplay)
             ?? displays.FirstOrDefault(d => d.Primary)
             ?? displays.FirstOrDefault();
@@ -594,10 +633,10 @@ public sealed partial class MainWindow
         var tiles = new List<GlassTile>();
         var faces = new List<(string Kind, string Size, IReadOnlyList<string> Cities)>();
         var cells = new List<(string Kind, string Size, int Col, int Row)>();
-        foreach (var (kind, size, col, row, cities) in ReadWidgets())
+        foreach (var (kind, size, col, row, cities) in _widgetLayout)
         {
             int wc = size == "small" ? 1 : 2, wr = size == "large" ? 2 : 1;
-            if (col < 0 || row < 0 || col + wc > cols || row + wr > rows) continue; // the core keeps it aside on this screen
+            if (col < 0 || row < 0 || col > cols - wc || row > rows - wr) continue; // the core keeps it aside on this screen
             double w = wc * WCell + (wc - 1) * WGap, h = wr * WCell + (wr - 1) * WGap;
             int visualCol = CurrentSettings.WidgetsOnRight ? cols - col - wc : col;
             bool fromRight = 2 * visualCol + wc >= cols;
@@ -612,10 +651,12 @@ public sealed partial class MainWindow
         int shown = tiles.Count;
         double stageH = WidgetStage.Height, kk = Math.Min(k, kh);
         int photoGeneration = Photo.Generation;
+        int layoutVersion = _layoutVersion;
         var placed = new List<(string Kind, string Size, int Col, int Row)>(cells);
         // Each widget carries its own piece of glass, so that it can come, go and move over the picture.
         PostTiles(WidgetMap, stageW, stageH, kk, [.. tiles, bar], null, frame =>
         {
+            if (_updatesClosed || _page != 4 || layoutVersion != _layoutVersion) return;
             frame.Apply(WidgetStage);
             // Match the bitmap's completed viewport during subsequent resizes.
             WidgetMap.Width = stageW;
@@ -639,21 +680,43 @@ public sealed partial class MainWindow
         WidgetMap.Opacity = CurrentSettings.Widgets ? 1 : 0.5;
     }
 
-    private static IEnumerable<(string Kind, string Size, int Col, int Row, IReadOnlyList<string> Cities)> ReadWidgets()
+    private static WidgetCell[] ReadWidgets()
     {
-        JsonNode? root = null;
-        try { root = JsonNode.Parse(File.ReadAllText(WidgetsPath)); }
+        JsonElement root = default;
+        try { root = JsonElement.Parse(File.ReadAllText(WidgetsPath)); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
         catch (System.Text.Json.JsonException) { }
-        if (root?["widgets"] is not JsonArray list) yield break;
-        foreach (var e in list)
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("widgets", out var list) || list.ValueKind != JsonValueKind.Array) return [];
+        var cells = new List<WidgetCell>();
+        foreach (var e in list.EnumerateArray())
         {
-            if (e is not JsonObject o) continue;
-            string kind = (string?)o["kind"] ?? "", size = (string?)o["size"] ?? "small";
-            int col = (int?)(double?)o["col"] ?? 0, row = (int?)(double?)o["row"] ?? 0;
-            IReadOnlyList<string> cities = o["cities"] is JsonArray a ? [.. a.Select(c => c is JsonValue v && v.TryGetValue(out string? s) ? s : "")] : [];
-            if (kind.Length > 0) yield return (kind, size, col, row, cities);
+            if (e.ValueKind != JsonValueKind.Object || !e.TryGetProperty("kind", out var type) ||
+                type.ValueKind != JsonValueKind.String || type.GetString() is not { Length: > 0 } kind)
+            {
+                continue;
+            }
+            string size = "small";
+            if (e.TryGetProperty("size", out var extent))
+            {
+                if (extent.ValueKind != JsonValueKind.String || extent.GetString() is not ("small" or "medium" or "large")) continue;
+                size = extent.GetString()!;
+            }
+            if (!Coordinate(e, "col", out int col) || !Coordinate(e, "row", out int row)) continue;
+            string[] cities = e.TryGetProperty("cities", out var a) && a.ValueKind == JsonValueKind.Array
+                ? [.. a.EnumerateArray().Where(c => c.ValueKind == JsonValueKind.String).Select(c => c.GetString()!)]
+                : [];
+            cells.Add(new WidgetCell(kind, size, col, row, cities));
+        }
+        return [.. cells];
+
+        static bool Coordinate(JsonElement cell, string property, out int value)
+        {
+            value = 0;
+            if (!cell.TryGetProperty(property, out var node)) return true;
+            if (node.ValueKind != JsonValueKind.Number || !node.TryGetDouble(out double n) || n is < 0 or > int.MaxValue || n != Math.Truncate(n)) return false;
+            value = (int)n;
+            return true;
         }
     }
 

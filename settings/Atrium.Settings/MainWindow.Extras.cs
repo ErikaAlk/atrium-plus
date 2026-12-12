@@ -28,6 +28,10 @@ public sealed partial class MainWindow
     private StackPanel? _stList, _stFileList;
     private TextBlock? _stCount, _stFileCount;
     private bool _pickingStack;
+    private readonly Dictionary<string, Task<ImageSource?>> _stackIcons = new(StringComparer.OrdinalIgnoreCase);
+    private readonly record struct StackPath(string Path, bool IsFile);
+    private volatile StackPath[]? _stackPaths;
+    private Dictionary<string, bool> _stackTypes = new(StringComparer.OrdinalIgnoreCase);
 
     private StackPanel ExtrasPage(int page)
     {
@@ -81,7 +85,12 @@ public sealed partial class MainWindow
         InspectorStack.Children.Add(_lpSide);
         // Each page reads the settings as it shows (they may have changed elsewhere since).
         _npSide.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { if (_npSide.Visibility == Visibility.Visible) LoadExtras(); });
-        _stSide.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { if (_stSide.Visibility == Visibility.Visible) LoadExtras(); });
+        _stSide.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) =>
+        {
+            if (_stSide.Visibility == Visibility.Visible) LoadExtras();
+            else _stackPaths = null;
+        });
+        Closed += (_, _) => _stackPaths = null;
         AddNavItem(NowPlayingPage, "", "Now Playing", "12");
         AddNavItem(StacksPage, "", "File Stacks", "10"); // the bar's order: the stack sits left of the tray
         _lpSide.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { if (_lpSide.Visibility == Visibility.Visible) LoadExtras(); });
@@ -277,14 +286,47 @@ public sealed partial class MainWindow
         Check(_stLayout, s.FolderStackLayout == "column" ? "column" : "fan");
         int max = StackMaxima.MinBy(n => Math.Abs(n - s.FolderStackMax));
         Check(_stMax, max.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        FillStackList(isFile: false);
-        FillStackList(isFile: true);
+        RefreshStackLists();
         _loading = was;
     }
 
     // ---- The stack's folders and files ----
 
     private List<string> StackItems(bool isFile) => isFile ? CurrentSettings.FolderStackFiles : CurrentSettings.FolderStacks;
+
+    // 列表立即采用配置中的类型。仅在进入页面或列表变化时，在后台核实路径的实际类型。
+    private async void RefreshStackLists()
+    {
+        if (_updatesClosed || _page != StacksPage) return;
+        StackPath[] paths = [.. CurrentSettings.FolderStacks.Select(path => new StackPath(path, false)),
+            .. CurrentSettings.FolderStackFiles.Select(path => new StackPath(path, true))];
+        if (_stackPaths != null && paths.AsSpan().SequenceEqual(_stackPaths)) return;
+        _stackPaths = paths;
+        var active = paths.Select(p => p.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in _stackIcons.Keys.Where(path => !active.Contains(path)).ToArray())
+            _stackIcons.Remove(path);
+        FillStackList(isFile: false);
+        FillStackList(isFile: true);
+
+        var types = await Task.Run(() =>
+        {
+            var result = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in paths)
+            {
+                if (_stackPaths != paths) break;
+                if (File.Exists(entry.Path)) result[entry.Path] = true;
+                else if (Directory.Exists(entry.Path)) result[entry.Path] = false;
+            }
+            return result;
+        });
+        if (_updatesClosed || _stackPaths != paths || _page != StacksPage) return;
+        bool changed = paths.Any(p => IsStackFile(p.Path, p.IsFile) != types.GetValueOrDefault(p.Path, p.IsFile));
+        _stackTypes = types;
+        if (!changed) return;
+        FillStackList(isFile: false);
+        FillStackList(isFile: true);
+        _stScene?.Refresh();
+    }
 
     private void FillStackList(bool isFile)
     {
@@ -324,12 +366,7 @@ public sealed partial class MainWindow
         for (int i = 0; i < items.Count; i++) list.Children.Add(StackRow(i, items[i], items.Count, isFile));
     }
 
-    internal static bool IsStackFile(string path, bool defaultIsFile)
-    {
-        if (File.Exists(path)) return true;
-        if (Directory.Exists(path)) return false;
-        return defaultIsFile;
-    }
+    private bool IsStackFile(string path, bool defaultIsFile) => _stackTypes.GetValueOrDefault(path, defaultIsFile);
 
     internal static string StackItemName(string path, bool isFile)
     {
@@ -356,33 +393,32 @@ public sealed partial class MainWindow
             return;
         }
         picture.Tag = path;
-        if (_iconCache.TryGetValue(path, out var cached))
-        {
-            picture.Source = cached;
-            picture.Visibility = Visibility.Visible;
-            glyph.Visibility = Visibility.Collapsed;
-            return;
-        }
         picture.Visibility = Visibility.Collapsed;
         glyph.Visibility = Visibility.Visible;
         _ = LoadStackFileIconAsync(path, picture, glyph);
     }
 
+    private async Task<ImageSource?> StackFileIconAsync(string path)
+    {
+        var img = await ShellIcons.LoadAsync(path, 96);
+        if (_updatesClosed || img == null) return null;
+        var bmp = new WriteableBitmap(img.Width, img.Height);
+        using (var stream = bmp.PixelBuffer.AsStream()) stream.Write(img.Bgra, 0, img.Bgra.Length);
+        bmp.Invalidate();
+        return bmp;
+    }
+
     private async Task LoadStackFileIconAsync(string path, Image picture, TextBlock glyph)
     {
-        if (!_iconCache.TryGetValue(path, out var source))
+        if (!_stackIcons.TryGetValue(path, out var request))
+            _stackIcons[path] = request = StackFileIconAsync(path);
+        var source = await request;
+        if (_updatesClosed || _stackIcons.GetValueOrDefault(path) != request) return;
+        if (source == null)
         {
-            var img = await ShellIcons.LoadAsync(path, 96);
-            if (img != null)
-            {
-                var bmp = new WriteableBitmap(img.Width, img.Height);
-                using (var stream = bmp.PixelBuffer.AsStream()) stream.Write(img.Bgra, 0, img.Bgra.Length);
-                bmp.Invalidate();
-                source = bmp;
-                _iconCache[path] = source;
-            }
+            _stackIcons.Remove(path);
         }
-        if (source != null && picture.Tag as string == path)
+        else if (picture.Tag as string == path)
         {
             picture.Source = source;
             picture.Visibility = Visibility.Visible;
@@ -457,7 +493,7 @@ public sealed partial class MainWindow
         if (index < 0 || index >= items.Count) return;
         if (move == 0) items.RemoveAt(index);
         else if (index + move >= 0 && index + move < items.Count) (items[index], items[index + move]) = (items[index + move], items[index]);
-        FillStackList(isFile);
+        RefreshStackLists();
         Changed();
     }
 
@@ -493,7 +529,7 @@ public sealed partial class MainWindow
             CurrentSettings.ShowFolderStacks = true; // an entry added is a stack wanted
             LoadExtras();
         }
-        FillStackList(isFile);
+        RefreshStackLists();
         Changed();
     }
 

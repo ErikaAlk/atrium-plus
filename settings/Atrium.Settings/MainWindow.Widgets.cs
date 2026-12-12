@@ -47,10 +47,11 @@ public sealed partial class MainWindow
     // Each group under its name; the control above narrows the gallery to one group.
     private void BuildWidgetGallery()
     {
+        var choices = WidgetChoices;
         foreach (string category in WidgetCategoryNames)
         {
             var grid = new ResponsiveGrid { MinCellWidth = 180, Gap = 12 };
-            foreach (var choice in WidgetChoices.Where(c => c.Category == category))
+            foreach (var choice in choices.Where(c => c.Category == category))
                 grid.Children.Add(GalleryCard(choice));
             var section = new StackPanel { Spacing = 8 };
             section.Children.Add(new TextBlock
@@ -85,14 +86,14 @@ public sealed partial class MainWindow
     // A gallery card: the widget on a piece of the bar's glass over the picture, rendered like the hero.
     private sealed record GalleryPreview(WidgetChoice Choice, Border Stage, Viewbox Face, Canvas Viewport)
     {
+        public GalleryKey? Requested;
         public bool? DarkInk;
         public long Stamp;
         public string? Material;
     }
 
     private readonly List<GalleryPreview> _galleryStages = [];
-    private BarSettings? _galleryMaterial;
-    private int _galleryGen = -1;
+    private readonly record struct GalleryKey(double W, double H, double Rs, int Photo, string Material, GlassSpec Spec);
 
     private Button GalleryCard(WidgetChoice c)
     {
@@ -133,7 +134,9 @@ public sealed partial class MainWindow
         ToolTipService.SetToolTip(button, c.Note);
         button.Click += async (_, _) =>
         {
+            if (_updatesClosed || !CurrentSettings.Widgets) return;
             string? error = await _client.AddWidgetAsync(c.Kind, c.Size);
+            if (_updatesClosed || !CurrentSettings.Widgets) return;
             WidgetHint.Text = error == null ? Loc.F("Added “{0}” to the desktop.", c.Name)
                 : error.Contains("room") ? Loc.T("No room on the desktop: remove or shrink a widget first.") : Loc.F("Not added: {0}", error);
             WidgetHint.Visibility = Visibility.Visible;
@@ -144,11 +147,6 @@ public sealed partial class MainWindow
     // The gallery again when the picture or the material changed since it was drawn.
     private void RefreshGallery()
     {
-        if (_galleryMaterial != null && _galleryMaterial.SameMaterial(CurrentSettings) &&
-            _galleryMaterial.WidgetMaterial == CurrentSettings.WidgetMaterial && _galleryGen == Photo.Generation)
-        {
-            return;
-        }
         foreach (var preview in _galleryStages) RenderGalleryCard(preview);
     }
 
@@ -156,12 +154,14 @@ public sealed partial class MainWindow
     {
         var (c, stage, face, viewport) = preview;
         double sw = stage.ActualWidth, sh = stage.ActualHeight;
-        if (sw < 8 || sh < 8) return;
-        _galleryMaterial = CurrentSettings.Clone();
-        _galleryGen = Photo.Generation;
+        if (_updatesClosed || _page != 4 || sw <= 28 || sh <= 28) return;
         // The widget fitted into the card, 14 DIP of air around.
         var (w, h) = WidgetFaces.Size(c.Size);
         double k = Math.Min((sw - 28) / w, (sh - 28) / h);
+        double rs = Math.Clamp(Content.XamlRoot?.RasterizationScale ?? 1, 1, 2);
+        var key = new GalleryKey(sw, sh, rs, Photo.Generation, CurrentSettings.WidgetMaterial, GlassSpec.For(CurrentSettings, k * rs));
+        if (preview.Requested == key) return;
+        preview.Requested = key;
         var tile = new GlassTile((sw - w * k) / 2, (sh - h * k) / 2, w * k, h * k, 22 * k);
         PostTiles(stage, sw, sh, k, [tile], null, frame =>
         {
@@ -170,7 +170,7 @@ public sealed partial class MainWindow
             viewport.Height = sh;
             bool dark = frame.Lumas[0] > 0.5f;
             long stamp = WidgetFaces.Stamp(c.Kind);
-            string material = CurrentSettings.WidgetMaterial;
+            string material = key.Material;
             if (preview.DarkInk != dark || preview.Stamp != stamp || preview.Material != material)
             {
                 face.Child = WidgetFaces.Face(c.Kind, c.Size, dark, PhotoBrush(), material);
