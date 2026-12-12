@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace wgc = winrt::Windows::Graphics::Capture;
 namespace wgd = winrt::Windows::Graphics::DirectX;
@@ -40,7 +41,35 @@ std::wstring FileStamp(const std::wstring& path)
     WIN32_FILE_ATTRIBUTE_DATA a{};
     if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a))
         return L"-";
-    return std::to_wstring(a.ftLastWriteTime.dwLowDateTime) + L"." + std::to_wstring(a.nFileSizeLow);
+    return std::to_wstring(a.ftLastWriteTime.dwHighDateTime) + L"." + std::to_wstring(a.ftLastWriteTime.dwLowDateTime) + L"." +
+           std::to_wstring(a.nFileSizeHigh) + L"." + std::to_wstring(a.nFileSizeLow);
+}
+
+struct Screen {
+    RECT rect;
+    std::wstring path;
+};
+
+std::vector<Screen> WallpaperScreens(IDesktopWallpaper& desktop)
+{
+    std::vector<Screen> screens;
+    UINT count = 0;
+    desktop.GetMonitorDevicePathCount(&count);
+    screens.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+        LPWSTR id = nullptr, path = nullptr;
+        RECT r{};
+        if (SUCCEEDED(desktop.GetMonitorDevicePathAt(i, &id)) && SUCCEEDED(desktop.GetMonitorRECT(id, &r)) && !IsRectEmpty(&r)) {
+            desktop.GetWallpaper(id, &path);
+            std::wstring p = path ? path : L"";
+            if (p.empty() || GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES)
+                p = TranscodedWallpaper();
+            screens.push_back({r, std::move(p)});
+        }
+        CoTaskMemFree(id);
+        CoTaskMemFree(path);
+    }
+    return screens;
 }
 
 // One monitor's wallpaper as Windows lays it out, drawn into `canvas` (BGRA, width x height) at
@@ -176,35 +205,8 @@ void DesktopBackdrop::Update(const std::wstring& mode)
         if (mode_ == L"wallpaper")
             StartWallpaper();
     }
-    if (mode_ == L"desktop") {
-        if (session_ && (closed_ || !IsWindow(desktop_))) {
-            Log(L"render: the desktop window went away; capturing it again soon");
-            StopCapture();
-            retryMs_ = ClockMs() + kRetryMs;
-        }
-        if (!session_ && (starting_ || ClockMs() >= retryMs_)) {
-            const bool wasStarting = starting_ != nullptr;
-            if (StartCapture()) {
-                StopWallpaper();
-            } else {
-                if (wasStarting && !starting_ && retryMs_ < ClockMs())
-                    retryMs_ = ClockMs() + kRetryMs; // it failed: again in a while
-                // 捕获失败或迟迟未就绪时，先用壁纸文件。
-                if (!starting_ || ClockMs() - startingSince_ >= kWallpaperFallbackMs)
-                    StartWallpaper();
-            }
-        }
-        if (session_) {
-            wgc::Direct3D11CaptureFrame frame{nullptr};
-            winrt::com_ptr<ID3D11Texture2D> tex;
-            RECT dirty{};
-            if (ExtractDesktopFrame(pool_, device_, desktop_, size_, origin_, frame, tex, dirty)) {
-                Store(tex.get());
-                Changed(dirty);
-                frame.Close();
-            }
-        }
-    }
+    if (mode_ == L"desktop")
+        UpdateCapture();
     std::unique_ptr<Picture> pic = TakePicture();
     if (pic && (mode_ == L"wallpaper" || !session_)) {
         D3D11_TEXTURE2D_DESC d{};
@@ -221,6 +223,43 @@ void DesktopBackdrop::Update(const std::wstring& mode)
         ++version_;
         Changed(RECT{LONG_MIN / 2, LONG_MIN / 2, LONG_MAX / 2, LONG_MAX / 2}); // a new wallpaper: everywhere
     }
+}
+
+void DesktopBackdrop::UpdateCapture()
+{
+    if (session_ && (events_->closed || !IsWindow(desktop_))) {
+        Log(L"render: the desktop window went away; capturing it again soon");
+        StopCapture();
+        retryMs_ = ClockMs() + kRetryMs;
+    }
+    if (!session_ && (starting_ || ClockMs() >= retryMs_)) {
+        if (StartCapture()) {
+            StopWallpaper();
+        } else {
+            const double now = ClockMs();
+            if (!starting_ && retryMs_ < now)
+                retryMs_ = now + kRetryMs;
+            if (!starting_ || now - startingSince_ >= kWallpaperFallbackMs)
+                StartWallpaper();
+        }
+    }
+    if (!session_)
+        return;
+    wgc::Direct3D11CaptureFrame frame{nullptr};
+    winrt::com_ptr<ID3D11Texture2D> tex;
+    RECT dirty{};
+    const auto previousSize = size_;
+    const auto previousOrigin = origin_;
+    if (!ExtractDesktopFrame(pool_, device_, desktop_, size_, origin_, frame, tex, dirty))
+        return;
+    if (Store(tex.get())) {
+        if (firstCapture_ || previousSize.Width != size_.Width || previousSize.Height != size_.Height || previousOrigin.x != origin_.x ||
+            previousOrigin.y != origin_.y)
+            dirty = RECT{LONG_MIN / 2, LONG_MIN / 2, LONG_MAX / 2, LONG_MAX / 2};
+        firstCapture_ = false;
+        Changed(dirty);
+    }
+    frame.Close();
 }
 
 void DesktopBackdrop::Changed(const RECT& rect)
@@ -244,24 +283,19 @@ bool DesktopBackdrop::ChangedSince(unsigned version, const RECT& area) const
     return false;
 }
 
-DesktopBackdrop::Starting::Starting(HANDLE frameEvent)
+DesktopBackdrop::CaptureEvents::CaptureEvents(HANDLE frameEvent)
 {
-    DuplicateHandle(GetCurrentProcess(), frameEvent, GetCurrentProcess(), &wake, 0, FALSE, DUPLICATE_SAME_ACCESS);
-}
-
-DesktopBackdrop::Starting::~Starting()
-{
-    if (wake)
-        CloseHandle(wake);
+    winrt::check_bool(DuplicateHandle(GetCurrentProcess(), frameEvent, GetCurrentProcess(), wake.put(), 0, FALSE, DUPLICATE_SAME_ACCESS));
 }
 
 bool DesktopBackdrop::StartCapture()
 {
     if (!starting_) {
-        auto start = std::make_shared<Starting>(frameEvent_);
+        auto start = std::make_shared<Starting>();
         start->desktop = FindWindowW(L"Progman", nullptr);
         if (!start->desktop)
             return false;
+        start->events = std::make_shared<CaptureEvents>(frameEvent_);
         starting_ = start;
         startingSince_ = ClockMs();
         std::thread([start, device = device_] {
@@ -272,7 +306,7 @@ bool DesktopBackdrop::StartCapture()
                 winrt::check_hresult(interop->CreateForWindow(start->desktop, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(s.item)));
                 s.size = s.item.Size();
                 s.pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(device, wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, s.size);
-                s.pool.FrameArrived([start](auto&&, auto&&) { SetEvent(start->wake); });
+                s.pool.FrameArrived([events = start->events](auto&&, auto&&) { SetEvent(events->wake.get()); });
                 s.session = s.pool.CreateCaptureSession(s.item);
                 s.session.IsCursorCaptureEnabled(false);
                 try {
@@ -286,7 +320,7 @@ bool DesktopBackdrop::StartCapture()
                 s.error = e.code();
             }
             std::lock_guard g(start->lock);
-            if (start->abandoned) { // too late: the render thread went on without it
+            if (start->abandoned || !s.ok) {
                 if (s.session)
                     s.session.Close();
                 if (s.pool)
@@ -296,11 +330,11 @@ bool DesktopBackdrop::StartCapture()
                 start->pool = std::move(s.pool);
                 start->session = std::move(s.session);
                 start->size = s.size;
-                start->ok = s.ok;
-                start->error = s.error;
             }
+            start->ok = s.ok;
+            start->error = s.error;
             start->done = true;
-            SetEvent(start->wake); // the render thread looks again
+            SetEvent(start->events->wake.get());
         }).detach();
         return false;
     }
@@ -325,11 +359,11 @@ bool DesktopBackdrop::StartCapture()
     pool_ = std::move(start->pool);
     session_ = std::move(start->session);
     size_ = start->size;
-    closed_ = false;
-    HANDLE ev = frameEvent_;
-    closedRevoker_ = item_.Closed(winrt::auto_revoke, [this, ev](auto&&, auto&&) {
-        closed_ = true;
-        SetEvent(ev);
+    events_ = std::move(start->events);
+    firstCapture_ = true;
+    closedRevoker_ = item_.Closed(winrt::auto_revoke, [events = events_](auto&&, auto&&) {
+        events->closed = true;
+        SetEvent(events->wake.get());
     });
     Log(L"render: widgets' backdrop: the desktop window, %dx%d", size_.Width, size_.Height);
     return true;
@@ -343,7 +377,7 @@ void DesktopBackdrop::StopCapture()
         if (starting_->session)
             starting_->session.Close();
         if (starting_->pool)
-            starting_->pool.Close(); // its handler holds `starting_`
+            starting_->pool.Close();
         starting_->session = nullptr;
         starting_->pool = nullptr;
         starting_->item = nullptr;
@@ -357,10 +391,10 @@ void DesktopBackdrop::StopCapture()
     session_ = nullptr;
     pool_ = nullptr;
     item_ = nullptr;
-    closed_ = false;
+    events_.reset();
 }
 
-void DesktopBackdrop::Store(ID3D11Texture2D* frame)
+bool DesktopBackdrop::Store(ID3D11Texture2D* frame)
 {
     D3D11_TEXTURE2D_DESC fd{}, have{};
     frame->GetDesc(&fd);
@@ -371,11 +405,12 @@ void DesktopBackdrop::Store(ID3D11Texture2D* frame)
         texture_ = nullptr;
         D3D11_TEXTURE2D_DESC d{w, h, 1, 1, fd.Format, {1, 0}, D3D11_USAGE_DEFAULT, 0, 0, 0};
         if (FAILED(gpu_.device->CreateTexture2D(&d, nullptr, texture_.put())))
-            return;
+            return false;
     }
     D3D11_BOX box{0, 0, 0, w, h, 1};
     gpu_.context->CopySubresourceRegion(texture_.get(), 0, 0, 0, 0, frame, 0, &box);
     ++version_;
+    return true;
 }
 
 DesktopBackdrop::Wallpaper::Wallpaper(HANDLE frameEvent) : stop(CreateEventW(nullptr, TRUE, FALSE, nullptr))
@@ -434,26 +469,7 @@ void DesktopBackdrop::WallpaperLoop(Wallpaper& work)
         COLORREF bg = 0;
         dw->GetPosition(&pos);
         dw->GetBackgroundColor(&bg);
-        struct Screen {
-            RECT rect;
-            std::wstring path;
-        };
-        std::vector<Screen> screens;
-        UINT n = 0;
-        dw->GetMonitorDevicePathCount(&n);
-        for (UINT i = 0; i < n; ++i) {
-            LPWSTR id = nullptr, path = nullptr;
-            RECT r{};
-            if (SUCCEEDED(dw->GetMonitorDevicePathAt(i, &id)) && SUCCEEDED(dw->GetMonitorRECT(id, &r)) && r.right > r.left) {
-                dw->GetWallpaper(id, &path);
-                std::wstring p = path ? path : L"";
-                if (p.empty() || GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES)
-                    p = TranscodedWallpaper(); // the picture Windows shows (Spotlight, a file moved away)
-                screens.push_back({r, p});
-            }
-            CoTaskMemFree(id);
-            CoTaskMemFree(path);
-        }
+        const auto screens = WallpaperScreens(*dw.get());
         RECT virt{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), 0, 0};
         virt.right = virt.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
         virt.bottom = virt.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);

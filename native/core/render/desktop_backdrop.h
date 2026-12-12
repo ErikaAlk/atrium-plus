@@ -49,17 +49,19 @@ public:
     bool ChangedSince(unsigned version, const RECT& area) const;
 
 private:
+    void UpdateCapture();
     bool StartCapture(); // adopts a started capture (see Starting); false while none
     void StopCapture();
+    // 回调可能晚于渲染线程关闭。只保留独立的唤醒事件，不能持有帧池或渲染对象。
+    struct CaptureEvents {
+        explicit CaptureEvents(HANDLE frameEvent);
+        winrt::handle wake;
+        std::atomic<bool> closed{false};
+    };
     // Starting the capture can block (it never returned on one system: #66, the bar stayed blank),
     // so it starts on a thread of its own; the render thread adopts it when done, or gives up.
     struct Starting {
-        Starting() = default; // the starting thread's own, before it hands over
-        explicit Starting(HANDLE frameEvent);
-        Starting(const Starting&) = delete;
-        Starting& operator=(const Starting&) = delete;
-        ~Starting();
-        HANDLE wake = nullptr; // the frame event, its own copy: the bar may close its handle before the thread ends
+        std::shared_ptr<CaptureEvents> events;
         std::mutex lock;
         bool done = false, ok = false, abandoned = false;
         HRESULT error = S_OK;
@@ -73,7 +75,7 @@ private:
     double startingSince_ = 0;
     void StartWallpaper();
     void StopWallpaper();
-    void Store(ID3D11Texture2D* frame);
+    bool Store(ID3D11Texture2D* frame);
 
     const Gpu& gpu_;
     HANDLE frameEvent_;
@@ -96,7 +98,8 @@ private:
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool pool_{nullptr};
     winrt::Windows::Graphics::Capture::GraphicsCaptureSession session_{nullptr};
     winrt::Windows::Graphics::SizeInt32 size_{};
-    std::atomic<bool> closed_{false};
+    std::shared_ptr<CaptureEvents> events_;
+    bool firstCapture_ = true;
     winrt::Windows::Graphics::Capture::GraphicsCaptureItem::Closed_revoker closedRevoker_;
 
     // The wallpaper, composed by the worker (BGRA, premultiplied, opaque).

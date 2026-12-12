@@ -1066,6 +1066,17 @@ void HandlePreparedUpdate()
     });
 }
 
+void HandleDisplayChange(HWND host)
+{
+    if (!g_app.displaysReady)
+        return;
+    if (g_app.chrome)
+        g_app.chrome->Enforce();
+    SyncDisplayBars(g_app.displaySettings, true);
+    SetTimer(host, kDisplaySettleTimer, 2000, nullptr);
+    UpdateDesktopMonitor(true);
+}
+
 LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (g_app.tasks && g_app.tasks->HandleMessage(m, w, l))
@@ -1130,15 +1141,7 @@ LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_ATRIUM_SETTINGS: ApplySettings(g_app.server->Current()); return 0;
     case WM_ATRIUM_SERVER_READY: TrySignalReadyEvent(h); return 0;
     case WM_DISPLAYCHANGE:
-    case WM_DPICHANGED:
-        if (!g_app.displaysReady)
-            return 0;
-        if (g_app.chrome)
-            g_app.chrome->Enforce();
-        SyncDisplayBars(g_app.displaySettings, true);
-        SetTimer(h, kDisplaySettleTimer, 2000, nullptr);
-        UpdateDesktopMonitor(true);
-        return 0;
+    case WM_DPICHANGED: HandleDisplayChange(h); return 0;
     case WM_SETTINGCHANGE:
         if (w == SPI_SETWORKAREA && g_app.displaysReady) {
             SyncDisplayBars(g_app.displaySettings, true, true);

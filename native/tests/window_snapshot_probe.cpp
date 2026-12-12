@@ -53,9 +53,9 @@ bool Run(HWND hwnd)
     DWORD before = 0, after = 0;
     if (!GetProcessHandleCount(GetCurrentProcess(), &before))
         return false;
-    constexpr int count = 48;
+    constexpr int kCount = 48;
     const auto start = std::chrono::steady_clock::now();
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < kCount; ++i) {
         if (!CaptureOne(snapshots, hwnd)) {
             std::cerr << "窗口截图失败，序号 " << i + 1 << '\n';
             return false;
@@ -64,9 +64,9 @@ bool Run(HWND hwnd)
     if (!GetProcessHandleCount(GetCurrentProcess(), &after))
         return false;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
-    std::cout << "采集 " << count << " 次，耗时 " << elapsed.count() << " 毫秒，句柄数量 " << before << " → " << after << '\n';
+    std::cout << "采集 " << kCount << " 次，耗时 " << elapsed.count() << " 毫秒，句柄数量 " << before << " → " << after << '\n';
     // 允许系统线程池调整规模，但不能每次截图都留下一个新的捕获线程。
-    return after < before + count;
+    return after < before + kCount;
 }
 
 } // namespace

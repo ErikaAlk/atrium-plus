@@ -26,8 +26,8 @@ bool CheckAverage()
     const auto result = Smaller(src, 3);
     if (!result.ok || result.width != 3 || result.height != 2 || !result.shadow.Empty())
         return false;
-    constexpr int blue[] = {2, 7, 11};
-    constexpr int green[] = {2, 7};
+    constexpr int kBlue[] = {2, 7, 11};
+    constexpr int kGreen[] = {2, 7};
     for (int y = 0; y < result.image.height; ++y)
         for (int x = 0; x < result.image.width; ++x) {
             const auto* pixel = result.image.bgra.data() + 4 * (size_t(y) * result.image.width + x);
@@ -35,7 +35,7 @@ bool CheckAverage()
             if (col < 0 || col >= result.width || row < 0 || row >= result.height) {
                 if (pixel[0] || pixel[1] || pixel[2] || pixel[3])
                     return false;
-            } else if (pixel[0] != blue[col] || pixel[1] != green[row] || pixel[2] != (blue[col] + green[row]) / 2 || pixel[3] != 255) {
+            } else if (pixel[0] != kBlue[col] || pixel[1] != kGreen[row] || pixel[2] != (kBlue[col] + kGreen[row]) / 2 || pixel[3] != 255) {
                 return false;
             }
         }

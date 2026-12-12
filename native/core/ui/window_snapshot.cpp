@@ -184,6 +184,10 @@ bool CanPrintWindow(HWND window) { return IsWindow(window) && !IsIconic(window) 
 
 // 自由线程帧池持有独立的派发线程。释放最后一个 WinRT 引用并不会关闭该线程。
 struct SnapshotCapture {
+    explicit SnapshotCapture(winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool frames) : pool(std::move(frames)) {}
+    SnapshotCapture(const SnapshotCapture&) = delete;
+    SnapshotCapture& operator=(const SnapshotCapture&) = delete;
+
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool pool;
     winrt::Windows::Graphics::Capture::GraphicsCaptureSession session{nullptr};
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame{nullptr};
@@ -198,6 +202,17 @@ struct SnapshotCapture {
     }
 };
 
+bool SnapshotDeviceReady(const Gpu& gpu, HRESULT result)
+{
+    if (SUCCEEDED(result))
+        return true;
+    const HRESULT lost = gpu.device->GetDeviceRemovedReason();
+    if (SUCCEEDED(lost))
+        winrt::throw_hresult(result);
+    Log(L"capture: snapshot device disconnected (0x%08X)", unsigned(lost));
+    return false;
+}
+
 // 从合成器读取单个窗口，避免要求应用重新绘制窗口内容。
 WindowPicture CaptureComposed(HWND window, int largeMax, Gpu& gpu)
 {
@@ -205,7 +220,7 @@ WindowPicture CaptureComposed(HWND window, int largeMax, Gpu& gpu)
     namespace dx = winrt::Windows::Graphics::DirectX;
     if (!IsWindowVisible(window) || IsIconic(window))
         return {};
-    if (!gpu.device)
+    if (!gpu.device || FAILED(gpu.device->GetDeviceRemovedReason()) || !gpu.factory->IsCurrent())
         gpu = Gpu::ForMonitor(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST));
     auto interop = winrt::get_activation_factory<capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     capture::GraphicsCaptureItem item{nullptr};
@@ -244,10 +259,12 @@ WindowPicture CaptureComposed(HWND window, int largeMax, Gpu& gpu)
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = desc.MiscFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    winrt::check_hresult(gpu.device->CreateTexture2D(&desc, nullptr, staging.put()));
+    if (!SnapshotDeviceReady(gpu, gpu.device->CreateTexture2D(&desc, nullptr, staging.put())))
+        return {};
     gpu.context->CopyResource(staging.get(), texture.get());
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    winrt::check_hresult(gpu.context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped));
+    if (!SnapshotDeviceReady(gpu, gpu.context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped)))
+        return {};
     const float scale = std::min(1.f, float(largeMax) / float(std::max(size.Width, size.Height)));
     const int w = std::max(1, int(std::lround(size.Width * scale))), h = std::max(1, int(std::lround(size.Height * scale)));
     auto pixels = Shrink(static_cast<const uint8_t*>(mapped.pData), size.Width, size.Height, int(mapped.RowPitch), w, h, SnapshotAlpha::Premultiplied);
@@ -376,7 +393,7 @@ bool CopyVisibleFinderColors(HWND window, RECT frame, WindowPicture& picture)
 {
     wchar_t name[64]{};
     GetClassNameW(window, name, int(std::size(name)));
-    if (wcscmp(name, L"AtriumFinderWindow") || GetForegroundWindow() != window)
+    if (wcscmp(name, L"AtriumFinderWindow") != 0 || GetForegroundWindow() != window)
         return false;
     DWORD affinity{};
     if (!GetWindowDisplayAffinity(window, &affinity) || affinity != WDA_NONE)
@@ -417,7 +434,7 @@ bool CopyVisibleFinderColors(HWND window, RECT frame, WindowPicture& picture)
         SetBrushOrgEx(copy, 0, 0, nullptr);
         copied = StretchBlt(copy, 0, 0, picture.width, picture.height, screen, frame.left, frame.top, width, height, SRCCOPY | CAPTUREBLT) && GdiFlush();
         if (copied) {
-            auto* rgb = static_cast<const uint8_t*>(bits);
+            const auto* rgb = static_cast<const uint8_t*>(bits);
             for (int y = 0; y < picture.height; ++y) {
                 uint8_t* dest = picture.image.bgra.data() + 4 * (size_t(y + kPicturePad) * picture.image.width + kPicturePad);
                 for (int x = 0; x < picture.width; ++x, rgb += 4, dest += 4)

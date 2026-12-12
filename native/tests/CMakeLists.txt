@@ -22,6 +22,8 @@ add_executable(window_snapshot_probe window_snapshot_probe.cpp)
 target_link_libraries(window_snapshot_probe PRIVATE atrium_core_lib)
 add_executable(desktop_damage_probe desktop_damage_probe.cpp)
 target_link_libraries(desktop_damage_probe PRIVATE atrium_core_lib)
+add_executable(desktop_backdrop_probe desktop_backdrop_probe.cpp)
+target_link_libraries(desktop_backdrop_probe PRIVATE atrium_core_lib)
 
 add_executable(window_picture_tests window_picture.cpp)
 target_link_libraries(window_picture_tests PRIVATE atrium_core_lib)
