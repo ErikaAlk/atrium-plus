@@ -17,6 +17,8 @@ struct StartMenuTile {
     CatalogApp app;
     std::vector<CatalogApp> apps;
     bool folder = false;
+
+    bool Contains(const std::wstring& id) const { return std::ranges::find(apps, id, &CatalogApp::id) != apps.end(); }
 };
 
 struct StartMenuRow {
@@ -39,6 +41,15 @@ struct StartMenuRefresh {
         if (index < 0 || size_t(index) >= previous.size())
             return -1;
         const auto& old = previous[size_t(index)];
+        const int next = UniqueIndex(current, old);
+        if (next < 0 || !old.folder || custom)
+            return next;
+        // 同名文件夹拆分或合并时，只有双向唯一的对应关系可以保留选择、名称草稿和菜单操作。
+        return UniqueIndex(previous, current[size_t(next)]) == index ? next : -1;
+    }
+
+    int UniqueIndex(std::span<const StartMenuTile> tiles, const StartMenuTile& old) const
+    {
         const auto matches = [&](const StartMenuTile& tile) {
             if (tile.folder != old.folder)
                 return false;
@@ -47,13 +58,12 @@ struct StartMenuRefresh {
             // Windows 文件夹的编号取决于排列次序。通过共同成员识别同名文件夹。
             if (tile.name != old.name)
                 return false;
-            return std::ranges::any_of(tile.apps,
-                                       [&](const CatalogApp& app) { return std::ranges::find(old.apps, app.id, &CatalogApp::id) != old.apps.end(); });
+            return std::ranges::any_of(tile.apps, [&](const CatalogApp& app) { return old.Contains(app.id); });
         };
-        const auto found = std::ranges::find_if(current, matches);
-        if (found == current.end() || std::find_if(std::next(found), current.end(), matches) != current.end())
+        const auto found = std::ranges::find_if(tiles, matches);
+        if (found == tiles.end() || std::find_if(std::next(found), tiles.end(), matches) != tiles.end())
             return -1;
-        return int(found - current.begin());
+        return int(found - tiles.begin());
     }
 
     int FolderItem(int before, int after, int selected) const

@@ -226,8 +226,8 @@ private:
     void Activate(const std::wstring& id);
     void Launch(const CatalogApp& app);
     void ContextMenu(const std::wstring& id, POINT screen);
-    std::vector<MenuEntry> BuildContextEntries(const std::wstring& id, CatalogApp& app, std::wstring& folderKey) const;
-    void RunContextCommand(int cmd, const CatalogApp& app, const std::wstring& folderKey, const std::wstring& openKey);
+    std::vector<MenuEntry> BuildContextEntries(const std::wstring& id, CatalogApp& app, int& folder) const;
+    void RunContextCommand(int cmd, const CatalogApp& app, int folder);
     static std::optional<StartTile> TakeTile(std::vector<StartTile>& tiles, const std::wstring& id);
     static int ParseIndex(const std::wstring& id, size_t prefix);
     void RunPower(int index);
@@ -279,6 +279,7 @@ private:
     int sel_ = -1;
     std::wstring hover_, pressed_;
     std::optional<std::wstring> contextPress_;
+    int contextFolder_ = -1;
     std::vector<Hit> hits_;
     SystemStatus status_;
     HWND previous_ = nullptr;

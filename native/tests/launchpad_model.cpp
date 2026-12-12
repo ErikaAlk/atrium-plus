@@ -124,6 +124,19 @@ void TestStartSelection(const CatalogApp& a, const CatalogApp& b, const CatalogA
     Check(StartMenuRefresh{reordered, windows, false}.TileIndex(0) == 1, "Windows folder numbers can change between scans");
     const std::vector<StartMenuTile> ambiguous{{L"folder:1", L"记事本", {}, {b, c}, true}, windows[1]};
     Check(StartMenuRefresh{reordered, ambiguous, false}.TileIndex(0) < 0, "two folders sharing previous members cannot inherit a rename");
+    const std::vector<StartMenuTile> pair{{L"folder:1", L"记事本", {}, {a, b}, true}, {L"folder:2", L"记事本", {}, {c, d}, true}};
+    const std::vector<StartMenuTile> merged{{L"folder:1", L"记事本", {}, {a, b, c}, true}, {d.id, d.name, d, {}, false}};
+    const StartMenuRefresh merge{pair, merged, false};
+    Check(merge.TileIndex(0) < 0 && merge.TileIndex(1) < 0, "neither folder can pass its rename or menu command to a merged folder");
+    const std::vector<StartMenuRow> pairRows{{0, 0, {}}, {0, 1, {}}}, mergedRows{{0, 0, {}}};
+    Check(merge.RowIndex(pairRows, mergedRows, -1, true) == kStartSelectionLost, "a merged folder cannot inherit the default search selection");
+    Check(merge.RowIndex(pairRows, mergedRows, 1, true) == kStartSelectionLost, "a merged folder cannot inherit the explicit search selection");
+    Check(StartMenuRefresh{pair, merged, true}.TileIndex(0) == 0, "custom folders retain their persistent key when membership changes");
+    const std::vector<StartMenuTile> remaining{{L"folder:1", L"记事本", {}, {c, d}, true}};
+    const StartMenuRefresh removedFolder{pair, remaining, false};
+    Check(removedFolder.TileIndex(0) < 0 && removedFolder.TileIndex(1) == 0, "a reused folder number only follows its original members");
+    Check(StartMenuRefresh{merged, remaining, false}.TileIndex(merge.TileIndex(1)) < 0, "another refresh cannot revive a lost folder command");
+    Check(merged[0].Contains(c.id) && !merged[0].Contains(d.id), "a shortcut moved out of a folder cannot be removed from it again");
 }
 
 void TestCatalogRefresh()

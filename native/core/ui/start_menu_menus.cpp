@@ -104,6 +104,7 @@ void StartMenu::Rebuild()
         results_ = Results();
 
     const StartMenuRefresh refresh{oldTiles, tiles_, layout_.custom};
+    contextFolder_ = refresh.TileIndex(contextFolder_);
     const int oldFolder = folder_;
     folder_ = refresh.TileIndex(oldFolder);
     page_ = std::clamp(page_, 0, Pages() - 1);
@@ -215,7 +216,7 @@ void StartMenu::SyncFromWindows(bool pins, bool folders, bool refresh)
         folders ? windowsFolders.size() : size_t(0));
 }
 
-std::vector<MenuEntry> StartMenu::BuildContextEntries(const std::wstring& id, CatalogApp& app, std::wstring& folderKey) const
+std::vector<MenuEntry> StartMenu::BuildContextEntries(const std::wstring& id, CatalogApp& app, int& folder) const
 {
     std::vector<MenuEntry> entries;
     bool isApp = false, inFolder = false;
@@ -224,7 +225,7 @@ std::vector<MenuEntry> StartMenu::BuildContextEntries(const std::wstring& id, Ca
         if (i < 0 || i >= int(tiles_.size()))
             return entries;
         if (tiles_[size_t(i)].folder)
-            folderKey = tiles_[size_t(i)].key;
+            folder = i;
         else
             app = tiles_[size_t(i)].app, isApp = true;
     } else if (id.starts_with(L"fapp:")) {
@@ -239,7 +240,7 @@ std::vector<MenuEntry> StartMenu::BuildContextEntries(const std::wstring& id, Ca
         if (i >= rows.size() || rows[i].letter)
             return entries;
         if (rows[i].folder >= 0)
-            folderKey = tiles_[size_t(rows[i].folder)].key;
+            folder = rows[i].folder;
         else
             app = rows[i].app, isApp = true;
     }
@@ -260,7 +261,7 @@ std::vector<MenuEntry> StartMenu::BuildContextEntries(const std::wstring& id, Ca
             entries.push_back({Tr(L"Remove from Start"), kRemove});
         }
         entries.push_back(Hidden(app.id) ? MenuEntry{Tr(L"Unhide"), kUnhide} : MenuEntry{Tr(L"Hide"), kHide});
-    } else if (!folderKey.empty()) {
+    } else if (folder >= 0) {
         entries = {{Tr(L"Open"), kOpen}, {Tr(L"Rename"), kRename}, {}, {Tr(L"Ungroup folder"), kUngroup}, {Tr(L"Remove from Start"), kRemoveFolder}};
     } else if (id.empty() && !Listing() && folder_ < 0) {
         const wchar_t* const kNames[] = {Tr(L"Small"), Tr(L"Medium"), Tr(L"Large"), Tr(L"Huge")};
@@ -283,14 +284,8 @@ std::vector<MenuEntry> StartMenu::BuildContextEntries(const std::wstring& id, Ca
     return entries;
 }
 
-void StartMenu::RunContextCommand(int cmd, const CatalogApp& app, const std::wstring& folderKey, const std::wstring& openKey)
+void StartMenu::RunContextCommand(int cmd, const CatalogApp& app, int folder)
 {
-    auto tileOf = [&](const std::wstring& key) {
-        for (size_t i = 0; i < tiles_.size(); ++i)
-            if (tiles_[i].key == key)
-                return int(i);
-        return -1;
-    };
     if (cmd >= kSize && cmd < kSize + 4) {
         SetSize(cmd - kSize, layout_.icon);
         SaveStartLayout(layout_);
@@ -309,8 +304,8 @@ void StartMenu::RunContextCommand(int cmd, const CatalogApp& app, const std::wst
     }
     switch (cmd) {
     case kOpen:
-        if (!folderKey.empty())
-            OpenFolder(tileOf(folderKey));
+        if (folder >= 0)
+            OpenFolder(folder);
         else
             Launch(app);
         break;
@@ -337,7 +332,10 @@ void StartMenu::RunContextCommand(int cmd, const CatalogApp& app, const std::wst
     case kShowHidden: ShowHidden(); break;
     case kHide: SetHidden(app, true); break;
     case kUnhide: SetHidden(app, false); break;
-    case kOutOfFolder:
+    case kOutOfFolder: {
+        if (folder < 0 || !tiles_[size_t(folder)].Contains(app.id))
+            return;
+        const auto openKey = tiles_[size_t(folder)].key;
         Arrange([&](std::vector<StartTile>& tiles) { // next to its folder on the grid
             std::optional<StartTile> moved = TakeTile(tiles, app.id);
             if (!moved)
@@ -346,14 +344,16 @@ void StartMenu::RunContextCommand(int cmd, const CatalogApp& app, const std::wst
             tiles.insert(at == tiles.end() ? at : at + 1, std::move(*moved));
         });
         break;
+    }
     case kRename:
-        if (!folderKey.empty())
-            OpenFolder(tileOf(folderKey));
-        StartNaming(folderKey.empty() ? app.id : L"");
+        if (folder >= 0)
+            OpenFolder(folder);
+        StartNaming(folder >= 0 ? L"" : app.id);
         break;
     case kUngroup:
-    case kRemoveFolder:
-        if (folder_ >= 0 && tiles_[size_t(folder_)].key == folderKey) {
+    case kRemoveFolder: {
+        const auto folderKey = tiles_[size_t(folder)].key;
+        if (folder_ == folder) {
             folder_ = -1;
             folderClosing_ = naming_ = false;
             sel_ = kStartSelectionLost;
@@ -366,6 +366,7 @@ void StartMenu::RunContextCommand(int cmd, const CatalogApp& app, const std::wst
         });
         Log(cmd == kRemoveFolder ? L"start: folder %s removed from the start menu" : L"start: folder %s ungrouped", folderKey.c_str());
         break;
+    }
     case kReset:
         layout_.custom = false;
         layout_.tiles.clear();
@@ -384,15 +385,23 @@ void StartMenu::ContextMenu(const std::wstring& id, POINT screen)
         return;
     FinishNaming(true);
     CatalogApp app;
-    std::wstring folderKey;
-    std::vector<MenuEntry> entries = BuildContextEntries(id, app, folderKey);
+    int folder = -1;
+    std::vector<MenuEntry> entries = BuildContextEntries(id, app, folder);
     if (entries.empty())
         return;
-    const std::wstring openKey = folder_ >= 0 ? tiles_[size_t(folder_)].key : L"";
+    contextFolder_ = folder >= 0 ? folder : folder_;
     menuOpen_ = true;
     menu->Open(
-        std::move(entries), screen, MenuPlace::Below, [this, app, folderKey, openKey](int cmd) { RunContextCommand(cmd, app, folderKey, openKey); },
-        [this] { FinishMenuClose(surface_, menu, menuOpen_, [this] { Close(false); }); });
+        std::move(entries), screen, MenuPlace::Below,
+        [this, app, folderMenu = folder >= 0](int cmd) {
+            if (folderMenu && contextFolder_ < 0)
+                return;
+            RunContextCommand(cmd, app, folderMenu || cmd == kOutOfFolder ? contextFolder_ : -1);
+        },
+        [this] {
+            contextFolder_ = -1;
+            FinishMenuClose(surface_, menu, menuOpen_, [this] { Close(false); });
+        });
     surface_.Invalidate();
 }
 
