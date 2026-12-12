@@ -4906,16 +4906,44 @@ static IShellItemArray* ItemArray(const std::vector<std::wstring>& paths) {
 // (Kaspersky Trojan-Dropper.Scrop, 19/11/2026). Agora o zip é montado pelo tar.exe do próprio Windows
 // (System32, libarchive): nomes com acento em UTF-8, pastas inteiras, numa thread; no fim o Finder seleciona o .zip.
 static const UINT WM_APP_ZIPDONE = WM_APP + 30;
-static std::map<UINT_PTR, std::jthread> g_archiveTasks;
+struct ArchiveTask {
+    std::wstring zip;
+    finder_archive::CleanupIssue cleanup;
+    std::jthread worker;
+};
+static std::map<UINT_PTR, ArchiveTask> g_archiveTasks;
+
+static void ReportCleanup(HWND owner, const finder_archive::CleanupIssue& issue) {
+    if (!issue.error) return;
+    auto message = L"无法清理临时文件夹（错误 " + std::to_wstring(issue.error) + L"）。请检查以下位置的剩余文件。\n" + issue.folder.native();
+    Log(L"%ls", message.c_str());
+    MessageBoxW(owner, message.c_str(), L"访达", MB_ICONWARNING);
+}
+
+static void RequestWorkerStop() {
+    ++g_searchGen;
+    g_searchWorker.request_stop();
+    for (auto& [task, job] : g_archiveTasks) job.worker.request_stop();
+}
+
+static void FinishWorkers() {
+    RequestWorkerStop();
+    if (g_searchWorker.joinable()) g_searchWorker.join();
+    for (auto& [task, job] : g_archiveTasks) job.worker.join();
+    for (auto& [task, job] : g_archiveTasks) ReportCleanup(nullptr, job.cleanup);
+    g_archiveTasks.clear();
+}
+
 static void CompressItems(const std::vector<std::wstring>& paths) {
     if (paths.empty()) return;
     static UINT_PTR sequence;
     const auto task = ++sequence;
     Flash(Tr(L"Comprimindo…"));
     HWND wnd = g_hwnd;
-    g_archiveTasks.try_emplace(task, [task, paths, name = Tr(L"Arquivo"), wnd](std::stop_token stop) {
-        auto* zip = new std::wstring(finder_archive::Compress(paths, name, stop));
-        if (!PostMessageW(wnd, WM_APP_ZIPDONE, task, (LPARAM)zip)) delete zip;
+    auto& job = g_archiveTasks[task];
+    job.worker = std::jthread([task, paths, name = Tr(L"Arquivo"), wnd, &job](std::stop_token stop) {
+        job.zip = finder_archive::Compress(paths, name, stop, &job.cleanup);
+        PostMessageW(wnd, WM_APP_ZIPDONE, task, 0);
     });
 }
 
@@ -7051,11 +7079,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_COPYDATA: return OnLaunchRequest((const COPYDATASTRUCT*)l);
     case WM_APP_ZIPDONE: {  // Comprimir terminou (CompressItems)
-        g_archiveTasks.erase(w);
-        std::unique_ptr<std::wstring> z((std::wstring*)l);
-        Log(L"comprimir: %ls %ls", !z->empty() ? L"pronto" : L"FALHOU", z->c_str());
-        if (z->empty()) { Flash(Tr(L"Não foi possível comprimir")); return 0; }
-        if (SamePath(Parent(*z), g_folder)) { g_selectAfterReload = z->substr(z->find_last_of(L'\\') + 1); Reload(); }
+        auto job = g_archiveTasks.extract(w);
+        if (job.empty()) return 0;
+        job.mapped().worker.join();
+        ReportCleanup(h, job.mapped().cleanup);
+        const auto& z = job.mapped().zip;
+        Log(L"comprimir: %ls %ls", !z.empty() ? L"pronto" : L"FALHOU", z.c_str());
+        if (z.empty()) { Flash(Tr(L"Não foi possível comprimir")); return 0; }
+        if (SamePath(Parent(z), g_folder)) { g_selectAfterReload = z.substr(z.find_last_of(L'\\') + 1); Reload(); }
         return 0;
     }
     case WM_APP_WARMUP: {
@@ -7093,8 +7124,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:
-        ++g_searchGen;
-        g_searchWorker.request_stop();
+        RequestWorkerStop();
         CloseRightBrowser();
         shadow::Destroy();
         if (g_notifyId) SHChangeNotifyDeregister(g_notifyId);
@@ -7506,7 +7536,9 @@ static bool ResolveStart(Launch& L) {
         // (mesmo nome; "nome 2" se já existir) e abre ela. Outros (.cab, .iso...): o Explorador sabe abrir.
         std::wstring low = start; for (auto& c : low) c = towlower(c);
         if (low.size() > 4 && !low.compare(low.size() - 4, 4, L".zip")) {
-            auto dest = finder_archive::Extract(start);
+            finder_archive::CleanupIssue issue;
+            auto dest = finder_archive::Extract(start, &issue);
+            ReportCleanup(nullptr, issue);
             if (!dest.empty()) {
                 start = dest;
                 at = FILE_ATTRIBUTE_DIRECTORY;
@@ -7788,8 +7820,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR arguments, int show) {
     while (GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 
     finder_material::Close();
-    if (g_searchWorker.joinable()) g_searchWorker.join();
-    g_archiveTasks.clear();
+    FinishWorkers();
     thumbs::Stop();
     drop->Release();
     ReleaseImages();
@@ -7854,6 +7885,7 @@ int FinderNativo(HINSTANCE hi, const std::wstring& dirBin) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    FinishWorkers();
     thumbs::Stop();
     drop->Release();
     Log(L"nativo: encerrado");

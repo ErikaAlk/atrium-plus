@@ -72,6 +72,46 @@ static std::string Read(const fs::path& path) {
     return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
 }
 
+static bool CheckLockedDirectory(const fs::path& root) {
+    fs::path folder, file;
+    HANDLE lock;
+    finder_archive::CleanupIssue issue;
+    {
+        finder_archive::Staging staging(root, &issue);
+        folder = staging.Path();
+        if (folder.empty() || MoveFileExW(folder.c_str(), (root / L"移走").c_str(), 0)) return false;
+        file = folder / L"归档.zip";
+        std::ofstream(file) << "locked";
+        lock = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (lock == INVALID_HANDLE_VALUE) return false;
+    }
+    CloseHandle(lock);
+    std::printf("Locked directory removal: %lu\n", issue.error);
+    return issue.error == ERROR_SHARING_VIOLATION && issue.folder == folder && Read(file) == "locked" && fs::remove(file) && fs::remove(folder);
+}
+
+static bool CheckCancelledCopy(const fs::path& root) {
+    const auto source = root / L"复制源";
+    if (!fs::create_directory(source)) return false;
+    for (int i = 0; i < 128; ++i) std::ofstream(source / std::to_wstring(i)) << "source";
+    finder_archive::CleanupIssue issue;
+    fs::path staged;
+    {
+        finder_archive::Staging staging(root, &issue);
+        staged = staging.Path();
+        if (staged.empty()) return false;
+        const auto target = staged / source.filename();
+        std::stop_source stop;
+        auto copying = std::async(std::launch::async, [&] { return finder_archive::CopySource(source, target, stop.get_token()); });
+        while (!fs::exists(target) && copying.wait_for(std::chrono::seconds(0)) != std::future_status::ready) std::this_thread::yield();
+        stop.request_stop();
+        if (copying.get() || !fs::is_directory(target)) return false;
+    }
+    if (issue.error || fs::exists(staged)) return false;
+    for (int i = 0; i < 128; ++i) if (Read(source / std::to_wstring(i)) != "source") return false;
+    return fs::remove_all(source) == 129;
+}
+
 static bool CheckDamagedArchive(const fs::path& root, const fs::path& first) {
     auto large = root / L"截断内容.bin";
     std::mt19937 bytes(1729);
@@ -119,6 +159,8 @@ static bool CheckOtherVolume(const fs::path& root, const fs::path& other) {
 static int CheckFiles(const fs::path& other) {
     const auto root = fs::current_path() / (L"finder-test-" + std::to_wstring(GetTickCount64()));
     if (!fs::create_directory(root)) return 2;
+    if (!CheckLockedDirectory(root)) return 23;
+    if (!CheckCancelledCopy(root)) return 24;
     const auto base = (root / L"压缩测试").wstring();
     for (unsigned i = 1; i <= 100; ++i)
         if (!fs::create_directory(finder_archive::Numbered(base, i))) return 3;
