@@ -23,7 +23,9 @@ void Log(const wchar_t* fmt, ...);
 // Caminho do WacOSFinder.exe (no modo nativo, dentro do explorer.exe, GetModuleFileName(nullptr) seria o explorer)
 void ExePath(wchar_t* out, DWORD n);
 extern bool g_finderNativo;
-extern bool g_finderEmbutido;  // Abrir/Salvar dentro do programa que pediu (MacDialogo.dll): a janela só se esconde no fim  // Finder dentro do explorer.exe (MacFinder.dll): uma janela só, com abas
+// Abrir/Salvar dentro do programa que pediu (MacDialogo.dll): a janela só se esconde no fim
+// Finder dentro do explorer.exe (MacFinder.dll): uma janela só, com abas
+extern bool g_finderEmbutido;
 
 // ---- gfx.cpp: Direct2D sobre DirectComposition. A janela não tem bitmap de redirecionamento;
 // o conteúdo tem alfa real e o acrílico do DWM aparece onde desenhamos transparente.
@@ -128,7 +130,8 @@ void Panel(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F r, floa
 ID2D1DeviceContext* SceneBegin(ID2D1DeviceContext* main, int slot, D2D1_SIZE_F dip, float dpi);  // nullptr: desenhe direto
 void SceneEnd(int slot);
 const wchar_t* SceneError();  // por que SceneBegin devolveu nullptr
-void SceneDraw(ID2D1DeviceContext* dc, int slot, D2D1_RECT_F area, float band, D2D1_COLOR_F fade = D2D1::ColorF(0, 0, 0, 0));  // fade: cor do fundo para onde a faixa vai
+// fade: cor do fundo para onde a faixa vai
+void SceneDraw(ID2D1DeviceContext* dc, int slot, D2D1_RECT_F area, float band, D2D1_COLOR_F fade = D2D1::ColorF(0, 0, 0, 0));
 }
 
 // ---- drop.cpp: soltar arquivos arrastados de outros apps (e colar).

@@ -60,7 +60,8 @@ inline bool Init() {
 
 inline bool Dark() {
     DWORD v = 1, cb = sizeof(v);
-    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
     return v == 0;
 }
 inline float Sc() { return GetDpiForWindow(wnd) / 96.f; }
@@ -121,7 +122,10 @@ inline LRESULT CALLBACK UnifiedSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR,
         LONG top = p->rgrc[0].top;
         LRESULT r = DefSubclassProc(h, m, w, l);
         p->rgrc[0].top = top;
-        if (IsZoomed(h)) { UINT dpi = GetDpiForWindow(h); p->rgrc[0].top += GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi); }
+        if (IsZoomed(h)) {
+            UINT dpi = GetDpiForWindow(h);
+            p->rgrc[0].top += GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        }
         return r;
     }
     if (m == WM_NCHITTEST) {
@@ -143,13 +147,15 @@ inline void GlassButton(D2D1_RECT_F r, bool dark, bool hot = false) {
     float rad = (r.bottom - r.top) / 2;
     for (int k = 3; k >= 1; k--) {
         br->SetColor(D2D1::ColorF(0, 0, 0, dark ? 0.10f : 0.035f));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 0.5f, r.top + k * 0.6f, r.right + k * 0.5f, r.bottom + k * 1.1f), rad + k, rad + k), br);
+        rt->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(r.left - k * 0.5f, r.top + k * 0.6f, r.right + k * 0.5f, r.bottom + k * 1.1f), rad + k, rad + k), br);
     }
     br->SetColor(dark ? D2D1::ColorF(0.24f, 0.24f, 0.245f, 1) : D2D1::ColorF(hot ? 0.95f : 0.985f, hot ? 0.95f : 0.985f, hot ? 0.95f : 0.985f, 1));
     if (dark && hot) br->SetColor(D2D1::ColorF(0.29f, 0.29f, 0.295f, 1));
     rt->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br);
     br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.13f) : D2D1::ColorF(0, 0, 0, 0.09f));
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.25f, r.top + 0.25f, r.right - 0.25f, r.bottom - 0.25f), rad - 0.25f, rad - 0.25f), br, 0.5f);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.25f, r.top + 0.25f, r.right - 0.25f, r.bottom - 0.25f),
+                                               rad - 0.25f, rad - 0.25f), br, 0.5f);
 }
 // campo de busca em cápsula do macOS 27 (barra lateral): vidro claro com contorno
 inline void GlassField(D2D1_RECT_F r, bool dark) {
@@ -159,7 +165,8 @@ inline void GlassField(D2D1_RECT_F r, bool dark) {
     br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.08f) : D2D1::ColorF(0.975f, 0.98f, 0.985f, 1));
     rt->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br);
     br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.08f));
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.25f, r.top + 0.25f, r.right - 0.25f, r.bottom - 0.25f), rad - 0.25f, rad - 0.25f), br, 0.5f);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.25f, r.top + 0.25f, r.right - 0.25f, r.bottom - 0.25f),
+                                               rad - 0.25f, rad - 0.25f), br, 0.5f);
 }
 // ícone de "barra lateral" (retângulo com a coluna da esquerda e três tracinhos) e lupa, desenhados
 inline void IconSidebar(D2D1_POINT_2F c, D2D1_COLOR_F col) {
@@ -232,7 +239,15 @@ inline bool BeginPaint() {
     return true;
 }
 inline void EndPaint() {
-    if (rt->EndDraw() == D2DERR_RECREATE_TARGET && rt == hrt) { hbr->Release(); hbr = nullptr; hrt->Release(); hrt = nullptr; rt = nullptr; br = nullptr; InvalidateRect(wnd, nullptr, FALSE); }
+    if (rt->EndDraw() == D2DERR_RECREATE_TARGET && rt == hrt) {
+        hbr->Release();
+        hbr = nullptr;
+        hrt->Release();
+        hrt = nullptr;
+        rt = nullptr;
+        br = nullptr;
+        InvalidateRect(wnd, nullptr, FALSE);
+    }
 }
 inline void OnSize(LPARAM l) { if (hrt) hrt->Resize(D2D1::SizeU(LOWORD(l), HIWORD(l))); InvalidateRect(wnd, nullptr, FALSE); }
 inline void OnDpi(WPARAM w, LPARAM l) {
@@ -297,7 +312,8 @@ inline void FieldOpen(D2D1_RECT_F r, const std::wstring& text, float size, bool 
     FieldEnd(0);
     float s = Sc();
     if (field.font) DeleteObject(field.font);
-    field.font = CreateFontW(-(int)std::lround(size * s), 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, family.c_str());
+    field.font = CreateFontW(-(int)std::lround(size * s), 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL,
+                             0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, family.c_str());
     int hgt = (int)std::lround(size * s * 1.45f);
     int y = (int)std::lround((r.top + r.bottom) / 2 * s) - hgt / 2;
     field.h = CreateWindowExW(0, L"EDIT", text.c_str(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, (int)std::lround(r.left * s), y,
@@ -372,16 +388,33 @@ inline std::vector<std::wstring> Split(const std::wstring& s) {
 
 // ---- datas: minutos desde 1970 (hora local)
 inline long long NowMin() { return (long long)time(nullptr) / 60; }
-inline long long ToMin(const SYSTEMTIME& st) { tm t{}; t.tm_year = st.wYear - 1900; t.tm_mon = st.wMonth - 1; t.tm_mday = st.wDay; t.tm_hour = st.wHour; t.tm_min = st.wMinute; t.tm_isdst = -1; return (long long)mktime(&t) / 60; }
+inline long long ToMin(const SYSTEMTIME& st) {
+    tm t{};
+    t.tm_year = st.wYear - 1900;
+    t.tm_mon = st.wMonth - 1;
+    t.tm_mday = st.wDay;
+    t.tm_hour = st.wHour;
+    t.tm_min = st.wMinute;
+    t.tm_isdst = -1;
+    return (long long)mktime(&t) / 60;
+}
 inline SYSTEMTIME FromMin(long long m) {
     time_t s = (time_t)(m * 60); tm t{}; localtime_s(&t, &s);
-    SYSTEMTIME st{}; st.wYear = (WORD)(t.tm_year + 1900); st.wMonth = (WORD)(t.tm_mon + 1); st.wDay = (WORD)t.tm_mday; st.wHour = (WORD)t.tm_hour; st.wMinute = (WORD)t.tm_min; st.wDayOfWeek = (WORD)t.tm_wday;
+    SYSTEMTIME st{};
+    st.wYear = (WORD)(t.tm_year + 1900);
+    st.wMonth = (WORD)(t.tm_mon + 1);
+    st.wDay = (WORD)t.tm_mday;
+    st.wHour = (WORD)t.tm_hour;
+    st.wMinute = (WORD)t.tm_min;
+    st.wDayOfWeek = (WORD)t.tm_wday;
     return st;
 }
 inline long long DayStart(long long m) { SYSTEMTIME s = FromMin(m); s.wHour = s.wMinute = 0; return ToMin(s); }
 inline const wchar_t* MonthName(int m) {  // 1..12
-    static const wchar_t* pt[] = { L"janeiro", L"fevereiro", L"março", L"abril", L"maio", L"junho", L"julho", L"agosto", L"setembro", L"outubro", L"novembro", L"dezembro" };
-    static const wchar_t* en[] = { L"January", L"February", L"March", L"April", L"May", L"June", L"July", L"August", L"September", L"October", L"November", L"December" };
+    static const wchar_t* pt[] = { L"janeiro", L"fevereiro", L"março", L"abril", L"maio", L"junho",
+                                   L"julho", L"agosto", L"setembro", L"outubro", L"novembro", L"dezembro" };
+    static const wchar_t* en[] = { L"January", L"February", L"March", L"April", L"May", L"June",
+                                   L"July", L"August", L"September", L"October", L"November", L"December" };
     if (idioma::Pt()) return pt[(m - 1) % 12];
     if (idioma::En()) return en[(m - 1) % 12];
     static std::wstring cache[idioma::COUNT][12];  // os outros idiomas: o nome do Windows, com maiúscula ("Novembre", "Ноябрь")

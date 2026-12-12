@@ -189,7 +189,8 @@ bool LoadIndex() {  // com g_ixMu
     FILE* f = nullptr;
     if (_wfopen_s(&f, file.c_str(), L"rb") || !f) return !g_nodes.empty();
     uint32_t m = 0, v = 0; uint64_t n = 0, c = 0;
-    bool ok = fread(&m, 4, 1, f) && fread(&v, 4, 1, f) && fread(&n, 8, 1, f) && fread(&c, 8, 1, f) && m == 0x58444E49 && v == 2 && n < 50000000 && c < 2000000000;
+    bool ok = fread(&m, 4, 1, f) && fread(&v, 4, 1, f) && fread(&n, 8, 1, f) && fread(&c, 8, 1, f) &&
+              m == 0x58444E49 && v == 2 && n < 50000000 && c < 2000000000;
     std::vector<Node> nodes; std::wstring names;
     if (ok) {
         nodes.resize(n); names.resize(c);
@@ -220,7 +221,8 @@ std::wstring PathOf(uint32_t id) {
 
 }  // namespace
 
-int search::Spotlight(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath, const Cancelled& cancelled) {
+int search::Spotlight(const std::wstring& q, const std::wstring& folder, int max,
+                      const std::function<bool(const std::wstring&)>& onPath, const Cancelled& cancelled) {
     std::wstring fq;
     for (wchar_t c : q) fq += Fold(c);
     while (!fq.empty() && fq.back() == L' ') fq.pop_back();

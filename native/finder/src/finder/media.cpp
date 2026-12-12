@@ -111,7 +111,10 @@ void OnEvent(DWORD ev) {
     case MF_MEDIA_ENGINE_EVENT_ERROR: {
         failed = true;
         IMFMediaError* err = nullptr;
-        if (SUCCEEDED(eng->GetError(&err)) && err) { Log(L"mídia: erro %u (0x%08X) em %ls", err->GetErrorCode(), (unsigned)err->GetExtendedErrorCode(), cur.c_str()); err->Release(); }
+        if (SUCCEEDED(eng->GetError(&err)) && err) {
+            Log(L"mídia: erro %u (0x%08X) em %ls", err->GetErrorCode(), (unsigned)err->GetExtendedErrorCode(), cur.c_str());
+            err->Release();
+        }
         break;
     }
     }

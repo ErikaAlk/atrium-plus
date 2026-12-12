@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 // Barra de controles de vídeo do macOS 27 (QuickTime Player e Quick Look), medida na captura QuickTime do 512 Pixels
 // em pt: 458 × 98, cantos 22; linha de cima a 30,5 (alto-falante a 27, volume de 40,5 a 117,5, ⏪ ⏵ ⏩ no meio,
 // AirPlay, legendas e » a 124,5/81/26 da direita); linha de baixo a 73 (tempos a 17 das bordas, linha do tempo de
@@ -46,10 +46,23 @@ inline void Desenha(ID2D1RenderTarget* rt2, ID2D1SolidColorBrush* b, float W, fl
         ID2D1StrokeStyle* ss = nullptr; fac->CreateStrokeStyle(sp, nullptr, 0, &ss);
         rt2->DrawGeometry(g, b, wd, ss); if (ss) ss->Release(); g->Release();
     };
-    auto tri = [&](D2D1_POINT_2F a, D2D1_POINT_2F c, D2D1_POINT_2F d) { fill([&](ID2D1GeometrySink* sk) { sk->BeginFigure(a, D2D1_FIGURE_BEGIN_FILLED); sk->AddLine(c); sk->AddLine(d); sk->EndFigure(D2D1_FIGURE_END_CLOSED); }); };
+    auto tri = [&](D2D1_POINT_2F a, D2D1_POINT_2F c, D2D1_POINT_2F d) {
+        fill([&](ID2D1GeometrySink* sk) {
+            sk->BeginFigure(a, D2D1_FIGURE_BEGIN_FILLED);
+            sk->AddLine(c);
+            sk->AddLine(d);
+            sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+    };
     auto knob = [&](float x, float y) {  // pílula branca com sombra curta
-        for (int k = 3; k >= 1; k--) { b->SetColor(D2D1::ColorF(0, 0, 0, 0.07f)); rt2->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 10 - k * 0.4f, y - 7.5f + k * 0.4f, x + 10 + k * 0.4f, y + 7.5f + k * 0.8f), 7.5f + k * 0.4f, 7.5f + k * 0.4f), b); }
-        b->SetColor(D2D1::ColorF(0.96f, 0.96f, 0.95f, 1)); rt2->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 10, y - 7.5f, x + 10, y + 7.5f), 7.5f, 7.5f), b);
+        for (int k = 3; k >= 1; k--) {
+            b->SetColor(D2D1::ColorF(0, 0, 0, 0.07f));
+            rt2->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(x - 10 - k * 0.4f, y - 7.5f + k * 0.4f, x + 10 + k * 0.4f, y + 7.5f + k * 0.8f),
+                                  7.5f + k * 0.4f, 7.5f + k * 0.4f), b);
+        }
+        b->SetColor(D2D1::ColorF(0.96f, 0.96f, 0.95f, 1));
+        rt2->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 10, y - 7.5f, x + 10, y + 7.5f), 7.5f, 7.5f), b);
     };
     auto track = [&](D2D1_RECT_F r, float f) {  // trilho de 5: o que passou branco, o resto translúcido
         b->SetColor(D2D1::ColorF(1, 1, 1, 0.26f)); rt2->FillRoundedRectangle(D2D1::RoundedRect(r, 2.5f, 2.5f), b);
@@ -63,7 +76,11 @@ inline void Desenha(ID2D1RenderTarget* rt2, ID2D1SolidColorBrush* b, float W, fl
     b->SetColor(ic);
     fill([&](ID2D1GeometrySink* sk) {
         sk->BeginFigure({ 20.f, cy - 2.6f }, D2D1_FIGURE_BEGIN_FILLED);
-        sk->AddLine({ 23.2f, cy - 2.6f }); sk->AddLine({ 27.5f, cy - 6.5f }); sk->AddLine({ 27.5f, cy + 6.5f }); sk->AddLine({ 23.2f, cy + 2.6f }); sk->AddLine({ 20.f, cy + 2.6f });
+        sk->AddLine({ 23.2f, cy - 2.6f });
+        sk->AddLine({ 27.5f, cy - 6.5f });
+        sk->AddLine({ 27.5f, cy + 6.5f });
+        sk->AddLine({ 23.2f, cy + 2.6f });
+        sk->AddLine({ 20.f, cy + 2.6f });
         sk->EndFigure(D2D1_FIGURE_END_CLOSED);
     });
     for (int k = 0; k < 2; k++) {
@@ -106,7 +123,11 @@ inline void Desenha(ID2D1RenderTarget* rt2, ID2D1SolidColorBrush* b, float W, fl
     float ax = W - 124.5f, sx = W - 81, mx = W - 26;
     stroke([&](ID2D1GeometrySink* sk) {
         sk->BeginFigure({ ax - 4.5f, cy + 5.5f }, D2D1_FIGURE_BEGIN_HOLLOW);
-        sk->AddLine({ ax - 9.f, cy + 5.5f }); sk->AddLine({ ax - 9.f, cy - 7.f }); sk->AddLine({ ax + 9.f, cy - 7.f }); sk->AddLine({ ax + 9.f, cy + 5.5f }); sk->AddLine({ ax + 4.5f, cy + 5.5f });
+        sk->AddLine({ ax - 9.f, cy + 5.5f });
+        sk->AddLine({ ax - 9.f, cy - 7.f });
+        sk->AddLine({ ax + 9.f, cy - 7.f });
+        sk->AddLine({ ax + 9.f, cy + 5.5f });
+        sk->AddLine({ ax + 4.5f, cy + 5.5f });
         sk->EndFigure(D2D1_FIGURE_END_OPEN);
     }, 1.3f);
     tri({ ax, cy + 1.f }, { ax + 5.f, cy + 8.f }, { ax - 5.f, cy + 8.f });
@@ -135,7 +156,13 @@ inline void Desenha(ID2D1RenderTarget* rt2, ID2D1SolidColorBrush* b, float W, fl
     D2D1_RECT_F rfull = D2D1::RectF(mx - 14, cy - 14, mx + 14, cy + 14);
     hits.push_back({ FULL, rfull });
     // linha de baixo: tempo, linha do tempo e duração, no formato do QuickTime (hh:mm:ss:quadros)
-    auto tc = [](double v) { v = std::max(0.0, v); int t2 = (int)v, fr = (int)((v - t2) * 30); wchar_t s2[24]; swprintf_s(s2, L"%02d:%02d:%02d:%02d", t2 / 3600, t2 / 60 % 60, t2 % 60, fr); return std::wstring(s2); };
+    auto tc = [](double v) {
+        v = std::max(0.0, v);
+        int t2 = (int)v, fr = (int)((v - t2) * 30);
+        wchar_t s2[24];
+        swprintf_s(s2, L"%02d:%02d:%02d:%02d", t2 / 3600, t2 / 60 % 60, t2 % 60, fr);
+        return std::wstring(s2);
+    };
     float by = 73;
     b->SetColor(D2D1::ColorF(1, 1, 1, 0.72f));
     std::wstring a1 = tc(pos), a2 = tc(len);
@@ -207,7 +234,11 @@ inline bool FundoBorrado(ID2D1RenderTarget* rt, HWND src, RECT scr, float sc, D2
             reduz->DrawBitmap(b, D2D1::RectF(0, 0, std::max(1.f, sz.width / 10), std::max(1.f, sz.height / 10)), 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             reduz->EndDraw();
             ID2D1Bitmap* sb = nullptr; reduz->GetBitmap(&sb);
-            if (sb) { rt->DrawBitmap(sb, D2D1::RectF(at2.x, at2.y, at2.x + sz.width, at2.y + sz.height), 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR); sb->Release(); ok = true; }
+            if (sb) {
+                rt->DrawBitmap(sb, D2D1::RectF(at2.x, at2.y, at2.x + sz.width, at2.y + sz.height), 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                sb->Release();
+                ok = true;
+            }
             reduz->Release();
         }
     }
@@ -228,7 +259,8 @@ inline HWND Acrilico(HINSTANCE hi, HWND owner, DWORD tintAABBGGRR = 0x18403C38, 
         RegisterClassExW(&gc);
         reg = true;
     }
-    HWND g = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, L"WacOSVidroAcrilico", L"", WS_POPUP, 0, 0, 10, 10, owner, nullptr, hi, nullptr);
+    HWND g = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, L"WacOSVidroAcrilico", L"",
+                             WS_POPUP, 0, 0, 10, 10, owner, nullptr, hi, nullptr);
     if (!g) return nullptr;
     COLORREF none = 0xFFFFFFFE;
     DwmSetWindowAttribute(g, 33, &corner, sizeof(corner)); DwmSetWindowAttribute(g, 34, &none, sizeof(none));

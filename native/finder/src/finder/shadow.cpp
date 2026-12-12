@@ -26,14 +26,21 @@ void Rebuild(int w, int h, RECT win, float scale) {
     SelectObject(mem, dib);
 
     // janela ativa: sombra mais escura e maior, como no Mac; inativa: mais suave
-    float sigma = (active ? 20.f : 16.f) * scale, amount = active ? 0.55f : 0.44f, dy = (active ? 16.f : 12.f) * scale; // inativa mais forte que a medida (a pedido: sumia em papel de parede escuro, 16/11/2026)
+    // inativa mais forte que a medida (a pedido: sumia em papel de parede escuro, 16/11/2026)
+    float sigma = (active ? 20.f : 16.f) * scale, amount = active ? 0.55f : 0.44f, dy = (active ? 16.f : 12.f) * scale;
     if (radiusDip > 0) {  // Tahoe: medido no macOS 26 (guia, seções 51 e 61; blur CSS = 2σ)
         // tema escuro dos apps (o Notas usa este arquivo sem o tahoe.cpp: lido direto do registro)
         DWORD light = 1, cb = sizeof(light);
-        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &cb);
+        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &cb);
         bool dk = light == 0;
         if (active) { sigma = (dk ? 19.5f : 20.f) * scale; amount = dk ? 0.69f : 0.43f; dy = (dk ? 18.f : 17.f) * scale; }
-        else { sigma = (dk ? 16.f : 15.f) * scale; amount = dk ? 0.62f : 0.42f; dy = (dk ? 12.f : 10.f) * scale; } // inativa mais forte que a medida (a pedido: sumia em papel de parede escuro, 16/11/2026)
+        else {
+            // inativa mais forte que a medida (a pedido: sumia em papel de parede escuro, 16/11/2026)
+            sigma = (dk ? 16.f : 15.f) * scale;
+            amount = dk ? 0.62f : 0.42f;
+            dy = (dk ? 12.f : 10.f) * scale;
+        }
     }
     float L = (float)win.left, R = (float)win.right, T = (float)win.top + dy, B = (float)win.bottom + dy;
     float k = 1.f / (sigma * 1.41421356f);

@@ -440,7 +440,8 @@ static bool Golden() { bool t = Tahoe(); return t && (g_glassSet ? g_glass.golde
 // vai de uma borda à outra, sem cantos (como no 10.5)
 static bool Leopard() { bool t = Tahoe(); return !t && (g_glassSet ? g_glass.leopard : g_fileLeopard); }
 static bool GoldenIcon(const std::wstring& l) {
-    for (const wchar_t* k : { L"Ajustes", L"Settings", L"System Settings", L"Preferências", L"Preferences", L"Sobre Este", L"About This", L"App Store", L"Microsoft Store" })
+    for (const wchar_t* k : { L"Ajustes", L"Settings", L"System Settings", L"Preferências", L"Preferences",
+                              L"Sobre Este", L"About This", L"App Store", L"Microsoft Store" })
         if (l.rfind(k, 0) == 0) return true;
     return false;
 }
@@ -564,18 +565,21 @@ static bool CompReady() {
     try {
         if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread()) {
             DispatcherQueueOptions o{ sizeof(o), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
-            winrt::check_hresult(CreateDispatcherQueueController(o, reinterpret_cast<ABI::Windows::System::IDispatcherQueueController**>(winrt::put_abi(g_wdq))));
+            winrt::check_hresult(CreateDispatcherQueueController(
+                o, reinterpret_cast<ABI::Windows::System::IDispatcherQueueController**>(winrt::put_abi(g_wdq))));
         }
         g_wc = wuc::Compositor();
         ID3D11Device* d3d = nullptr;
-        winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &d3d, nullptr, nullptr));
+        winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                               nullptr, 0, D3D11_SDK_VERSION, &d3d, nullptr, nullptr));
         IDXGIDevice* dx = nullptr; d3d->QueryInterface(IID_PPV_ARGS(&dx));
         ID2D1Factory1* f1 = nullptr;
         winrt::check_hresult(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), nullptr, (void**)&f1));
         winrt::check_hresult(f1->CreateDevice(dx, &g_wd2d));
         dx->Release(); d3d->Release(); f1->Release();
         auto ci = g_wc.as<ABI::Windows::UI::Composition::ICompositorInterop>();
-        winrt::check_hresult(ci->CreateGraphicsDevice(g_wd2d, reinterpret_cast<ABI::Windows::UI::Composition::ICompositionGraphicsDevice**>(winrt::put_abi(g_wgfx))));
+        winrt::check_hresult(ci->CreateGraphicsDevice(
+            g_wd2d, reinterpret_cast<ABI::Windows::UI::Composition::ICompositionGraphicsDevice**>(winrt::put_abi(g_wgfx))));
         g_wcOk = true;
     } catch (...) {
         g_wcOk = false;
@@ -787,7 +791,8 @@ static void OpenLevel(Session& s, std::vector<MItem>* items, POINT anchor, const
     }
     if (maxShort > 0) maxW += maxShort + 28 * sc;  // atalhos alinhados à direita, como na barra de menus do Mac
     if (hasIcon) {  // ícones do Tahoe: coluna de ícones à esquerda, texto depois dela
-        g_dw->CreateTextFormat(L"Segoe Fluent Icons", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13 * sc, L"", &L.tfIcon);
+        g_dw->CreateTextFormat(L"Segoe Fluent Icons", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                               DWRITE_FONT_STRETCH_NORMAL, 13 * sc, L"", &L.tfIcon);
         if (L.tfIcon) { L.tfIcon->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); L.tfIcon->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
     }
     L.textL = (hasIcon ? (Golden() ? 41.f : Tahoe() ? 33.f : ICON_TEXT_L) : hasCheck ? 26.f : Golden() ? 16.f : Tahoe() ? 14.f : 16.f) * sc;
@@ -1438,7 +1443,13 @@ void ctxmenu::Close() {
 void ctxmenu::Warmup(HWND owner, const std::wstring& folder, const std::wstring& file) {
     LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
     { ShellMenu sm; if (LoadShellMenu(owner, folder, {}, CMF_NORMAL, sm)) { std::vector<HMENU> subs; InitSubmenus(sm.hmenu, 0, subs); } }
-    if (!file.empty()) { ShellMenu sm; if (LoadShellMenu(owner, folder, { file }, CMF_NORMAL | CMF_CANRENAME, sm)) { std::vector<HMENU> subs; InitSubmenus(sm.hmenu, 0, subs); } }
+    if (!file.empty()) {
+        ShellMenu sm;
+        if (LoadShellMenu(owner, folder, { file }, CMF_NORMAL | CMF_CANRENAME, sm)) {
+            std::vector<HMENU> subs;
+            InitSubmenus(sm.hmenu, 0, subs);
+        }
+    }
     QueryPerformanceCounter(&b);
     Log(L"menus pré-carregados em %d ms", (int)((b.QuadPart - a.QuadPart) * 1000 / f.QuadPart));
 }
