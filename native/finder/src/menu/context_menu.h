@@ -8,6 +8,7 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include "../finder/recycle_identity.h"
 
 namespace ctxmenu {
 
@@ -57,6 +58,7 @@ struct Result {
     HRESULT hr = S_OK;
     int extra = 0;         // id do item do app escolhido (ExtraNext); 0 = nenhum
     DWORD commandFlags = 0;
+    std::vector<finder_trash::DeletedItem> deleted;
 };
 
 // 非空路径列表用于项目菜单，空列表用于目录背景菜单。

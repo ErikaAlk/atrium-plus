@@ -40,6 +40,7 @@ void AnalyzeFiles(HWND owner, unsigned mode, const std::wstring& path, const std
 #include <utility>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <propkey.h>
 #include <propsys.h>
 #include <wincrypt.h>
@@ -108,7 +109,7 @@ enum : UINT {
 };
 enum : UINT_PTR {
     T_SCROLL = 1, T_RELOAD = 2, T_CARET = 3, T_AUTOSCROLL = 4, T_SCROLLBAR = 5,
-    T_SEARCH = 7, T_MEDIA = 8, T_WARMUP = 9, T_SLOWRENAME = 10, T_TAHOE = 11, T_FRENTE = 12
+    T_SEARCH = 7, T_MEDIA = 8, T_WARMUP = 9, T_SLOWRENAME = 10, T_TAHOE = 11, T_FRENTE = 12, T_TRASH = 13
 };
 // Logo depois de abrir, quem pediu às vezes toma a frente de volta (o painel de downloads do Chrome se fecha e
 // reativa a janela dele): por 3 s, se o usuário não clicou nem apertou tecla, o Finder volta para a frente.
@@ -1659,8 +1660,10 @@ static void StartRename(int i) {
 
 struct UndoOp {
     enum Kind { Trash, Rename } kind;
-    std::vector<std::pair<std::wstring, std::wstring>> items;  // Lixeira: (original, -); renomear: (novo, antigo)
+    std::vector<std::pair<std::wstring, std::wstring>> items;  // 重命名后的路径和原路径
     std::wstring query, scope;
+    std::vector<finder_trash::DeletedItem> deleted;
+    ULONGLONG waitUntil = 0;
 };
 static std::vector<UndoOp> g_undo;
 
@@ -1704,87 +1707,121 @@ static void EndRename(bool commit) {
 // Desfazer (Ctrl+Z), como no Finder: traz de volta o que foi para a Lixeira (no mesmo lugar) e desfaz
 // renomear. Excluir permanente (Shift) não tem volta, como no Mac.
 
-static void RecordTrash(const std::vector<std::wstring>& paths, const search::Selection& before, const ctxmenu::Result& command) {
+// 有些扩展在实际移动前就会返回。只跟踪本次未移走的搜索结果，避免反复枚举回收站。
+static void RefreshPendingTrash() {
+    bool waiting = false, refresh = false;
+    const auto now = GetTickCount64();
+    for (auto& op : g_undo) {
+        if (op.waitUntil <= now || !g_searching || op.query != g_search.text || op.scope != SearchFolder()) continue;
+        for (auto& item : op.deleted) {
+            if (!item.pending) continue;
+            item.pending = item.Matches(item.original);
+            if (item.pending) waiting = true;
+            else refresh = true;
+        }
+    }
+    if (!waiting) KillTimer(g_hwnd, T_TRASH);
+    if (refresh) RunSearch(true);
+}
+
+static void RecordTrash(const std::vector<std::wstring>& paths, const search::Selection& before, ctxmenu::Result& command) {
     if (!command.chosen || command.verb != L"delete") return;
     const bool allowUndo = ctxmenu::CanUndoDelete(command.commandFlags, command.hr);
-    if (!allowUndo && !g_searching) return;
     UndoOp op{ UndoOp::Trash };
-    auto changes = before.AfterDelete(paths);
-    if (allowUndo) for (auto& path : changes.removed) op.items.emplace_back(std::move(path), L"");
+    if (allowUndo) {
+        op.deleted = std::move(command.deleted);
+        op.waitUntil = GetTickCount64() + 5000;
+        for (auto& item : op.deleted) item.pending = item.Matches(item.original);
+        if (op.deleted.size() != paths.size()) Flash(L"部分项目无法核实文件身份，无法通过访达撤销。");
+    }
     if (g_searching) {
         op.query = g_search.text;
         op.scope = SearchFolder();
-        RunSearch(true, std::move(changes.retained));
+        if (std::ranges::any_of(op.deleted, &finder_trash::DeletedItem::pending)) SetTimer(g_hwnd, T_TRASH, 250, nullptr);
+        RunSearch(true, before.AfterDelete(paths).retained);
     }
-    if (!op.items.empty()) PushUndo(std::move(op));
+    if (!op.deleted.empty()) PushUndo(std::move(op));
 }
 
 static std::wstring LowerPath(std::wstring s) { for (auto& c : s) c = towlower(c); return s; }
 
-// Procura na Lixeira os itens que vieram de `originals` (o mais recente de cada) e usa o "Restaurar"
-// do Windows neles: voltam para a pasta de onde saíram, com o nome de antes.
-static int RestoreFromBin(const std::vector<std::wstring>& originals) {
-    PROPERTYKEY kFrom{}, kDate{};
-    if (FAILED(PSGetPropertyKeyFromName(L"System.Recycle.DeletedFrom", &kFrom)) ||
-        FAILED(PSGetPropertyKeyFromName(L"System.Recycle.DateDeleted", &kDate))) return 0;
-    std::unordered_map<std::wstring, std::pair<ULONGLONG, PIDLIST_ABSOLUTE>> best;
-    std::unordered_set<std::wstring> want;
-    for (auto& o : originals) want.insert(LowerPath(o));
-    IShellItem* bin = nullptr;
-    if (FAILED(SHGetKnownFolderItem(FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&bin)))) return 0;
-    IEnumShellItems* en = nullptr;
-    if (SUCCEEDED(bin->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&en)))) {
-        IShellItem* it = nullptr;
-        while (en->Next(1, &it, nullptr) == S_OK) {
-            IShellItem2* i2 = nullptr;
-            if (SUCCEEDED(it->QueryInterface(IID_PPV_ARGS(&i2)))) {
-                PWSTR from = nullptr, name = nullptr;
-                if (SUCCEEDED(i2->GetString(kFrom, &from)) && SUCCEEDED(it->GetDisplayName(SIGDN_PARENTRELATIVEEDITING, &name))) {
-                    std::wstring key = LowerPath(Join(from, name));
-                    FILETIME ft{}; i2->GetFileTime(kDate, &ft);
-                    ULONGLONG t = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
-                    if (want.count(key)) {
-                        auto f = best.find(key);
-                        if (f == best.end() || t > f->second.first) {
-                            PIDLIST_ABSOLUTE pidl = nullptr;
-                            if (SUCCEEDED(SHGetIDListFromObject(it, &pidl))) {
-                                if (f != best.end()) CoTaskMemFree(f->second.second);
-                                best[key] = { t, pidl };
-                            }
-                        }
-                    }
-                }
-                if (from) CoTaskMemFree(from);
-                if (name) CoTaskMemFree(name);
-                i2->Release();
+struct TrashMatch {
+    std::wstring path;
+    std::unique_ptr<std::remove_pointer_t<PIDLIST_ABSOLUTE>, decltype(&CoTaskMemFree)> id{nullptr, CoTaskMemFree};
+    bool submitted = false;
+};
+
+// 只在撤销时枚举。原始路径筛选候选项，文件身份决定是否允许恢复。
+static bool FindTrashItems(const std::vector<finder_trash::DeletedItem>& deleted, std::vector<TrashMatch>& matches) {
+    PROPERTYKEY kFrom{};
+    if (FAILED(PSGetPropertyKeyFromName(L"System.Recycle.DeletedFrom", &kFrom))) return false;
+    std::map<std::wstring, size_t, finder_selection::PathLess> wanted;
+    for (size_t i = 0; i < deleted.size(); ++i)
+        if (!deleted[i].Matches(deleted[i].original)) wanted.emplace(deleted[i].original, i);
+    if (wanted.empty()) return true;
+    Microsoft::WRL::ComPtr<IShellItem> bin;
+    Microsoft::WRL::ComPtr<IEnumShellItems> en;
+    if (FAILED(SHGetKnownFolderItem(FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&bin))) ||
+        FAILED(bin->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&en)))) return false;
+    for (;;) {
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        const HRESULT next = en->Next(1, &item, nullptr);
+        if (next != S_OK) return next == S_FALSE;
+        Microsoft::WRL::ComPtr<IShellItem2> details;
+        if (FAILED(item.As(&details))) continue;
+        PWSTR from = nullptr, name = nullptr, file = nullptr;
+        if (SUCCEEDED(details->GetString(kFrom, &from)) && from && *from &&
+            SUCCEEDED(item->GetDisplayName(SIGDN_PARENTRELATIVEEDITING, &name)) && name) {
+            const auto it = wanted.find(Join(from, name));
+            if (it != wanted.end() && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &file)) && file && deleted[it->second].Matches(file)) {
+                auto& match = matches[it->second];
+                PIDLIST_ABSOLUTE id = nullptr;
+                if (match.path.empty()) SHGetIDListFromObject(item.Get(), &id);
+                match.path = file;
+                match.id.reset(id); // 同一身份有多个候选项时，拒绝猜测。
             }
-            it->Release();
         }
-        en->Release();
+        CoTaskMemFree(file);
+        CoTaskMemFree(name);
+        CoTaskMemFree(from);
     }
-    bin->Release();
-    if (best.empty()) return 0;
+}
+
+static void RestoreFromBin(UndoOp& op, std::vector<std::wstring>& restored) {
+    using finder_trash::RestoreResult;
+    std::vector<TrashMatch> matches(op.deleted.size());
+    if (!FindTrashItems(op.deleted, matches)) return;
     std::vector<PCIDLIST_ABSOLUTE> ids;
-    for (auto& [k, v] : best) ids.push_back(v.second);
-    int done = 0;
-    IShellItemArray* arr = nullptr;
-    if (SUCCEEDED(SHCreateShellItemArrayFromIDLists((UINT)ids.size(), ids.data(), &arr))) {
-        IContextMenu* cm = nullptr;
-        if (SUCCEEDED(arr->BindToHandler(nullptr, BHID_SFUIObject, IID_PPV_ARGS(&cm)))) {
-            HMENU m = CreatePopupMenu();
-            if (SUCCEEDED(cm->QueryContextMenu(m, 0, 1, 0x7FFF, CMF_NORMAL))) {
-                CMINVOKECOMMANDINFOEX ci{ sizeof(ci) };
-                ci.fMask = CMIC_MASK_UNICODE | CMIC_MASK_FLAG_NO_UI;
-                ci.hwnd = g_hwnd; ci.lpVerb = "undelete"; ci.lpVerbW = L"undelete"; ci.nShow = SW_SHOWNORMAL;
-                if (SUCCEEDED(cm->InvokeCommand((CMINVOKECOMMANDINFO*)&ci))) done = (int)ids.size();
-            }
-            DestroyMenu(m);
-            cm->Release();
-        }
-        arr->Release();
+    for (size_t i = 0; i < op.deleted.size(); ++i) {
+        auto& match = matches[i];
+        if (!match.id || !op.deleted[i].CanRestore(match.path)) continue;
+        match.submitted = true;
+        ids.push_back(match.id.get());
     }
-    for (auto& [k, v] : best) CoTaskMemFree(v.second);
-    return done;
+    Microsoft::WRL::ComPtr<IShellItemArray> arr;
+    Microsoft::WRL::ComPtr<IContextMenu> cm;
+    if (!ids.empty() && SUCCEEDED(SHCreateShellItemArrayFromIDLists((UINT)ids.size(), ids.data(), &arr)) &&
+        SUCCEEDED(arr->BindToHandler(nullptr, BHID_SFUIObject, IID_PPV_ARGS(&cm)))) {
+        HMENU menu = CreatePopupMenu();
+        if (menu && SUCCEEDED(cm->QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL))) {
+            CMINVOKECOMMANDINFOEX ci{sizeof(ci)};
+            ci.fMask = CMIC_MASK_UNICODE | CMIC_MASK_NOASYNC;
+            ci.hwnd = g_hwnd; ci.lpVerb = "undelete"; ci.lpVerbW = L"undelete"; ci.nShow = SW_SHOWNORMAL;
+            cm->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&ci));
+        }
+        if (menu) DestroyMenu(menu);
+    }
+    // 命令成功也可能只恢复了部分文件。只把原位置身份已核实的项目交给搜索视图。
+    const bool waiting = GetTickCount64() < op.waitUntil;
+    std::vector<finder_trash::DeletedItem> remaining;
+    for (size_t i = 0; i < op.deleted.size(); ++i) {
+        auto& item = op.deleted[i];
+        const auto& match = matches[i];
+        const auto result = item.AfterRestore(match.submitted, !match.path.empty(), waiting);
+        if (result == RestoreResult::Restored) restored.push_back(item.original);
+        if (result == RestoreResult::Retry) remaining.push_back(std::move(item));
+    }
+    op.deleted = std::move(remaining);
 }
 
 static void Undo() {
@@ -1807,10 +1844,15 @@ static void Undo() {
         return;
     }
     std::vector<std::wstring> orig;
-    for (auto& [o, _] : op.items) orig.push_back(o);
-    int n = RestoreFromBin(orig);
-    if (n == 0) { Flash(Tr(L"Os itens não estão mais na Lixeira")); return; }
-    if (g_searching && op.query == g_search.text && op.scope == SearchFolder()) {
+    RestoreFromBin(op, orig);
+    const bool refreshSearch = g_searching && op.query == g_search.text && op.scope == SearchFolder();
+    if (!op.deleted.empty()) {
+        PushUndo(std::move(op));
+        Flash(L"部分项目仍在处理或原位置已被占用，请稍后再次撤销。");
+    } else if (orig.empty()) {
+        Flash(Tr(L"Os itens não estão mais na Lixeira"));
+    }
+    if (refreshSearch) {
         RunSearch(true, {}, std::move(orig));
         return;
     }
@@ -7052,6 +7094,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             break;
         }
         case T_RELOAD: KillTimer(h, T_RELOAD); if (!g_searching) Reload(); break;
+        case T_TRASH: RefreshPendingTrash(); break;
         case T_SEARCH: RunSearch(); break;
         case T_WARMUP: KillTimer(h, T_WARMUP); PostMessageW(h, WM_APP_WARMUP, 0, 0); break;
         case T_FRENTE: {

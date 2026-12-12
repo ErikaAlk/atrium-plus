@@ -1382,12 +1382,17 @@ static std::vector<MItem> FullList(const std::vector<MItem>& raw) {
     return out;
 }
 
-static void ExecuteCommand(ShellMenu& sm, CMINVOKECOMMANDINFOEX& ici, ctxmenu::Result& result) {
+static void ExecuteCommand(ShellMenu& sm, CMINVOKECOMMANDINFOEX& ici, const std::vector<std::wstring>& paths, ctxmenu::Result& result) {
+    if (result.verb == L"delete" && !(ici.fMask & CMIC_MASK_SHIFT_DOWN)) {
+        result.deleted = finder_trash::Capture(paths);
+        ici.fMask |= CMIC_MASK_NOASYNC;
+    }
     result.commandFlags = ici.fMask;
     result.hr = sm.cm->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&ici));
 }
 
-static void InvokeCmd(HWND h, ShellMenu& sm, UINT cmd, POINT pt, const std::wstring& folder, ctxmenu::Result& result) {
+static void InvokeCmd(HWND h, ShellMenu& sm, UINT cmd, POINT pt, const std::wstring& folder,
+                      const std::vector<std::wstring>& paths, ctxmenu::Result& result) {
     CMINVOKECOMMANDINFOEX ici{ sizeof(ici) };
     ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
     if (GetKeyState(VK_CONTROL) < 0) ici.fMask |= CMIC_MASK_CONTROL_DOWN;
@@ -1398,7 +1403,7 @@ static void InvokeCmd(HWND h, ShellMenu& sm, UINT cmd, POINT pt, const std::wstr
     ici.lpDirectoryW = folder.c_str();
     ici.nShow = SW_SHOWNORMAL;
     ici.ptInvoke = pt;
-    ExecuteCommand(sm, ici, result);
+    ExecuteCommand(sm, ici, paths, result);
 }
 
 static void PickFont() {
@@ -1519,7 +1524,7 @@ ctxmenu::Result ctxmenu::Show(HWND owner, POINT pt, const std::wstring& folder,
         res.chosen = true;
         res.verb = VerbOf(sm, r->cmd);
         if (res.verb == L"rename" && !bg) res.rename = true;
-        else InvokeCmd(owner, sm, r->cmd, pt, folder, res);
+        else InvokeCmd(owner, sm, r->cmd, pt, folder, paths, res);
         Log(L"Executado: %ls (id %u) → %ls 0x%08X", res.verb.empty() ? L"(sem verbo)" : res.verb.c_str(), r->cmd,
             SUCCEEDED(res.hr) ? L"OK" : L"erro", (unsigned)res.hr);
     }
@@ -1562,7 +1567,7 @@ ctxmenu::Result ctxmenu::InvokeVerb(HWND owner, const std::wstring& folder, cons
     ici.lpVerbW = result.verb.c_str();
     ici.lpDirectoryW = folder.c_str();
     ici.nShow = SW_SHOWNORMAL;
-    ExecuteCommand(sm, ici, result);
+    ExecuteCommand(sm, ici, paths, result);
     Log(L"Executado (atalho): %ls → 0x%08X", result.verb.c_str(), (unsigned)result.hr);
     return result;
 }
