@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdlib>
 #include <numbers>
 #include <memory>
@@ -36,35 +37,51 @@ float RoundedCoverage(int x, int y, int w, int h, float r)
     return std::clamp(r + 0.5f - d, 0.f, 1.f);
 }
 
-// Area average of `src` (sw x sh BGRA, stride sw) into tw x th.
+// 每个目标像素取对应的源像素平均值。stride 的单位为字节。
 enum class SnapshotAlpha { Opaque, Premultiplied };
 
 std::vector<uint8_t> Shrink(const uint8_t* src, int sw, int sh, int stride, int tw, int th,
                             SnapshotAlpha alpha = SnapshotAlpha::Opaque)
 {
-    std::vector<uint32_t> sum(size_t(tw) * th * 4, 0), count(size_t(tw) * th, 0);
-    std::vector<int> col(static_cast<size_t>(sw));
-    for (int x = 0; x < sw; ++x)
-        col[size_t(x)] = std::min(tw - 1, int(int64_t(x) * tw / sw));
-    for (int y = 0; y < sh; ++y) {
-        const int ty = std::min(th - 1, int(int64_t(y) * th / sh));
-        const uint8_t* row = src + size_t(y) * stride;
-        uint32_t* s = sum.data() + size_t(ty) * tw * 4;
-        uint32_t* n = count.data() + size_t(ty) * tw;
-        for (int x = 0; x < sw; ++x) {
-            const int tx = col[size_t(x)];
-            for (int c = 0; c < 4; ++c)
-                s[tx * 4 + c] += row[x * 4 + c];
-            ++n[tx];
-        }
-    }
     std::vector<uint8_t> out(size_t(tw) * th * 4);
-    for (size_t i = 0; i < size_t(tw) * th; ++i) {
-        const uint32_t n = std::max<uint32_t>(1, count[i]);
-        for (int c = 0; c < 4; ++c)
-            out[i * 4 + c] = uint8_t(sum[i * 4 + c] / n);
-        if (alpha == SnapshotAlpha::Opaque)
-            out[i * 4 + 3] = 255;
+    if (tw == sw && th == sh) {
+        for (int y = 0; y < sh; ++y) {
+            auto* row = out.data() + size_t(y) * sw * 4;
+            std::memcpy(row, src + size_t(y) * stride, size_t(sw) * 4);
+            if (alpha == SnapshotAlpha::Opaque)
+                for (int x = 0; x < sw; ++x)
+                    row[x * 4 + 3] = 255;
+        }
+        return out;
+    }
+    // 逆向计算 floor(x * tw / sw) 的区间。只保存分界点，无须整幅累加图和像素计数图。
+    std::vector<int> columns(size_t(tw) + 1);
+    for (int x = 1; x <= tw; ++x)
+        columns[x] = int((int64_t(x) * sw + tw - 1) / tw);
+    int top = 0;
+    for (int y = 0; y < th; ++y) {
+        const int bottom = int((int64_t(y + 1) * sh + th - 1) / th);
+        auto* dst = out.data() + size_t(y) * tw * 4;
+        for (int x = 0; x < tw; ++x, dst += 4) {
+            const int left = columns[x], right = columns[x + 1];
+            uint64_t b = 0, g = 0, r = 0, a = 0;
+            for (int sy = top; sy < bottom; ++sy) {
+                const auto* p = src + size_t(sy) * stride + size_t(left) * 4;
+                for (int sx = left; sx < right; ++sx, p += 4) {
+                    b += p[0];
+                    g += p[1];
+                    r += p[2];
+                    if (alpha == SnapshotAlpha::Premultiplied)
+                        a += p[3];
+                }
+            }
+            const auto count = uint32_t(right - left) * uint32_t(bottom - top);
+            dst[0] = uint8_t(b / count);
+            dst[1] = uint8_t(g / count);
+            dst[2] = uint8_t(r / count);
+            dst[3] = alpha == SnapshotAlpha::Opaque ? 255 : uint8_t(a / count);
+        }
+        top = bottom;
     }
     return out;
 }
@@ -73,16 +90,14 @@ std::vector<uint8_t> Shrink(const uint8_t* src, int sw, int sh, int stride, int 
 bool Blank(const uint8_t* src, int w, int h, int stride)
 {
     const uint8_t* mid = src + size_t(h / 2) * stride + size_t(w / 2) * 4;
-    bool nonZero = (mid[0] | mid[1] | mid[2] | mid[3]) != 0;
     int diff = 0;
     for (int y = 0; y < h; y += 4)
         for (int x = 0; x < w; x += 4) {
             const uint8_t* p = src + size_t(y) * stride + size_t(x) * 4;
-            nonZero = nonZero || (p[0] | p[1] | p[2] | p[3]) != 0;
             if ((std::abs(p[0] - mid[0]) > 6 || std::abs(p[1] - mid[1]) > 6 || std::abs(p[2] - mid[2]) > 6) && ++diff >= 32)
                 return false;
         }
-    return !nonZero || diff < 32;
+    return true;
 }
 
 } // namespace
@@ -121,16 +136,24 @@ WindowPicture Finish(std::vector<uint8_t> pixels, int w, int h, float radius, bo
     p.image.width = w + 2 * kPicturePad;
     p.image.height = h + 2 * kPicturePad;
     p.image.bgra.assign(size_t(p.image.width) * p.image.height * 4, 0);
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
+    radius = std::clamp(radius, 0.f, float(std::min(w, h)) * 0.5f);
+    const int edge = radius > 0.5f ? int(std::ceil(radius)) : 0;
+    for (int y = 0; y < h; ++y) {
+        const auto* src = &pixels[size_t(y) * w * 4];
+        auto* row = &p.image.bgra[(size_t(y + kPicturePad) * p.image.width + kPicturePad) * 4];
+        std::memcpy(row, src, size_t(w) * 4);
+        if (y >= edge && y < h - edge)
+            continue;
+        auto corner = [&](int x) {
             const float a = RoundedCoverage(x, y, w, h, radius);
-            const uint8_t* s = &pixels[(size_t(y) * w + x) * 4];
-            uint8_t* d = &p.image.bgra[(size_t(y + kPicturePad) * p.image.width + x + kPicturePad) * 4];
-            d[0] = uint8_t(std::lround(s[0] * a));
-            d[1] = uint8_t(std::lround(s[1] * a));
-            d[2] = uint8_t(std::lround(s[2] * a));
-            d[3] = uint8_t(std::lround(s[3] * a));
-        }
+            for (int c = 0; c < 4; ++c)
+                row[x * 4 + c] = uint8_t(std::lround(src[x * 4 + c] * a));
+        };
+        for (int x = 0; x < edge; ++x)
+            corner(x);
+        for (int x = std::max(edge, w - edge); x < w; ++x)
+            corner(x);
+    }
     if (shadow)
         p.shadow = SoftShadow(w, h);
     p.ok = true;
@@ -160,6 +183,22 @@ float CornerRadius(HWND window)
 
 bool CanPrintWindow(HWND window) { return IsWindow(window) && !IsIconic(window) && IsWindowVisible(window) && !IsHungAppWindow(window); }
 
+// 自由线程帧池持有独立的派发线程。释放最后一个 WinRT 引用并不会关闭该线程。
+struct SnapshotCapture {
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool pool;
+    winrt::Windows::Graphics::Capture::GraphicsCaptureSession session{nullptr};
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame{nullptr};
+
+    ~SnapshotCapture()
+    {
+        if (session)
+            session.Close();
+        if (frame)
+            frame.Close();
+        pool.Close();
+    }
+};
+
 // 从合成器读取单个窗口，避免要求应用重新绘制窗口内容。
 WindowPicture CaptureComposed(HWND window, int largeMax, Gpu& gpu)
 {
@@ -178,11 +217,13 @@ WindowPicture CaptureComposed(HWND window, int largeMax, Gpu& gpu)
         return {};
     winrt::com_ptr<IInspectable> inspectable;
     winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(gpu.device.as<IDXGIDevice>().get(), inspectable.put()));
-    auto pool = capture::Direct3D11CaptureFramePool::CreateFreeThreaded(inspectable.as<dx::Direct3D11::IDirect3DDevice>(),
-                                                                        dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size);
+    SnapshotCapture source{capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
+        inspectable.as<dx::Direct3D11::IDirect3DDevice>(), dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size)};
+    auto& [pool, session, frame] = source;
     auto ready = std::make_shared<winrt::handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    winrt::check_bool(bool(*ready));
     auto subscription = pool.FrameArrived(winrt::auto_revoke, [ready](auto&&, auto&&) { SetEvent(ready->get()); });
-    auto session = pool.CreateCaptureSession(item);
+    session = pool.CreateCaptureSession(item);
     auto cursor = session.try_as<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession2>();
     auto border = session.try_as<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession3>();
     auto start = session.as<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession>();
@@ -190,11 +231,11 @@ WindowPicture CaptureComposed(HWND window, int largeMax, Gpu& gpu)
         FAILED(start->StartCapture()))
         return {};
     const bool arrived = WaitForSingleObject(ready->get(), 300) == WAIT_OBJECT_0;
-    capture::Direct3D11CaptureFrame frame{nullptr};
     auto frames = pool.as<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool>();
     if (arrived)
         frames->TryGetNextFrame(reinterpret_cast<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame**>(winrt::put_abi(frame)));
-    session.Close();
+    subscription.revoke();
+    std::exchange(session, nullptr).Close();
     if (!frame || frame.ContentSize().Width != size.Width || frame.ContentSize().Height != size.Height)
         return {};
     auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
@@ -293,12 +334,12 @@ WindowPicture Capture(HWND window, int maxWidth, int maxHeight, float radius, in
         RECT part{std::max(0L, frame.left - win.left), std::max(0L, frame.top - win.top), std::min<LONG>(ww, frame.right - win.left),
                   std::min<LONG>(wh, frame.bottom - win.top)};
         const int pw = part.right - part.left, ph = part.bottom - part.top;
-        const uint8_t* src = static_cast<const uint8_t*>(bits) + (size_t(part.top) * ww + part.left) * 4;
+        const uint8_t* src = pw > 0 && ph > 0 ? static_cast<const uint8_t*>(bits) + (size_t(part.top) * ww + part.left) * 4 : nullptr;
         // Nothing came (some windows cannot be printed), or one plain colour (a window that has not
         // drawn itself yet): no picture.
-        if (pw > 0 && ph > 0 && Blank(src, pw, ph, ww * 4)) {
+        if (src && Blank(src, pw, ph, ww * 4)) {
             LogCaptureFailure(logged, window, L"Blank", pw, ph);
-        } else if (pw > 0 && ph > 0) {
+        } else if (src) {
             const float f = std::min({1.f, float(maxWidth) / float(pw), float(maxHeight) / float(ph)});
             const int tw = std::max(1, int(std::lround(pw * f))), th = std::max(1, int(std::lround(ph * f)));
             result = Finish(Shrink(src, pw, ph, ww * 4, tw, th), tw, th, radius);
@@ -306,8 +347,9 @@ WindowPicture Capture(HWND window, int maxWidth, int maxHeight, float radius, in
                 // Near the window's own size, with its own corners: where it flies to its place.
                 const float g = std::min(1.f, float(largeMax) / float(std::max(pw, ph)));
                 const int lw = std::max(1, int(std::lround(pw * g))), lh = std::max(1, int(std::lround(ph * g)));
-                *large = Finish(Shrink(src, pw, ph, ww * 4, lw, lh), lw, lh, CornerRadius(window) * g, false);
-                large->corner = CornerRadius(window) * g;
+                const float corner = CornerRadius(window) * g;
+                *large = Finish(Shrink(src, pw, ph, ww * 4, lw, lh), lw, lh, corner, false);
+                large->corner = corner;
             }
         }
     }
