@@ -58,7 +58,8 @@ thumbs::Result* Render(const Req& r) {
     for (auto a : apps) if (ext == a) app = true;
 
     IShellItemImageFactory* f = nullptr;
-    if (FAILED(SHCreateItemFromParsingName(r.path.c_str(), nullptr, IID_PPV_ARGS(&f)))) return nullptr;
+    if (FAILED(SHCreateItemFromParsingName(r.path.c_str(), nullptr, IID_PPV_ARGS(&f))))
+        return new thumbs::Result{ r.gen, r.key, 0, 0, {}, thumbs::KIND_DOCUMENT };
     HBITMAP hb = nullptr;
     HRESULT hr = f->GetImage(SIZE{ r.px, r.px }, SIIGBF_RESIZETOFIT | (app ? SIIGBF_ICONONLY : SIIGBF_THUMBNAILONLY), &hb);
     f->Release();
@@ -93,7 +94,7 @@ void Work() {
         }
         if (r.gen != curGen) continue;
         auto* res = Render(r);
-        if (res && !PostMessageW(notifyWnd, notifyMsg, 0, (LPARAM)res)) delete res;
+        if (r.gen != curGen || !PostMessageW(notifyWnd, notifyMsg, 0, (LPARAM)res)) delete res;
     }
     CoUninitialize();
 }

@@ -88,7 +88,7 @@ int Smart(int kind, int max, const std::function<bool(const std::wstring&)>& onP
     return n;
 }
 
-int Index(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath) {
+int Index(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath, const Cancelled& cancelled) {
     int n = 0;
     try {
         _ConnectionPtr con;
@@ -105,10 +105,11 @@ int Index(const std::wstring& q, const std::wstring& folder, int max, const std:
             for (size_t i = 0; (i = f.find(L'\'', i)) != std::wstring::npos; i += 2) f.insert(i, 1, L'\'');
             sql += L" AND SCOPE='file:" + f + L"'";
         }
+        if (cancelled()) return 0;
         _RecordsetPtr rs;
         rs.CreateInstance(__uuidof(Recordset));
         rs->Open(sql.c_str(), _variant_t((IDispatch*)con, true), adOpenForwardOnly, adLockReadOnly, adCmdText);
-        while (!rs->AdoEOF) {
+        while (!cancelled() && !rs->AdoEOF) {
             _variant_t v = rs->Fields->GetItem(0L)->Value;
             if (v.vt == VT_BSTR) {
                 std::wstring url = v.bstrVal;  // "file:C:/Users/..."
@@ -130,11 +131,11 @@ int Index(const std::wstring& q, const std::wstring& folder, int max, const std:
 }
 
 // Varredura pelo nome (subpastas incluídas), para pastas que o índice não cobre.
-int Walk(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath) {
+int Walk(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath, const Cancelled& cancelled) {
     int n = 0;
     bool stop = false;
     std::vector<std::wstring> stack{ folder };
-    while (!stack.empty() && !stop) {
+    while (!stack.empty() && !stop && !cancelled()) {
         std::wstring dir = stack.back();
         stack.pop_back();
         WIN32_FIND_DATAW fd;
@@ -142,6 +143,7 @@ int Walk(const std::wstring& q, const std::wstring& folder, int max, const std::
         HANDLE f = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
         if (f == INVALID_HANDLE_VALUE) continue;
         do {
+            if (cancelled()) { stop = true; break; }
             if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
             if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
             if (fd.cFileName[0] == L'.') continue;
@@ -218,13 +220,13 @@ std::wstring PathOf(uint32_t id) {
 
 }  // namespace
 
-int search::Spotlight(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath) {
+int search::Spotlight(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath, const Cancelled& cancelled) {
     std::wstring fq;
     for (wchar_t c : q) fq += Fold(c);
     while (!fq.empty() && fq.back() == L' ') fq.pop_back();
     if (fq.empty()) return -1;
     std::lock_guard<std::mutex> l(g_ixMu);
-    if (!LoadIndex()) return -1;
+    if (cancelled() || !LoadIndex()) return -1;
     // tabela de dobra (minúscula sem acento) para comparar sem copiar os nomes
     static std::vector<wchar_t> fold;
     if (fold.empty()) { fold.resize(65536); for (int i = 0; i < 65536; i++) fold[i] = Fold((wchar_t)i); }
@@ -235,6 +237,7 @@ int search::Spotlight(const std::wstring& q, const std::wstring& folder, int max
     std::vector<Cand> cands;
     size_t ql = fq.size();
     for (uint32_t i = 0; i < g_nodes.size(); i++) {
+        if ((i & 255) == 0 && cancelled()) return 0;
         const Node& n = g_nodes[i];
         if (n.parent == UINT32_MAX || n.len < ql) continue;
         const wchar_t* s = g_names.data() + n.name; const wchar_t* e = s + n.len;
@@ -243,9 +246,11 @@ int search::Spotlight(const std::wstring& q, const std::wstring& folder, int max
         int score = hit == s ? (n.len == ql ? 120 : 100) : (hit[-1] == L' ' || hit[-1] == L'-' || hit[-1] == L'_' || hit[-1] == L'.') ? 80 : 50;
         cands.push_back({ i, score, n.mtime });
     }
+    if (cancelled()) return 0;
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.score != b.score ? a.score > b.score : a.mtime > b.mtime; });
     int count = 0;
     for (auto& c : cands) {
+        if (cancelled()) break;
         std::wstring p = PathOf(c.id);
         if (!scope.empty()) {  // busca na pasta: só o que está dentro dela
             std::wstring lp = p; for (auto& ch : lp) ch = towlower(ch);

@@ -5,6 +5,8 @@
 //   Arquivos.exe [pasta]
 
 #include "finder.h"
+#include "archive.h"
+#include "image_cache.h"
 #include "shelf.h"
 #include "file_details.h"
 #include "tab_sets.h"
@@ -31,6 +33,10 @@ void AnalyzeFiles(HWND owner, unsigned mode, const std::wstring& path, const std
 #include <unordered_map>
 #include <unordered_set>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <utility>
 #include <system_error>
 #include <thread>
 #include <propkey.h>
@@ -163,7 +169,7 @@ static std::wstring VirtualName(int v) {
 }
 static std::vector<Entry> g_all;    // conteúdo da pasta
 static std::vector<Entry> g_items;  // o que aparece (filtrado pela busca)
-static std::unordered_map<std::wstring, ID2D1Bitmap*> g_images;
+static ImageCache g_images;
 static std::unordered_set<std::wstring> g_requested;
 static std::unordered_map<std::wstring, thumbs::Kind> g_kinds;  // arquivos sem miniatura (folha) ou atalho de pasta
 static UINT g_gen = 1;
@@ -224,6 +230,8 @@ static std::wstring CurrentTitle();
 static bool g_searchFocus;
 static TextField g_rename;
 static int g_renameIdx = -1;
+static std::wstring g_renamePath;
+static bool g_reloadPending;
 static bool g_caretOn = true;
 
 enum class Drag { None, Pending, Band };
@@ -297,15 +305,6 @@ static std::wstring CurrentTitle() {
 }
 
 
-
-// Na visão de etiqueta os itens podem estar em pastas diferentes; ações do Windows pedem uma pasta só.
-static std::vector<std::wstring> SameFolderAs(const std::vector<std::wstring>& paths) {
-    std::vector<std::wstring> out;
-    if (paths.empty()) return out;
-    std::wstring parent = Parent(paths[0]);
-    for (auto& p : paths) if (SamePath(Parent(p), parent)) out.push_back(p);
-    return out;
-}
 
 static bool IsDarkMode() {
     if (tahoe::Leopard()) return false;  // Leopard: o 10.5 não tinha modo escuro; o metal e a barra lateral são sempre claros
@@ -497,7 +496,7 @@ static void SortItems() {
 }
 
 // Linhas da lista: cabeçalhos de grupo e itens, com a posição vertical de cada uma.
-struct ListRow { int item; std::wstring title; float y, h; };
+struct ListRow { int item; std::wstring title; float y, h; int stripe = 0; };
 static std::vector<ListRow> g_rows;
 static std::vector<int> g_rowOfItem;  // item -> índice em g_rows
 static bool g_rowsDirty = true;
@@ -507,7 +506,7 @@ static void BuildRows() {
     g_rows.clear();
     g_rowOfItem.assign(g_items.size(), -1);
     float y = 0;
-    int lastGroup = -1;
+    int lastGroup = -1, stripe = 0;
     for (int i = 0; i < (int)g_items.size(); i++) {
         if (g_groupBy != GROUP_NONE) {
             auto g = GroupOf(g_items[i]);
@@ -515,10 +514,11 @@ static void BuildRows() {
                 g_rows.push_back({ -1, g.second, y, ListLay::GROUP_H });
                 y += ListLay::GROUP_H;
                 lastGroup = g.first;
+                stripe = 0;
             }
         }
         g_rowOfItem[i] = (int)g_rows.size();
-        g_rows.push_back({ i, L"", y, ListRowH() });
+        g_rows.push_back({ i, L"", y, ListRowH(), stripe++ });
         y += ListRowH();
 #undef g_groupBy
     }
@@ -563,11 +563,22 @@ static ListCols Cols() {
 }
 
 // Colunas: item selecionado sozinho (abre a coluna da direita) e o que aparece ali.
-static int SingleSelected() {
-    int f = -1;
-    for (int i = 0; i < (int)g_items.size(); i++) if (g_items[i].sel) { if (f >= 0) return -1; f = i; }
-    return f;
+static int g_selCount = 0;
+static int g_firstSelected = -1;
+static void SelectionChanged() { g_selCount = -1; }
+static int SelCount() {
+    if (g_selCount < 0) {
+        g_selCount = 0;
+        g_firstSelected = -1;
+        for (int i = 0; i < (int)g_items.size(); ++i) {
+            if (!g_items[i].sel) continue;
+            if (g_selCount == 0) g_firstSelected = i;
+            ++g_selCount;
+        }
+    }
+    return g_selCount;
 }
+static int SingleSelected() { return SelCount() == 1 ? g_firstSelected : -1; }
 
 enum RightPane { RP_NONE, RP_CHILD, RP_PREVIEW };
 static RightPane ColRightPane() {
@@ -988,12 +999,13 @@ static D2D1_RECT_F RenameRect() {
 // ---------------------------------------------------------------------------
 // Seleção
 
-static void ClearSel() { for (auto& e : g_items) e.sel = false; }
+static void ClearSel() { for (auto& e : g_items) e.sel = false; SelectionChanged(); }
 
 static void PickerSelectionChanged();
 static void SelectOnly(int i) {
+    if (i < 0 || i >= (int)g_items.size()) return;
     ClearSel();
-    if (i >= 0 && i < (int)g_items.size()) g_items[i].sel = true;
+    g_items[i].sel = true;
     g_focus = g_anchor = i;
     EnsureVisible(i);
     PickerSelectionChanged();
@@ -1018,26 +1030,19 @@ static void GetInfo(std::vector<std::wstring> paths) {
     for (auto& p : paths) info::Show(p, g_hwnd, g_uiFamily, g_dark);
 }
 
-static int SelCount() {
-    int n = 0;
-    for (auto& e : g_items) n += e.sel;
-    return n;
-}
-
 // ---------------------------------------------------------------------------
 // Pasta: leitura, filtro, observação de mudanças
 
-static std::map<std::wstring, double> g_imgBorn;  // miniatura -> quando chegou (ms), para o fade de entrada
-
 static void ReleaseImages() {
-    for (auto& [k, b] : g_images) if (b) b->Release();
-    g_images.clear();
-    g_imgBorn.clear();
+    g_images.Clear();
     g_requested.clear();
     g_kinds.clear();
 }
 
+static void EndRename(bool commit);
 static void ApplyFilter() {
+    const auto pathAt = [](int i) { return i >= 0 && i < (int)g_items.size() ? g_items[i].path : std::wstring{}; };
+    const auto focused = pathAt(g_focus), anchor = pathAt(g_anchor);
     std::unordered_set<std::wstring> sel;
     for (auto& e : g_items) if (e.sel) sel.insert(e.path);
     std::wstring q = Lower(g_search.text);
@@ -1050,8 +1055,23 @@ static void ApplyFilter() {
     }
     SortItems();
     g_rowsDirty = true;
+    SelectionChanged();
     g_focus = g_anchor = -1;
-    for (int i = 0; i < (int)g_items.size(); i++) if (g_items[i].sel) { g_focus = g_anchor = i; break; }
+    int renamed = -1, first = -1;
+    for (int i = 0; i < (int)g_items.size(); ++i) {
+        const auto& item = g_items[i];
+        if (!item.sel) continue;
+        if (first < 0) first = i;
+        if (item.path == focused) g_focus = i;
+        if (item.path == anchor) g_anchor = i;
+        if (item.path == g_renamePath) renamed = i;
+    }
+    if (g_focus < 0) g_focus = first;
+    if (g_anchor < 0) g_anchor = g_focus;
+    if (g_renameIdx >= 0) {
+        if (renamed < 0) EndRename(false);
+        else g_renameIdx = renamed;
+    }
     g_scroll = g_scrollTarget = std::min(g_scroll, MaxScroll());
 }
 
@@ -1108,27 +1128,28 @@ static void WatchFolder() {
 }
 
 static void StartRename(int i);
-static void EndRename(bool commit);
+static void RunSearch();
 
 // Relê a pasta mantendo seleção, rolagem e miniaturas (sem piscar).
 static void RefreshTagView();
 
 static void Reload() {
-    if (g_renameIdx >= 0) return;  // não atrapalha quem está digitando um nome
-    if (g_searching) return;  // resultados não são observados; a busca é refeita ao digitar
+    if (g_renameIdx >= 0) { g_reloadPending = true; return; }
+    g_reloadPending = false;
+    g_detailsPath.clear();
+    g_detailsRows.clear();
+    if (g_searching) { RunSearch(); return; }
     if (g_tagView >= 0) { RefreshTagView(); return; }
-    std::unordered_set<std::wstring> sel;
-    for (auto& e : g_items) if (e.sel) sel.insert(e.path);
     ReadFolder();
     std::unordered_set<std::wstring> keys;
     for (auto& e : g_all) keys.insert(e.Key());
-    for (auto it = g_images.begin(); it != g_images.end();) {  // descarta miniaturas de arquivos que mudaram
-        if (!keys.count(it->first)) { if (it->second) it->second->Release(); g_requested.erase(it->first); it = g_images.erase(it); }
-        else ++it;
-    }
-    g_items.clear();
+    auto expired = [&](const std::wstring& key) {
+        return key.ends_with(L"|G") ? !keys.contains(key.substr(0, key.size() - 2)) : !keys.contains(key);
+    };
+    g_images.RemoveIf(expired);
+    std::erase_if(g_kinds, [&](const auto& item) { return expired(item.first); });
+    std::erase_if(g_requested, expired);
     ApplyFilter();
-    for (auto& e : g_items) e.sel = sel.count(e.path) > 0;
     if (!g_selectAfterReload.empty()) {
         for (int i = 0; i < (int)g_items.size(); i++)
             if (SamePath(g_items[i].name, g_selectAfterReload)) {
@@ -1158,7 +1179,10 @@ static void Navigate(const std::wstring& path, bool push = true, const std::wstr
     g_searching = false; g_searchBusy = false; g_searchGen++;
     g_childPath.clear();
     g_galleryX = 0;
-    g_renameIdx = -1;
+    g_reloadPending = false;
+    g_selectAfterReload.clear();
+    g_renameAfterReload = false;
+    if (g_renameIdx >= 0) EndRename(false);
     g_folder = p;
     g_search.SetText(L"", false);
     g_searchFocus = false;
@@ -1183,7 +1207,7 @@ static void Navigate(const std::wstring& path, bool push = true, const std::wstr
 }
 
 // Etiqueta aberta pela barra lateral: lista todos os itens marcados com ela (de qualquer pasta).
-static bool EntryFromPath(const std::wstring& p, Entry& e) {
+static bool EntryFromPath(const std::wstring& p, Entry& e, const decltype(g_emblems)& emblems = g_emblems) {
         WIN32_FILE_ATTRIBUTE_DATA d;
         if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &d)) return false;
         e.path = p;
@@ -1194,7 +1218,7 @@ static bool EntryFromPath(const std::wstring& p, Entry& e) {
         e.ctime = ((ULONGLONG)d.ftCreationTime.dwHighDateTime << 32) | d.ftCreationTime.dwLowDateTime;
         e.label = e.name;
         if (!e.dir && e.label.size() > 4 && !_wcsicmp(e.label.c_str() + e.label.size() - 4, L".lnk")) e.label.resize(e.label.size() - 4);
-        if (e.dir) for (auto& [ep, g] : g_emblems) if (SamePath(ep, e.path)) { e.emblem = g; break; }
+        if (e.dir) for (auto& [ep, g] : emblems) if (SamePath(ep, e.path)) { e.emblem = g; break; }
         e.tags = tags::Read(p);
         return true;
 }
@@ -1326,16 +1350,15 @@ static void LoadTagItems() {
 }
 
 static void RefreshTagView() {
-    std::unordered_set<std::wstring> sel;
-    for (auto& e : g_items) if (e.sel) sel.insert(e.path);
     LoadTagItems();
-    g_items.clear();
     ApplyFilter();
-    for (auto& e : g_items) e.sel = sel.count(e.path) > 0;
     Invalidate();
 }
 
 static void NavigateTag(int t) {
+    g_reloadPending = false;
+    g_selectAfterReload.clear();
+    g_renameAfterReload = false;
     if (g_renameIdx >= 0) EndRename(false);
     if (!g_folder.empty()) { g_back.push_back(g_folder); g_fwd.clear(); }
     if (g_notifyId) { SHChangeNotifyDeregister(g_notifyId); g_notifyId = 0; }
@@ -1371,21 +1394,40 @@ static void NavigateTag(int t) {
 // ---------------------------------------------------------------------------
 // Busca no computador
 
-struct SearchBatch { std::vector<std::wstring> paths; bool done = false; };
+struct SearchBatch { std::vector<Entry> entries; bool done = false; };
+struct SearchRequest {
+    HWND hwnd;
+    int gen;
+    std::wstring query, folder;
+    decltype(g_emblems) emblems;
+};
+static std::mutex g_searchMutex;
+static std::condition_variable_any g_searchWake;
+static std::optional<SearchRequest> g_pendingSearch;
+static std::jthread g_searchWorker;
 const int SEARCH_MAX = 3000;
 
 // Thread de busca: pergunta ao índice do Windows Search e manda os caminhos em lotes para a
 // janela. Se a pasta não está no índice, varre pelo nome. Para assim que outra busca começa.
-static void SearchThread(HWND hwnd, int gen, std::wstring q, std::wstring folder) {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    SearchBatch* b = new SearchBatch;
+static void ExecuteSearch(const SearchRequest& request) {
+    const auto& [hwnd, gen, q, folder, emblems] = request;
+    const auto cancelled = [&] { return g_searchGen != gen; };
+    if (cancelled()) return;
+    auto b = std::make_unique<SearchBatch>();
+    auto publish = [&] {
+        if (cancelled() || !PostMessageW(hwnd, WM_APP_SEARCH, gen, (LPARAM)b.get())) return false;
+        b.release();
+        return true;
+    };
     DWORD last = GetTickCount();
     auto onPath = [&](const std::wstring& p) {
-        if (g_searchGen != gen) return false;
-        b->paths.push_back(p);
-        if (b->paths.size() >= 200 || GetTickCount() - last > 150) {
-            PostMessageW(hwnd, WM_APP_SEARCH, gen, (LPARAM)b);
-            b = new SearchBatch;
+        if (cancelled()) return false;
+        Entry entry;
+        if (!EntryFromPath(p, entry, emblems)) return true;
+        b->entries.push_back(std::move(entry));
+        if (b->entries.size() >= 200 || GetTickCount() - last > 150) {
+            if (!publish()) return false;
+            b = std::make_unique<SearchBatch>();
             last = GetTickCount();
         }
         return true;
@@ -1398,11 +1440,24 @@ static void SearchThread(HWND hwnd, int gen, std::wstring q, std::wstring folder
         if (!seen.insert(k).second) return g_searchGen == gen;
         return onPath(p);
     };
-    int n = search::Spotlight(q, folder, SEARCH_MAX, once);
-    if (g_searchGen == gen && (int)seen.size() < SEARCH_MAX) n = std::max(n, 0) + std::max(search::Index(q, folder, SEARCH_MAX - (int)seen.size(), once), 0);
-    if (n <= 0 && !folder.empty() && g_searchGen == gen) search::Walk(q, folder, SEARCH_MAX, once);
+    int n = search::Spotlight(q, folder, SEARCH_MAX, once, cancelled);
+    if (!cancelled() && (int)seen.size() < SEARCH_MAX) n = std::max(n, 0) + std::max(search::Index(q, folder, SEARCH_MAX - (int)seen.size(), once, cancelled), 0);
+    if (n <= 0 && !folder.empty() && !cancelled()) search::Walk(q, folder, SEARCH_MAX, once, cancelled);
     b->done = true;
-    if (!PostMessageW(hwnd, WM_APP_SEARCH, gen, (LPARAM)b)) delete b;
+    publish();
+}
+
+static void SearchThread(std::stop_token stop) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    while (!stop.stop_requested()) {
+        std::unique_lock lock(g_searchMutex);
+        g_searchWake.wait(lock, stop, [] { return g_pendingSearch.has_value(); });
+        if (stop.stop_requested()) break;
+        auto request = std::move(*g_pendingSearch);
+        g_pendingSearch.reset();
+        lock.unlock();
+        ExecuteSearch(request);
+    }
     CoUninitialize();
 }
 
@@ -1420,7 +1475,12 @@ static void RunSearch() {
     g_searchBusy = true;
     std::wstring folder = g_searchScope == 1 ? g_searchHome : L"";
     Log(L"busca: \"%ls\" em %ls", g_search.text.c_str(), folder.empty() ? L"Este Computador" : folder.c_str());
-    std::thread(SearchThread, g_hwnd, gen, g_search.text, folder).detach();
+    if (!g_searchWorker.joinable()) g_searchWorker = std::jthread(SearchThread);
+    {
+        std::lock_guard lock(g_searchMutex);
+        g_pendingSearch = SearchRequest{g_hwnd, gen, g_search.text, folder, g_emblems};
+    }
+    g_searchWake.notify_one();
     Invalidate();
 }
 
@@ -1447,19 +1507,17 @@ static void OnSearchChanged() {
     if (g_tagView >= 0 || (!g_searching && g_folder.empty())) { ApplyFilter(); return; }  // etiqueta: filtro local
     if (g_search.text.empty()) { ExitSearch(); return; }
     EnterSearch();
+    ++g_searchGen;
     SetWindowTextW(g_hwnd, CurrentTitle().c_str());
     SetTimer(g_hwnd, T_SEARCH, 250, nullptr);  // espera parar de digitar
 }
 
 static void OnSearchBatch(int gen, SearchBatch* b) {
     if (gen == g_searchGen && g_searching) {
-        for (auto& p : b->paths) {
-            Entry e;
-            if (EntryFromPath(p, e)) g_all.push_back(std::move(e));
-        }
+        for (auto& entry : b->entries) g_all.push_back(std::move(entry));
         if (b->done) g_searchBusy = false;
         float sc = g_scroll;
-        ApplyFilter();
+        if (!b->entries.empty()) ApplyFilter();
         g_scroll = g_scrollTarget = std::min(sc, MaxScroll());
         if (b->done) Log(L"busca: %zu resultados", g_all.size());
         Invalidate();
@@ -1499,9 +1557,9 @@ static void ColumnEnter(int i, bool selectFirst) {
 }
 
 // Colunas: volta a ativar a coluna k da esquerda, selecionando `selectPath` nela.
-static void ColumnActivate(size_t k, const std::wstring& selectPath) {
+static void ColumnActivate(size_t k, std::wstring selectPath) {
     if (k >= g_colTrail.size()) return;
-    Column t = g_colTrail[k];
+    Column t = std::move(g_colTrail[k]);
     g_colTrail.resize(k);
     Navigate(t.folder, true, L"", true);
     g_scroll = g_scrollTarget = std::min(t.scroll, MaxScroll());
@@ -1564,8 +1622,10 @@ static void OpenSelection() {
 
 static void StartRename(int i) {
     if (i < 0 || i >= (int)g_items.size()) return;
+    if (g_tagView == VIEW_TRASH || g_tagView == VIEW_COMPUTER || Parent(g_items[i].path).empty()) return;
     SelectOnly(i);
     g_renameIdx = i;
+    g_renamePath = g_items[i].path;
     const std::wstring& n = g_items[i].label;  // atalhos: edita sem o ".lnk"
     g_rename.SetText(n, false);
     size_t dot = n.rfind(L'.');
@@ -1599,16 +1659,21 @@ static void EndRename(bool commit) {
     std::wstring nn = g_rename.text;
     while (!nn.empty() && nn.back() == L' ') nn.pop_back();
     while (!nn.empty() && nn.front() == L' ') nn.erase(0, 1);
-    if (commit && i < (int)g_items.size() && !nn.empty() && nn != g_items[i].label) {
+    const auto source = std::exchange(g_renamePath, std::wstring{});
+    if (commit && i < (int)g_items.size() && g_items[i].path == source && !nn.empty() && nn != g_items[i].label) {
         if (g_items[i].label != g_items[i].name) nn += g_items[i].name.substr(g_items[i].label.size());  // devolve o ".lnk"
         if (nn.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos) { Flash(Tr(L"Um nome não pode conter \\ / : * ? \" < > |")); }
         else if (MoveFileExW(g_items[i].path.c_str(), Join(Parent(g_items[i].path), nn).c_str(), 0)) {
             PushUndo({ UndoOp::Rename, { { Join(Parent(g_items[i].path), nn), g_items[i].path } } });
-            g_selectAfterReload = nn;
-            Reload();
+            if (g_searching) RunSearch();
+            else {
+                if (g_tagView < 0) g_selectAfterReload = nn;
+                Reload();
+            }
         } else Flash(Tr(L"Não foi possível renomear (erro ") + std::to_wstring(GetLastError()) + L")");
     }
-    if (!g_searchFocus) KillTimer(g_hwnd, T_CARET);
+    if (g_reloadPending) SetTimer(g_hwnd, T_RELOAD, 1, nullptr);
+    if (!g_searchFocus && !g_pickNameFocus && g_renameIdx < 0) KillTimer(g_hwnd, T_CARET);
     Invalidate();
 }
 
@@ -1719,6 +1784,7 @@ static void Undo() {
 }
 
 static void NewFolder() {
+    if (g_folder.empty()) { Flash(L"请先打开文件夹"); return; }
     std::wstring base = Tr(L"Nova pasta"), name = base;
     for (int k = 2; GetFileAttributesW(Join(g_folder, name).c_str()) != INVALID_FILE_ATTRIBUTES; k++) name = base + L" " + std::to_wstring(k);
     if (!CreateDirectoryW(Join(g_folder, name).c_str(), nullptr)) { Flash(Tr(L"Não foi possível criar a pasta (erro ") + std::to_wstring(GetLastError()) + L")"); return; }
@@ -2735,10 +2801,10 @@ static void DrawDrive(ID2D1DeviceContext* dc, D2D1_RECT_F box, ID2D1SolidColorBr
 static bool g_thumbFading;                       // algum fade em curso: o WM_PAINT pede o próximo quadro
 static double NowMs() { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return t.QuadPart * 1000.0 / f.QuadPart; }
 static float ThumbAlpha(const std::wstring& key) {
-    auto b = g_imgBorn.find(key);
-    if (b == g_imgBorn.end()) return 1.f;
-    float a = (float)((NowMs() - b->second) / 150.0);
-    if (a >= 1) { g_imgBorn.erase(b); return 1.f; }
+    auto& born = g_images.Born(key);
+    if (born == 0) return 1.f;
+    float a = (float)((NowMs() - born) / 150.0);
+    if (a >= 1) { born = 0; return 1.f; }
     g_thumbFading = true;
     a = std::max(a, 0.f);
     return a * (2 - a);  // desacelera no fim
@@ -2759,15 +2825,14 @@ static void DrawEntryIcon(ID2D1DeviceContext* dc, const Entry& e, D2D1_RECT_F ir
     if (!g_showThumbs && !IsAppFile(e)) { DrawDocument(dc, ir, e.name, br); return; }  // "Mostrar prévia do ícone" desligado
     float icon = ir.right - ir.left;
     std::wstring key = e.Key();
-    auto it = g_images.find(key);
-    if (it != g_images.end() && it->second) {
-        auto sz = it->second->GetPixelSize();
+    if (auto* bitmap = g_images.Get(key)) {
+        auto sz = bitmap->GetPixelSize();
         float k = std::min(icon / sz.width, icon / sz.height);
         float w = sz.width * k, h = sz.height * k;
         float cx = (ir.left + ir.right) / 2;
         D2D1_RECT_F dst{ cx - w / 2, ir.bottom - h, cx + w / 2, ir.bottom };  // apoiado na base, como no Finder
         if (g_view != View::Icons) { float cy = (ir.top + ir.bottom) / 2; dst = { cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2 }; }
-        dc->DrawBitmap(it->second, dst, ThumbAlpha(key), D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        dc->DrawBitmap(bitmap, dst, ThumbAlpha(key), D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
     } else if (auto kd = g_kinds.find(key); kd != g_kinds.end()) {
         if (kd->second == thumbs::KIND_FOLDER) DrawFolder(dc, ir, 0, br);
         else DrawDocument(dc, ir, e.name, br);
@@ -2787,14 +2852,13 @@ static void DrawBigIcon(ID2D1DeviceContext* dc, const Entry& e, D2D1_RECT_F box,
     if (e.dir && !e.emblem && g_tahoe && pastacor::DrawColor(dc, tahoe::FolderColor(), box, g_tahoe)) return;
     if (e.dir) { DrawFolder(dc, box, e.emblem, br); return; }
     std::wstring big = e.Key() + L"|G";
-    auto it = g_images.find(big);
-    if (it != g_images.end() && it->second) {
-        auto sz = it->second->GetPixelSize();
+    if (auto* bitmap = g_images.Get(big)) {
+        auto sz = bitmap->GetPixelSize();
         float k = std::min((box.right - box.left) / sz.width, (box.bottom - box.top) / sz.height);
         float w = sz.width * k, h = sz.height * k, cx = (box.left + box.right) / 2, cy = (box.top + box.bottom) / 2;
         float a = ThumbAlpha(big);
         if (a < 1) DrawEntryIcon(dc, e, box, br);  // a grande entra por cima da pequena
-        dc->DrawBitmap(it->second, D2D1::RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), a, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        dc->DrawBitmap(bitmap, D2D1::RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), a, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         return;
     }
     DrawEntryIcon(dc, e, box, br);  // enquanto não chega (ou se não houver miniatura)
@@ -2970,11 +3034,13 @@ static void DrawListRows(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
     D2D1_COLOR_F stripe = g_dark ? D2D1::ColorF(1, 1, 1, 0.035f) : D2D1::ColorF(0, 0, 0, 0.03f);
     const bool leo = tahoe::Leopard();
     if (leo) stripe = D2D1::ColorF(237 / 255.f, 243 / 255.f, 254 / 255.f);  // Leopard: as listras azul-claras do 10.5
-    int n = 0;
-    float lastBottom = 0;
-    for (auto& row : g_rows) {
-        lastBottom = row.y + row.h;
-        if (row.y + row.h + dy < (g_itemsScene ? 0.f : c.top) || row.y + dy > c.bottom) { if (row.item >= 0) n++; continue; }
+    const float lastBottom = g_rows.empty() ? 0.f : g_rows.back().y + g_rows.back().h;
+    const float clipTop = (g_itemsScene ? 0.f : c.top) - dy;
+    auto first = std::lower_bound(g_rows.begin(), g_rows.end(), clipTop,
+        [](const ListRow& row, float y) { return row.y + row.h < y; });
+    int n = first != g_rows.end() ? first->stripe : g_rows.empty() ? 0 : g_rows.back().stripe + 1;
+    for (auto it = first; it != g_rows.end() && it->y + dy <= c.bottom; ++it) {
+        const auto& row = *it;
         float top = row.y + dy, bottom = top + row.h;
         if (row.item < 0) {  // título do grupo
             br->SetColor(pal.text2);
@@ -3052,7 +3118,8 @@ template <class Sel>
 static void DrawColumn(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br, float x,
                        const std::vector<Entry>& items, float scroll, Sel selected, bool active, int skipLabel) {
     auto c = ContentRect();
-    for (size_t j = 0; j < items.size(); j++) {
+    const auto first = static_cast<size_t>(std::max(0.f, (scroll - 4) / ColLay::ROW_H - 1));
+    for (size_t j = first; j < items.size(); j++) {
         float top = c.top + 4 + j * ColLay::ROW_H - scroll;
         if (top + ColLay::ROW_H < c.top) continue;
         if (top > c.bottom) break;
@@ -3438,8 +3505,6 @@ static void DrawSlider(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
 
 static std::wstring StatusText() {
     if (!g_flash.empty() && GetTickCount() - g_flashAt < 4000) return g_flash;
-    ULARGE_INTEGER freeBytes{};
-    wchar_t freeStr[64] = L"?";
     if (g_tagView >= 0) { int n = (int)g_items.size(); return std::to_wstring(n) + (n == 1 ? Tr(L" item") : Tr(L" itens")); }
     if (g_searching) {
         int n = (int)g_items.size(), sc = SelCount();
@@ -3450,7 +3515,18 @@ static std::wstring StatusText() {
         else if (n >= SEARCH_MAX) t += Tr(L" (limite)");
         return t;
     }
-    if (GetDiskFreeSpaceExW(g_folder.c_str(), &freeBytes, nullptr, nullptr)) StrFormatByteSizeW((LONGLONG)freeBytes.QuadPart, freeStr, 64);
+    static std::wstring lastFolder;
+    static ULONGLONG nextCheck;
+    static wchar_t freeStr[64] = L"?";
+    const auto now = GetTickCount64();
+    if (now >= nextCheck || g_folder != lastFolder) {
+        lastFolder = g_folder;
+        ULARGE_INTEGER freeBytes{};
+        wcscpy_s(freeStr, L"?");
+        if (!g_folder.empty() && GetDiskFreeSpaceExW(g_folder.c_str(), &freeBytes, nullptr, nullptr))
+            StrFormatByteSizeW((LONGLONG)freeBytes.QuadPart, freeStr, 64);
+        nextCheck = GetTickCount64() + 2000;
+    }
     int n = (int)g_items.size(), s = SelCount();
     wchar_t buf[200];
     if (s > 0) swprintf_s(buf, Tr(L"%d de %d selecionado%ls, %ls disponíveis"), s, n, s > 1 ? L"s" : L"", freeStr);
@@ -3603,8 +3679,7 @@ static void RunVerb(const char* verb);
 static ID2D1Bitmap* QlImage(const Entry& e) {  // miniatura grande, se já chegou (senão a pequena)
     if (e.dir || !g_showThumbs || g_kinds.count(e.Key())) return nullptr;
     for (auto key : { e.Key() + L"|G", e.Key() }) {
-        auto it = g_images.find(key);
-        if (it != g_images.end() && it->second) return it->second;
+        if (auto* bitmap = g_images.Get(key)) return bitmap;
     }
     return nullptr;
 }
@@ -4351,6 +4426,7 @@ static void Render() {
     media::UpdateFrame();
     auto* dc = gfx::Begin(g_dpi);
     if (!dc) return;
+    g_images.BeginFrame();
     if (!g_round) {
         ID2D1Factory* f = nullptr;
         dc->GetFactory(&f);
@@ -4512,12 +4588,14 @@ static void Render() {
     if (g_tahoe && !IsZoomed(g_hwnd)) tahoe::WindowRim(dc, br, s, winR, g_dark);
     br->Release();
     gfx::End();
+    g_images.EndFrame();
 }
 
 // ---------------------------------------------------------------------------
 // Entrada
 
 static void UpdateBand(D2D1_POINT_2F viewPt) {
+    SelectionChanged();
     auto c = ContentRect();
     g_bandEnd = { std::clamp(viewPt.x, c.left, c.right), viewPt.y - c.top + g_scroll };
     D2D1_RECT_F b{ std::min(g_bandStart.x, g_bandEnd.x), std::min(g_bandStart.y, g_bandEnd.y),
@@ -4610,7 +4688,6 @@ static void RunVerb(const char* verb) {
     auto paths = SelectedPaths();
     if (paths.empty()) return;
     std::wstring folder = g_folder.empty() ? Parent(paths[0]) : g_folder;
-    if (g_folder.empty()) paths = SameFolderAs(paths);
     HRESULT hr = ctxmenu::InvokeVerb(g_hwnd, folder, paths, verb);
     if (FAILED(hr)) Flash(Tr(L"Não foi possível concluir a ação"));
     else if (!strcmp(verb, "delete")) RecordTrash(paths);
@@ -4720,39 +4797,21 @@ static IShellItemArray* ItemArray(const std::vector<std::wstring>& paths) {
 // durante a cópia. Depois foi um PowerShell escondido com -EncodedCommand, que antivírus leem como "dropper"
 // (Kaspersky Trojan-Dropper.Scrop, 19/11/2026). Agora o zip é montado pelo tar.exe do próprio Windows
 // (System32, libarchive): nomes com acento em UTF-8, pastas inteiras, numa thread; no fim o Finder seleciona o .zip.
-static const UINT WM_APP_ZIPDONE = WM_APP + 30;  // lParam: std::wstring* (o .zip), wParam: 1 = deu certo
+static const UINT WM_APP_ZIPDONE = WM_APP + 30;
+static std::map<UINT_PTR, std::jthread> g_archiveTasks;
 static void CompressItems(const std::vector<std::wstring>& paths) {
     if (paths.empty()) return;
     std::wstring folder = Parent(paths[0]);
     std::wstring base = paths.size() == 1 ? paths[0].substr(paths[0].find_last_of(L'\\') + 1) : Tr(L"Arquivo");
-    std::wstring zip = Join(folder, FreeName(folder, base, L".zip"));
-    wchar_t sys[MAX_PATH]{};
-    GetSystemDirectoryW(sys, MAX_PATH);
-    // "C:\" entre aspas viraria \" (aspas escapadas): a pasta-mãe sempre sem a barra no fim ("C:\." na raiz)
-    auto dirArg = [](std::wstring d) { if (!d.empty() && d.back() == L'\\') d += L'.'; return L"\"" + d + L"\""; };
-    std::wstring cmd = L"\"" + std::wstring(sys) + L"\\tar.exe\" -a -c --options hdrcharset=UTF-8 -f \"" + zip + L"\"";
-    for (auto& p : paths) {  // cada item entra com o nome a partir da pasta-mãe dele (a pasta entra inteira)
-        size_t s = p.find_last_of(L'\\');
-        if (s == std::wstring::npos) continue;
-        cmd += L" -C " + dirArg(p.substr(0, s + 1)) + L" \"" + p.substr(s + 1) + L"\"";
-    }
-    Log(L"comprimir: %zu item(ns) -> %ls", paths.size(), zip.c_str());
+    if (folder.empty() || base.empty()) { Flash(Tr(L"Não foi possível comprimir")); return; }
+    static UINT_PTR sequence;
+    const auto task = ++sequence;
     Flash(Tr(L"Comprimindo…"));
     HWND wnd = g_hwnd;
-    std::thread([cmd, zip, wnd]() mutable {
-        STARTUPINFOW si{ sizeof(si) }; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi{};
-        DWORD code = 1;
-        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, INFINITE);
-            GetExitCodeProcess(pi.hProcess, &code);
-            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-        }
-        bool ok = code == 0 && GetFileAttributesW(zip.c_str()) != INVALID_FILE_ATTRIBUTES;
-        if (!ok) DeleteFileW(zip.c_str());  // pela metade: não deixa um zip quebrado
-        auto* z = new std::wstring(zip);
-        if (!PostMessageW(wnd, WM_APP_ZIPDONE, ok, (LPARAM)z)) delete z;  // a janela já fechou
-    }).detach();
+    g_archiveTasks.try_emplace(task, [task, paths, target = Join(folder, base), wnd] {
+        auto* zip = new std::wstring(finder_archive::Compress(paths, target));
+        if (!PostMessageW(wnd, WM_APP_ZIPDONE, task, (LPARAM)zip)) delete zip;
+    });
 }
 
 // Duplicar: "nome cópia.ext" na mesma pasta, como no Finder
@@ -5053,10 +5112,9 @@ static void ShowContextMenu(POINT screen, bool keyboard, bool keepPoint = false)
         RefreshTagView();
         return;
     }
-    if (folder.empty()) {  // visão de etiqueta: sem menu de fundo; itens de uma pasta só
+    if (folder.empty()) {
         if (paths.empty()) return;
         folder = Parent(paths[0]);
-        paths = SameFolderAs(paths);
     }
     Render();
     if (GetKeyState(VK_SHIFT) >= 0 && g_tagView < 0) { ShowMacMenu(screen, folder, paths); return; }  // Shift: o menu completo do Windows
@@ -5094,6 +5152,7 @@ static void ResortImpl();
 static void Resort() { ResortImpl(); if (!g_reserva) SaveOptions(); }
 static void ResortImpl() {
     SortItems();
+    SelectionChanged();
     g_rowsDirty = true;
     g_focus = g_anchor = -1;
     for (int i = 0; i < (int)g_items.size(); i++) if (g_items[i].sel) { g_focus = g_anchor = i; break; }
@@ -5197,6 +5256,7 @@ static void TabSetCommand(bool save);
 static void ShowFinderActionMenu() {
     ctxmenu::Item sep; sep.separator = true;
     ctxmenu::Item newFolder; newFolder.label = Tr(L"Nova Pasta"); newFolder.id = 1;
+    newFolder.disabled = g_folder.empty();
     ctxmenu::Item info; info.label = Tr(L"Obter Informações"); info.id = 2;
     ctxmenu::Item groups; groups.label = Tr(L"Usar Grupos"); groups.id = 3; groups.checked = g_groupBy != GROUP_NONE;
     ctxmenu::Item groupBy; groupBy.label = Tr(L"Agrupar por"); groupBy.sub = GroupItems(100);
@@ -5587,7 +5647,10 @@ static void LoadTab(int i) {
     g_back = t.back; g_fwd = t.fwd;
     g_rowsDirty = true;
     g_scroll = g_scrollTarget = std::min(t.scroll, MaxScroll());
-    for (auto& e : g_items) e.sel = std::find_if(t.sel.begin(), t.sel.end(), [&](const std::wstring& p) { return SamePath(p, e.path); }) != t.sel.end();
+    std::unordered_set<std::wstring> selected;
+    for (const auto& path : t.sel) selected.insert(LowerPath(path));
+    for (auto& e : g_items) e.sel = !selected.empty() && selected.contains(LowerPath(e.path));
+    SelectionChanged();
     for (int k = 0; k < (int)g_items.size(); k++) if (g_items[k].sel) { g_focus = g_anchor = k; break; }
     Invalidate();
 }
@@ -6058,7 +6121,12 @@ static bool HandleKey(UINT vk) {
         if (vk == VK_ESCAPE) { if (!g_search.text.empty()) { g_search.SetText(L"", false); OnSearchChanged(); } else FocusSearch(false); Invalidate(); return true; }
         if (vk == VK_RETURN) RunSearch();  // Enter busca na hora
         if (vk == VK_RETURN || vk == VK_DOWN || vk == VK_TAB) { FocusSearch(false); if (!g_items.empty()) SelectOnly(0); Invalidate(); return true; }
-        if (g_search.OnKey(vk, shift, ctrl)) { OnSearchChanged(); Invalidate(); return true; }
+        const auto previous = g_search.text;
+        if (g_search.OnKey(vk, shift, ctrl)) {
+            if (previous != g_search.text) OnSearchChanged();
+            Invalidate();
+            return true;
+        }
         return false;
     }
 
@@ -6093,7 +6161,7 @@ static bool HandleKey(UINT vk) {
     }
     if (ctrl && (vk == VK_OEM_PLUS || vk == VK_ADD)) { SetIconSize(g_icon + 16); return true; }
     if (ctrl && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT)) { SetIconSize(g_icon - 16); return true; }
-    if (ctrl && vk == 'A') { for (auto& e : g_items) e.sel = true; Invalidate(); return true; }
+    if (ctrl && vk == 'A') { for (auto& e : g_items) e.sel = true; SelectionChanged(); Invalidate(); return true; }
     if (ctrl && vk == 'Z') { Undo(); return true; }
     if (ctrl && alt && vk == 'P') {  // Mostrar/Ocultar Barra de Caminho (Option+Cmd+P no Mac)
         g_pathBar = !g_pathBar;
@@ -6123,7 +6191,7 @@ static bool HandleKey(UINT vk) {
     if ((vk == VK_DELETE || (ctrl && vk == VK_BACK)) && g_tagView == VIEW_TRASH) { TrashVerb(SelectedPaths(), L"delete"); RefreshTagView(); return true; }
     if (vk == VK_DELETE || (ctrl && vk == VK_BACK)) { RunVerb("delete"); return true; }
     if (vk == VK_F2 && SelCount() > 1 && g_tagView < 0 && !g_searching) { RenameSelection(SelectedPaths()); return true; }
-    if (vk == VK_RETURN || vk == VK_F2) { if (SelCount() == 1) StartRename(g_focus); return true; }
+    if (vk == VK_RETURN || vk == VK_F2) { StartRename(SingleSelected()); return true; }
     if (vk == VK_SPACE && !ctrl && !alt) { QlToggle(); return true; }
     if (vk == VK_F5) { Reload(); return true; }
     if (vk == VK_ESCAPE) { ClearSel(); g_focus = -1; Invalidate(); return true; }
@@ -6332,6 +6400,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_DPICHANGED: {
         g_dpi = HIWORD(w);
         g_scale = g_dpi / 96.f;
+        thumbs::SetGeneration(++g_gen);
+        ReleaseImages();
         auto* r = (RECT*)l;
         SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
@@ -6561,7 +6631,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (i >= 0) {
             g_pressWasSelected = g_items[i].sel;
             g_pressWasOnly = g_items[i].sel && SelCount() == 1;
-            if (w & MK_CONTROL) { g_items[i].sel = !g_items[i].sel; g_focus = g_anchor = i; }
+            if (w & MK_CONTROL) { g_items[i].sel = !g_items[i].sel; SelectionChanged(); g_focus = g_anchor = i; }
             else if ((w & MK_SHIFT) && g_anchor >= 0) { SelectRange(g_anchor, i); g_focus = i; }
             else if (!g_items[i].sel) SelectOnly(i);
             else g_focus = i;
@@ -6645,6 +6715,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         Invalidate();
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        if (g_drag == Drag::Band) {
+            g_drag = Drag::None;
+            KillTimer(h, T_AUTOSCROLL);
+            Invalidate();
+        }
+        break;
     case WM_MBUTTONUP:
         TabClick(ToDip(GET_X_LPARAM(l), GET_Y_LPARAM(l)), true);
         return 0;
@@ -6723,6 +6800,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             Invalidate();
             break;
         case T_AUTOSCROLL: {
+            if (g_drag != Drag::Band || GetCapture() != h) { KillTimer(h, T_AUTOSCROLL); break; }
             POINT c; GetCursorPos(&c); ScreenToClient(h, &c);
             D2D1_POINT_2F p = ToDip(c.x, c.y);
             auto cr = ContentRect();
@@ -6731,7 +6809,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             UpdateBand(p);
             break;
         }
-        case T_RELOAD: KillTimer(h, T_RELOAD); Reload(); break;
+        case T_RELOAD: KillTimer(h, T_RELOAD); if (!g_searching) Reload(); break;
         case T_SEARCH: RunSearch(); break;
         case T_WARMUP: KillTimer(h, T_WARMUP); PostMessageW(h, WM_APP_WARMUP, 0, 0); break;
         case T_FRENTE: {
@@ -6759,7 +6837,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (fresh || GetTickCount() - last > 200) { last = GetTickCount(); Render(); }
             break;
         }
-        case T_CARET: g_caretOn = !g_caretOn; Invalidate(); break;
+        case T_CARET:
+            if (!g_searchFocus && g_renameIdx < 0 && !g_pickNameFocus) KillTimer(h, T_CARET);
+            else { g_caretOn = !g_caretOn; Invalidate(); }
+            break;
         case 6:  // animação do Quick Look
             if (!g_ql || (!g_qlClosing && GetTickCount() - g_qlOpenedAt > QL_ANIM_MS + 20)) KillTimer(h, 6);
             Render();
@@ -6767,20 +6848,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_APP_THUMB: {
-        auto* r = (thumbs::Result*)l;
-        if (r->gen == g_gen && r->kind != thumbs::KIND_IMAGE) {
+        std::unique_ptr<thumbs::Result> r(reinterpret_cast<thumbs::Result*>(l));
+        if (r->gen != g_gen || !g_requested.erase(r->key)) return 0;
+        if (r->kind != thumbs::KIND_IMAGE) {
             g_kinds[r->key] = r->kind;  // sem miniatura: desenhamos folha ou pasta
             Invalidate();
-        } else if (r->gen == g_gen) {
-            if (auto* b = gfx::CreateBitmapBGRA(r->w, r->h, r->bgra.data(), r->w * 4)) {
-                auto& slot = g_images[r->key];
-                if (slot) slot->Release();
-                else g_imgBorn[r->key] = NowMs();  // primeira vez: entra com fade (troca de tamanho não)
-                slot = b;
-                Invalidate();
-            }
+        } else if (auto* b = gfx::CreateBitmapBGRA(r->w, r->h, r->bgra.data(), r->w * 4)) {
+            g_images.Put(r->key, b, NowMs());
+            Invalidate();
         }
-        delete r;
         return 0;
     }
     case WM_APP_MEDIA:
@@ -6789,9 +6865,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_COPYDATA: return OnLaunchRequest((const COPYDATASTRUCT*)l);
     case WM_APP_ZIPDONE: {  // Comprimir terminou (CompressItems)
+        g_archiveTasks.erase(w);
         std::unique_ptr<std::wstring> z((std::wstring*)l);
-        Log(L"comprimir: %ls %ls", w ? L"pronto" : L"FALHOU", z->c_str());
-        if (!w) { Flash(Tr(L"Não foi possível comprimir")); return 0; }
+        Log(L"comprimir: %ls %ls", !z->empty() ? L"pronto" : L"FALHOU", z->c_str());
+        if (z->empty()) { Flash(Tr(L"Não foi possível comprimir")); return 0; }
         if (SamePath(Parent(*z), g_folder)) { g_selectAfterReload = z->substr(z->find_last_of(L'\\') + 1); Reload(); }
         return 0;
     }
@@ -6830,6 +6907,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:
+        ++g_searchGen;
+        g_searchWorker.request_stop();
         CloseRightBrowser();
         shadow::Destroy();
         if (g_notifyId) SHChangeNotifyDeregister(g_notifyId);
@@ -7241,22 +7320,13 @@ static bool ResolveStart(Launch& L) {
         // (mesmo nome; "nome 2" se já existir) e abre ela. Outros (.cab, .iso...): o Explorador sabe abrir.
         std::wstring low = start; for (auto& c : low) c = towlower(c);
         if (low.size() > 4 && !low.compare(low.size() - 4, 4, L".zip")) {
-            std::wstring base = start.substr(0, start.size() - 4), dest = base;
-            for (int n = 2; GetFileAttributesW(dest.c_str()) != INVALID_FILE_ATTRIBUTES && n < 100; n++) dest = base + L" " + std::to_wstring(n);
-            CreateDirectoryW(dest.c_str(), nullptr);
-            wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
-            std::wstring cmd = L"\"" + std::wstring(sys) + L"\\tar.exe\" -xf \"" + start + L"\" -C \"" + dest + L"\"";
-            STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
-            DWORD code = 1;
-            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                WaitForSingleObject(pi.hProcess, 10 * 60 * 1000);
-                GetExitCodeProcess(pi.hProcess, &code);
-                CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+            auto dest = finder_archive::CreateDestination(start.substr(0, start.size() - 4));
+            if (!dest.empty() && finder_archive::RunTar(L"-xf \"" + start + L"\" -C \"" + dest + L"\"")) {
+                start = dest;
+                at = FILE_ATTRIBUTE_DIRECTORY;
             }
-            Log(L"zip: %ls -> %ls (%lu)", start.c_str(), dest.c_str(), code);
-            if (code == 0) { start = dest; at = FILE_ATTRIBUTE_DIRECTORY; }
             else {  // não deu (zip com senha, formato estranho): o Explorador abre
-                RemoveDirectoryW(dest.c_str());
+                if (!dest.empty()) RemoveDirectoryW(dest.c_str());
                 ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + start + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
                 return false;
             }
@@ -7532,6 +7602,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR arguments, int show) {
     while (GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 
     finder_material::Close();
+    if (g_searchWorker.joinable()) g_searchWorker.join();
+    g_archiveTasks.clear();
     thumbs::Stop();
     drop->Release();
     ReleaseImages();

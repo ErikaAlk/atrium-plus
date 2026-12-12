@@ -52,7 +52,7 @@ struct Result {
     int extra = 0;         // id do item do app escolhido (ExtraNext); 0 = nenhum
 };
 
-// Menu dos itens `paths` (todos da mesma pasta) ou, com `paths` vazio, do fundo de `folder`.
+// 非空路径列表用于项目菜单，空列表用于目录背景菜单。
 // full = todas as opções na ordem do Windows (Shift+clique direito).
 Result Show(HWND owner, POINT screenPt, const std::wstring& folder,
             const std::vector<std::wstring>& paths, bool full);
@@ -76,8 +76,7 @@ int ShowItems(HWND owner, POINT screenPt, const std::vector<Item>& items);
 // deles, Show devolve chosen = true e extra = id, sem executar nada.
 void ExtraNext(const std::vector<Item>& items);
 
-// Objeto de interface do shell para vários itens da mesma pasta (IDataObject para arrastar,
-// IDropTarget para soltar sobre uma pasta etc.).
+// 获取 Windows 拖放、复制或右键菜单接口，支持跨目录选择。
 HRESULT GetUIObject(HWND owner, const std::vector<std::wstring>& paths, REFIID riid, void** out);
 
 // Executa um verbo canônico ("copy", "cut", "delete", "properties"...) sem mostrar menu.

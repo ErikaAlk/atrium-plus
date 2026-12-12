@@ -81,31 +81,6 @@ static bool ForwardMenuMsg(UINT msg, WPARAM wp, LPARAM lp, LRESULT* res) {
     return false;
 }
 
-HRESULT ctxmenu::GetUIObject(HWND hwnd, const std::vector<std::wstring>& paths, REFIID riid, void** out) {
-    *out = nullptr;
-    if (paths.empty()) return E_INVALIDARG;
-    std::vector<PIDLIST_ABSOLUTE> abs;
-    HRESULT hr = S_OK;
-    for (auto& p : paths) {
-        PIDLIST_ABSOLUTE pidl;
-        hr = SHParseDisplayName(p.c_str(), nullptr, &pidl, 0, nullptr);
-        if (FAILED(hr)) break;
-        abs.push_back(pidl);
-    }
-    if (SUCCEEDED(hr)) {
-        IShellFolder* parent; PCUITEMID_CHILD child;
-        hr = SHBindToParent(abs[0], IID_PPV_ARGS(&parent), &child);
-        if (SUCCEEDED(hr)) {
-            std::vector<PCUITEMID_CHILD> kids;
-            for (auto a : abs) kids.push_back(ILFindLastID(a));
-            hr = parent->GetUIObjectOf(hwnd, (UINT)kids.size(), kids.data(), riid, nullptr, out);
-            parent->Release();
-        }
-    }
-    for (auto a : abs) CoTaskMemFree(a);
-    return hr;
-}
-
 static HRESULT GetBackgroundMenu(HWND hwnd, const std::wstring& folder, IContextMenu** out) {
     PIDLIST_ABSOLUTE pidl;
     HRESULT hr = SHParseDisplayName(folder.c_str(), nullptr, &pidl, 0, nullptr);
@@ -461,7 +436,8 @@ static bool Golden() { bool t = Tahoe(); return t && (g_glassSet ? g_glass.golde
 // vai de uma borda à outra, sem cantos (como no 10.5)
 static bool Leopard() { bool t = Tahoe(); return !t && (g_glassSet ? g_glass.leopard : g_fileLeopard); }
 static bool GoldenIcon(const std::wstring& l) {
-    for (const wchar_t* k : { L"Ajustes", L"Settings", L"System Settings", L"Preferências", L"Preferences", L"Sobre Este", L"About This", L"App Store", L"Microsoft Store" })  // macOS 27: o menu da Apple tem símbolo nestes if (l.rfind(k, 0) == 0) return true;
+    for (const wchar_t* k : { L"Ajustes", L"Settings", L"System Settings", L"Preferências", L"Preferences", L"Sobre Este", L"About This", L"App Store", L"Microsoft Store" })
+        if (l.rfind(k, 0) == 0) return true;
     return false;
 }
 
