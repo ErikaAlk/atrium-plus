@@ -4,6 +4,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "selection_paths.h"
 
 namespace {
 namespace fs = std::filesystem;
@@ -106,6 +107,10 @@ INT_PTR CALLBACK Dialog(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
 }
 
 std::vector<std::pair<std::wstring, std::wstring>> BatchRename(HWND owner, const std::vector<std::wstring>& paths) {
+    if (!finder_selection::CanRenameTogether(paths)) {
+        MessageBoxW(owner, L"所选项目包含重复路径，或同时选择了文件夹和其中的项目。请分开重命名。", L"批量重命名", MB_ICONWARNING);
+        return {};
+    }
     std::vector<Rename> rows;
     for (const auto& path : paths) rows.push_back({path, {}});
     DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(201), owner, Dialog,

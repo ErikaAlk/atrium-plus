@@ -237,12 +237,12 @@ static bool g_caretOn = true;
 enum class Drag { None, Pending, Band };
 static Drag g_drag = Drag::None;
 static POINT g_dragStartPx;
-static int g_pressItem = -1;
+static std::wstring g_pressPath;
 static bool g_pressWasSelected;
 static bool g_pressWasOnly;       // o item clicado já era o único selecionado (dois cliques lentos = renomear)
-static int g_slowRenameIdx = -1;
+static std::wstring g_slowRenamePath;
 static D2D1_POINT_2F g_bandStart, g_bandEnd;  // em coordenadas do documento (y + rolagem)
-static std::vector<bool> g_bandBase;
+static std::unordered_set<std::wstring> g_bandBase;
 static UINT g_bandMods;
 static bool g_ownDrag;
 
@@ -1821,6 +1821,7 @@ static void AttachDragImage(IDataObject* d, const std::wstring& path, int count)
 }
 
 static void StartDragOut() {
+    if (finder_selection::IndexOf(g_items, g_pressPath, &Entry::path) < 0) return;
     auto paths = SelectedPaths();
     if (paths.empty()) return;
     IDataObject* d = nullptr;
@@ -4605,7 +4606,7 @@ static void UpdateBand(D2D1_POINT_2F viewPt) {
         auto ir = Inflate(IconDoc(i), 2), lr = LabelDoc(i);
         auto hit = [&](D2D1_RECT_F r) { return r.left < b.right && r.right > b.left && r.top < b.bottom && r.bottom > b.top; };
         bool h = g_view == View::List ? hit(CellDoc(i)) : (hit(ir) || hit(lr));  // lista: a linha inteira conta
-        bool base = i < (int)g_bandBase.size() && g_bandBase[i];
+        bool base = g_bandMods && g_bandBase.contains(g_items[i].path);
         g_items[i].sel = (g_bandMods & MK_CONTROL) ? (base != h) : (g_bandMods & MK_SHIFT) ? (base || h) : h;
     }
     Invalidate();
@@ -4802,15 +4803,12 @@ static const UINT WM_APP_ZIPDONE = WM_APP + 30;
 static std::map<UINT_PTR, std::jthread> g_archiveTasks;
 static void CompressItems(const std::vector<std::wstring>& paths) {
     if (paths.empty()) return;
-    std::wstring folder = Parent(paths[0]);
-    std::wstring base = paths.size() == 1 ? paths[0].substr(paths[0].find_last_of(L'\\') + 1) : Tr(L"Arquivo");
-    if (folder.empty() || base.empty()) { Flash(Tr(L"Não foi possível comprimir")); return; }
     static UINT_PTR sequence;
     const auto task = ++sequence;
     Flash(Tr(L"Comprimindo…"));
     HWND wnd = g_hwnd;
-    g_archiveTasks.try_emplace(task, [task, paths, target = Join(folder, base), wnd] {
-        auto* zip = new std::wstring(finder_archive::Compress(paths, target));
+    g_archiveTasks.try_emplace(task, [task, paths, name = Tr(L"Arquivo"), wnd](std::stop_token stop) {
+        auto* zip = new std::wstring(finder_archive::Compress(paths, name, stop));
         if (!PostMessageW(wnd, WM_APP_ZIPDONE, task, (LPARAM)zip)) delete zip;
     });
 }
@@ -6118,6 +6116,7 @@ static bool HandleKey(UINT vk) {
     if (ctrl && shift && vk == 'G') { GoOpen(true); return true; }
     if (g_pick.on && !g_searchFocus && vk == VK_RETURN) { PickerAccept(-1); return true; }
     if (g_pick.on && !g_searchFocus && vk == VK_ESCAPE && !g_ql && !g_viewOpts) { PickerCancel(); return true; }
+    if (vk == VK_F5) { Reload(); return true; }
     if (g_searchFocus) {
         if (vk == VK_ESCAPE) { if (!g_search.text.empty()) { g_search.SetText(L"", false); OnSearchChanged(); } else FocusSearch(false); Invalidate(); return true; }
         if (vk == VK_RETURN) RunSearch();  // Enter busca na hora
@@ -6194,7 +6193,6 @@ static bool HandleKey(UINT vk) {
     if (vk == VK_F2 && SelCount() > 1 && g_tagView < 0 && !g_searching) { RenameSelection(SelectedPaths()); return true; }
     if (vk == VK_RETURN || vk == VK_F2) { StartRename(SingleSelected()); return true; }
     if (vk == VK_SPACE && !ctrl && !alt) { QlToggle(); return true; }
-    if (vk == VK_F5) { Reload(); return true; }
     if (vk == VK_ESCAPE) { ClearSel(); g_focus = -1; Invalidate(); return true; }
     switch (vk) {
     case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: case VK_HOME: case VK_END: case VK_PRIOR: case VK_NEXT:
@@ -6615,7 +6613,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
         }
         int i = HitItem(p);
-        if (i >= 0 && doubleClick) {
+        if (i >= 0 && doubleClick && g_items[i].path == g_pressPath) {
             g_drag = Drag::None;
             if (GetCapture() == h) ReleaseCapture();
             if ((w & MK_CONTROL) && g_items[i].dir) NewTab(g_items[i].path);
@@ -6629,6 +6627,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         KillTimer(h, T_SLOWRENAME);
+        g_pressPath.clear();
         if (i >= 0) {
             g_pressWasSelected = g_items[i].sel;
             g_pressWasOnly = g_items[i].sel && SelCount() == 1;
@@ -6636,13 +6635,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if ((w & MK_SHIFT) && g_anchor >= 0) { SelectRange(g_anchor, i); g_focus = i; }
             else if (!g_items[i].sel) SelectOnly(i);
             else g_focus = i;
-            g_pressItem = i;
+            g_pressPath = g_items[i].path;
             g_drag = Drag::Pending;
         } else {
             g_bandMods = (UINT)w & (MK_CONTROL | MK_SHIFT);
             if (!g_bandMods) ClearSel();
             g_bandBase.clear();
-            for (auto& e : g_items) g_bandBase.push_back(e.sel);
+            if (g_bandMods)
+                for (auto& e : g_items) if (e.sel) g_bandBase.insert(e.path);
             auto c = ContentRect();
             g_bandStart = g_bandEnd = { p.x, p.y - c.top + g_scroll };
             g_drag = Drag::Band;
@@ -6701,15 +6701,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (HitTool(p) == k) ToolClick(k);
             return 0;
         }
-        // clique simples num item já selecionado (sem arrastar) deixa só ele selecionado
-        if (g_drag == Drag::Pending && g_pressWasSelected && !(w & (MK_CONTROL | MK_SHIFT))) SelectOnly(g_pressItem);
-        // clique no nome de um item que já era o único selecionado: renomeia depois de uma pausa (um
-        // segundo clique logo em seguida é duplo clique e abre o item), como no Finder
-        if (g_drag == Drag::Pending && g_pressWasOnly && !(w & (MK_CONTROL | MK_SHIFT)) && g_pressItem >= 0 && g_pressItem < (int)g_items.size() &&
-            In(ToView(LabelDoc(g_pressItem)), p)) {
-            g_slowRenameIdx = g_pressItem;
-            SetTimer(h, T_SLOWRENAME, GetDoubleClickTime() + 150, nullptr);
+        // 搜索批次可能已经重新排序，按下和松开之间始终使用同一路径。
+        if (g_drag == Drag::Pending && g_pressWasSelected && !(w & (MK_CONTROL | MK_SHIFT))) {
+            int index = finder_selection::IndexOf(g_items, g_pressPath, &Entry::path);
+            if (index >= 0) {
+                SelectOnly(index);
+                if (g_pressWasOnly && In(ToView(LabelDoc(index)), p)) {
+                    g_slowRenamePath = g_pressPath;
+                    SetTimer(h, T_SLOWRENAME, GetDoubleClickTime() + 150, nullptr);
+                }
+            }
         }
+        g_bandBase.clear();
         g_drag = Drag::None;
         KillTimer(h, T_AUTOSCROLL);
         if (GetCapture() == h) ReleaseCapture();
@@ -6717,8 +6720,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_CAPTURECHANGED:
-        if (g_drag == Drag::Band) {
+        if (g_drag != Drag::None) {
             g_drag = Drag::None;
+            g_bandBase.clear();
             KillTimer(h, T_AUTOSCROLL);
             Invalidate();
         }
@@ -6788,13 +6792,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case T_TAHOE:  // Tema mudou nos Ajustes do Sistema: troca Sequoia/Tahoe sem reabrir
             if (tahoe::Reload()) { g_tahoe = tahoe::On(); g_dark = IsDarkMode(); ApplyWindowTheme(); shadow::Update(); Invalidate(); }
             return 0;
-        case T_SLOWRENAME:
+        case T_SLOWRENAME: {
             KillTimer(h, T_SLOWRENAME);
-            if (g_slowRenameIdx >= 0 && g_slowRenameIdx < (int)g_items.size() && g_items[g_slowRenameIdx].sel && SelCount() == 1 && g_renameIdx < 0 &&
+            int index = finder_selection::IndexOf(g_items, g_slowRenamePath, &Entry::path);
+            g_slowRenamePath.clear();
+            if (index >= 0 && g_items[index].sel && SelCount() == 1 && g_renameIdx < 0 &&
                 GetCapture() != h && GetForegroundWindow() == h)
-                StartRename(g_slowRenameIdx);
-            g_slowRenameIdx = -1;
+                StartRename(index);
             return 0;
+        }
         case T_SCROLL: KillTimer(h, T_SCROLL); break;  // não usado mais (a rolagem anda pelo WM_PAINT: StepScroll)
         case T_SCROLLBAR:
             if (GetTickCount() - g_scrollShownAt > 1250) KillTimer(h, T_SCROLLBAR);
@@ -7321,14 +7327,13 @@ static bool ResolveStart(Launch& L) {
         // (mesmo nome; "nome 2" se já existir) e abre ela. Outros (.cab, .iso...): o Explorador sabe abrir.
         std::wstring low = start; for (auto& c : low) c = towlower(c);
         if (low.size() > 4 && !low.compare(low.size() - 4, 4, L".zip")) {
-            auto dest = finder_archive::CreateDestination(start.substr(0, start.size() - 4));
-            if (!dest.empty() && finder_archive::RunTar(L"-xf \"" + start + L"\" -C \"" + dest + L"\"")) {
+            auto dest = finder_archive::Extract(start);
+            if (!dest.empty()) {
                 start = dest;
                 at = FILE_ATTRIBUTE_DIRECTORY;
             }
-            else {  // não deu (zip com senha, formato estranho): o Explorador abre
-                if (!dest.empty()) RemoveDirectoryW(dest.c_str());
-                ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + start + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+            else {
+                MessageBoxW(nullptr, L"解压失败。请检查压缩包是否损坏、是否需要密码，以及目标文件夹的权限和可用空间。", L"访达", MB_ICONERROR);
                 return false;
             }
         } else {

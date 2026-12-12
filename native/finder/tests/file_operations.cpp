@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <random>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wincodec.h>
@@ -48,12 +49,22 @@ static bool CheckCache() {
         ID2D1Bitmap* bitmap = nullptr;
         if (FAILED(target->CreateBitmap({1024, 1024}, nullptr, 0, format, &bitmap))) return false;
         images.Put(std::to_wstring(index), bitmap, 1);
-        if (!images.Get(L"0")) return false;
+        if (!index && !images.Get(L"0")) return false;
     }
     images.EndFrame();
-    if (images.Get(L"1") || images.Get(L"2") || !images.Get(L"3") || !images.Get(L"25")) return false;
+    // 首张位图在队尾，且本帧已使用。保留它和最新的 23 张，合计 96 MiB。
+    for (int i = 0; i < 26; ++i)
+        if ((images.Get(std::to_wstring(i)) != nullptr) != (i != 1 && i != 2)) return false;
+    if (images.Get(L"新图")) return false;
+    ID2D1Bitmap* fresh = nullptr;
+    if (FAILED(target->CreateBitmap({1024, 1024}, nullptr, 0, format, &fresh))) return false;
+    images.Put(L"新图", fresh, 1);
+    images.BeginFrame();
+    if (!images.Get(L"新图")) return false;
+    images.EndFrame();
+    if (images.Get(L"0")) return false;
     images.RemoveIf([](const auto& key) { return key == L"3"; });
-    return !images.Get(L"3") && images.Get(L"0");
+    return !images.Get(L"3") && images.Get(L"新图");
 }
 
 static std::string Read(const fs::path& path) {
@@ -61,12 +72,56 @@ static std::string Read(const fs::path& path) {
     return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
 }
 
-static int CheckFiles() {
+static bool CheckDamagedArchive(const fs::path& root, const fs::path& first) {
+    auto large = root / L"截断内容.bin";
+    std::mt19937 bytes(1729);
+    {
+        std::ofstream stream(large, std::ios::binary);
+        for (int i = 0; i < 65536; ++i) stream.put(static_cast<char>(bytes()));
+    }
+    auto archive = finder_archive::Compress({first.native(), large.native()}, (root / L"中断").native());
+    if (archive.empty()) return false;
+    fs::resize_file(archive, fs::file_size(archive) / 2);
+    auto prior = root / L"中断";
+    if (!fs::create_directory(prior)) return false;
+    std::ofstream(prior / L"保留.txt") << "original";
+    auto direct = root / L"直接解压";
+    if (!fs::create_directory(direct)) return false;
+    if (finder_archive::RunTar(L"-xf \"" + archive + L"\" -C \"" + direct.native() + L"\"") ||
+        Read(direct / first.filename()) != "first") return false;
+    if (!finder_archive::Extract(archive).empty() || fs::exists(root / L"中断 2") ||
+        Read(prior / L"保留.txt") != "original") return false;
+    for (const auto& entry : fs::directory_iterator(root))
+        if (entry.path().filename().native().starts_with(L".Atrium-")) return false;
+    fs::remove_all(direct);
+    return fs::remove(prior / L"保留.txt") && fs::remove(prior) && fs::remove(large) && fs::remove(archive);
+}
+
+static bool CheckOtherVolume(const fs::path& root, const fs::path& other) {
+    if (other.root_name() == root.root_name() || !fs::is_regular_file(other)) return false;
+    auto local = root / other.filename();
+    if (!fs::copy_file(other, local)) return false;
+    const auto content = Read(local);
+    const auto plain = root / L"来源 1";
+    std::ofstream(plain) << "unique";
+    auto zip = finder_archive::Compress({other.native(), local.native(), plain.native()}, (root / L"跨盘").native());
+    if (zip.empty() || content.empty()) return false;
+    const fs::path dest = finder_archive::Extract(zip);
+    if (dest.empty()) return false;
+    for (auto label : {L"来源 2", L"来源 3"}) {
+        auto file = dest / label / other.filename();
+        if (Read(file) != content || !fs::remove(file) || !fs::remove(file.parent_path())) return false;
+    }
+    if (Read(dest / plain.filename()) != "unique" || !fs::remove(dest / plain.filename())) return false;
+    return fs::remove(dest) && fs::remove(zip) && fs::remove(local) && fs::remove(plain);
+}
+
+static int CheckFiles(const fs::path& other) {
     const auto root = fs::current_path() / (L"finder-test-" + std::to_wstring(GetTickCount64()));
     if (!fs::create_directory(root)) return 2;
     const auto base = (root / L"压缩测试").wstring();
     for (unsigned i = 1; i <= 100; ++i)
-        if (finder_archive::CreateDestination(base) != finder_archive::Numbered(base, i)) return 3;
+        if (!fs::create_directory(finder_archive::Numbered(base, i))) return 3;
     auto first = root / L"压缩测试" / L"文件.txt";
     auto second = root / L"压缩测试 2" / L"文件.txt";
     auto third = second.parent_path() / L"-第二项.txt";
@@ -76,19 +131,46 @@ static int CheckFiles() {
     if (!CheckSelection({first.wstring(), second.wstring()}) || !CheckSelection({second.wstring(), third.wstring()})) return 4;
 
     std::ofstream(root / L"压缩测试.zip") << "existing";
-    std::vector<std::wstring> paths{first.wstring(), third.wstring()};
-    auto future = std::async(std::launch::async, finder_archive::Compress, paths, base);
+    std::vector<std::wstring> paths{first.wstring(), second.wstring(), third.wstring()};
+    std::vector<std::wstring> results;
+    search::Walk(L"文件", root.native(), 50, [&](const auto& hit) { results.push_back(hit); return true; }, [] { return false; });
+    if (results.size() != 2) return 20;
+    const auto pressed = results.front();
+    std::ranges::reverse(results);
+    if (finder_selection::IndexOf(results, pressed) != 1) return 21;
+    results.pop_back();
+    if (finder_selection::IndexOf(results, pressed) != -1) return 22;
+    auto future = std::async(std::launch::async, [&] { return finder_archive::Compress(paths, base); });
     const auto zip2 = finder_archive::Compress(paths, base);
     const auto zip1 = future.get();
     if (zip1.empty() || zip2.empty() || zip1 == zip2 || Read(root / L"压缩测试.zip") != "existing") return 5;
-    auto dest = root / L"压缩测试 100";
-    if (!finder_archive::RunTar(L"-xf \"" + zip1 + L"\" -C \"" + dest.wstring() + L"\"")) return 6;
-    if (Read(dest / first.filename()) != "first" || Read(dest / third.filename()) != "third") return 7;
+    auto dest = fs::path(finder_archive::Extract(zip1));
+    if (dest != fs::path(zip1).replace_extension().wstring() + L" 2") return 6;
+    const auto out1 = dest / first.lexically_relative(root);
+    const auto out2 = dest / second.lexically_relative(root);
+    const auto out3 = dest / third.lexically_relative(root);
+    if (Read(out1) != "first" || Read(out2) != "second" || Read(out3) != "third") return 7;
     if (!finder_archive::Compress({(root / L"missing.txt").wstring()}, base).empty()) return 8;
+    const auto parent = first.parent_path().native();
+    if (finder_selection::CanRenameTogether({parent, first.native()}) ||
+        finder_selection::CanRenameTogether({first.native(), parent}) ||
+        !finder_selection::CanRenameTogether(paths)) return 14;
+    const auto nested = finder_archive::Compress({first.native(), parent, first.native()}, L"归档");
+    if (nested != base + L" 4.zip") return 15;
+    auto unpack = std::async(std::launch::async, [&] { return finder_archive::Extract(nested); });
+    const fs::path a = finder_archive::Extract(nested);
+    const fs::path b = unpack.get();
+    if (a.empty() || b.empty() || a == b) return 16;
+    for (const auto& folder : {a, b}) {
+        auto file = folder / first.lexically_relative(root);
+        if (Read(file) != "first" || !fs::remove(file) || !fs::remove(file.parent_path()) || !fs::remove(folder)) return 17;
+    }
+    if (!fs::remove(nested) || !CheckDamagedArchive(root, first)) return 18;
+    if (!other.empty() && !CheckOtherVolume(root, other)) return 19;
     int ticks = 0;
     int hits = search::Walk(L"not-present", root.wstring(), 50, [](const auto&) { return true; }, [&] { return ++ticks >= 7; });
     if (hits != 0 || ticks != 7) return 9;
-    for (const auto& path : {first, second, third, dest / first.filename(), dest / third.filename(),
+    for (const auto& path : {first, second, third, out1, out2, out3, out1.parent_path(), out2.parent_path(), dest,
                              root / L"压缩测试.zip", root / L"压缩测试 2.zip", root / L"压缩测试 3.zip"})
         if (!fs::remove(path)) return 10;
     for (unsigned i = 1; i <= 100; ++i)
@@ -97,9 +179,9 @@ static int CheckFiles() {
     return 0;
 }
 
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
     if (FAILED(OleInitialize(nullptr))) return 1;
-    int result = CheckFiles();
+    int result = CheckFiles(argc > 1 ? argv[1] : L"");
     if (result == 0 && !CheckCache()) result = 13;
     OleUninitialize();
     std::printf("Finder check: %d\n", result);
