@@ -20,13 +20,25 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace atrium {
 
 struct WidgetStackPlan;
+
+// 整份布局通过检查后才可编辑。无法读取时返回 nullopt，避免后续保存覆盖原文件。
+struct WidgetPlacement {
+    WidgetKind kind;
+    WidgetSize size;
+    int col, row;
+    WidgetContent content;
+};
+
+std::optional<std::vector<WidgetPlacement>> ReadWidgetLayout(const std::wstring& path);
 
 // The monitor and its DPI are sampled together, once per layout or gesture step.
 struct WidgetGrid {
@@ -80,10 +92,22 @@ public:
 
     void SetEnabled(bool on);
     void SetStatus(const SystemStatus& status);
-    void SetOnRight(bool onRight);
-    void SetBarEdge(BarEdge edge);
+    void SetOnRight(bool onRight)
+    {
+        if (std::exchange(onRight_, onRight) != onRight)
+            PlaceAll(true);
+    }
+    void SetBarEdge(BarEdge edge)
+    {
+        if (std::exchange(barEdge_, edge) != edge)
+            PlaceAll(true);
+    }
     // The bar's monitor: the widgets live in its work area, where its capture gives them glass.
-    void SetMonitor(HMONITOR monitor, bool refresh = false);
+    void SetMonitor(HMONITOR monitor, bool refresh = false)
+    {
+        if (std::exchange(monitor_, monitor) != monitor || refresh)
+            PlaceAll(false);
+    }
     void SetMaterial(WidgetMaterial material);
     // A language change: the weather's labels are fetched, so fetch them again and repaint.
     void ReloadLanguage();
@@ -98,17 +122,33 @@ public:
     GlassMenu* menu = nullptr;           // a widget's menu (main's)
 
 private:
-    struct Widget;
+    struct Widget : WidgetPlacement {
+        int downCol = 0;
+        std::unique_ptr<Surface> surface;
+        bool down = false, dragging = false;
+        bool hover = false, tracking = false;
+        bool resizing = false, growLeft = false;
+        WidgetSize downSize = WidgetSize::Small;
+        POINT downAt{};
+        RECT downRect{}, glideFrom{}, glideTo{};
+        double glideMs = 0;
+        std::vector<WidgetHit> hits;
+        ULONGLONG photoAt = 0;
+        unsigned photoGen = 0;
+    };
     static void CALLBACK OnWinEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
     static LRESULT CALLBACK HostProc(HWND, UINT, WPARAM, LPARAM);
     void Build(const WidgetGrid& grid);
     void UpdateSources();
     void Clear();
-    void Load();
+    bool Load();
     void Save() const;
     void SaveSoon(); // while typing
-    Widget& Create(WidgetKind kind, WidgetSize size, int col, int row);
-    bool Has(const Widget* w) const;
+    void Create(WidgetPlacement item) { widgets_.push_back(std::make_unique<Widget>(Widget{std::move(item)})); }
+    bool Has(const Widget* w) const
+    {
+        return std::ranges::any_of(widgets_, [&](const auto& p) { return p.get() == w; });
+    }
     void Remove(Widget& w);
     void RemoveNow(Widget& w);
     void Resize(Widget& w, WidgetSize size);
@@ -169,13 +209,14 @@ private:
     HWND host_ = nullptr; // timers, the menu's owner
     HWINEVENTHOOK hook_ = nullptr, minHook_ = nullptr, showHook_ = nullptr, uncloakHook_ = nullptr;
     bool enabled_ = false;
+    bool layoutLoaded_ = false;
     bool onRight_ = false;
     BarEdge barEdge_ = BarEdge::Bottom;
     HMONITOR monitor_ = nullptr;
     std::vector<std::unique_ptr<Widget>> widgets_;
-    // Saved widgets this screen has no room for (JSON): kept in the layout
+    // Saved widgets this screen has no room for: kept in the layout
     // file, with their notes, until a larger screen shows them again.
-    std::vector<std::wstring> unplaced_;
+    std::vector<WidgetPlacement> unplaced_;
     WidgetWorld world_;
     WidgetMaterial material_ = WidgetMaterial::Glass;
     std::unique_ptr<WeatherSource> weather_;

@@ -1,6 +1,9 @@
 #include "bar_edge.h"
 #include "bar_stacking.h"
+#include "settings.h"
 #include "ui/desktop_widgets.h"
+
+#include <winrt/base.h>
 
 #include <iostream>
 #include <stdexcept>
@@ -46,6 +49,51 @@ void CheckWidgetGrid()
                             Require(std::lround(cell.x) == col && std::lround(cell.y) == row, "a drop on the same cell preserves its location");
                         }
             }
+}
+
+void CheckWidgetFiles()
+{
+    const std::wstring path = L"bar_edge_widgets_" + std::to_wstring(GetCurrentProcessId()) + L".json";
+    Require(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND, "test file already exists");
+    const auto defaults = ReadWidgetLayout(path);
+    Require(defaults && defaults->size() == 4, "a missing file creates the initial layout");
+    Require(WriteTextFile(path, LR"({"widgets":[]})"), "could not write empty list");
+    const auto empty = ReadWidgetLayout(path);
+    Require(empty && empty->empty(), "an empty list stays empty");
+    const std::wstring invalid[] = {
+        L"",
+        L"{",
+        L"{}",
+        LR"({"widgets":{}})",
+        LR"({"widgets":[null]})",
+        LR"({"widgets":[{"kind":"notes","text":"保留"},{"kind":"unknown"}]})",
+        LR"({"widgets":[{"kind":"notes","col":2147483648}]})",
+        LR"({"widgets":[{"kind":"notes","row":1e100}]})",
+        LR"({"widgets":[{"kind":"notes","row":1.5}]})",
+        LR"({"widgets":[{"kind":"notes","col":-1}]})",
+        LR"({"widgets":[{"kind":"battery","size":"large"}]})",
+        LR"({"widgets":[{"kind":"clock","cities":[3]}]})",
+        LR"({"widgets":[{"kind":"notes","text":42}]})",
+        LR"({"widgets":[{"kind":"reminders","items":[{"text":"保留"},null]}]})",
+        LR"({"widgets":[{"kind":"reminders","items":[{"text":"保留","done":1}]}]})",
+        LR"({"widgets":[{"kind":"notes","text":")" + std::wstring(8193, L'字') + LR"("}]})",
+        LR"({"widgets":[{"kind":"reminders","items":[{"text":")" + std::wstring(513, L'字') + LR"("}]}]})",
+    };
+    for (const auto& text : invalid) {
+        Require(WriteTextFile(path, text), "could not write the widget input");
+        Require(!ReadWidgetLayout(path) && ReadTextFile(path) == text, "reject malformed layouts without changing the original");
+    }
+    Require(WriteTextFile(path, LR"({"widgets":[{"kind":"notes","text":"便签","col":2147483647},{"kind":"reminders","items":[{"text":"提醒","done":true}]}]})"),
+            "could not write the valid layout");
+    {
+        winrt::file_handle hold(CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        Require(hold && !ReadWidgetLayout(path), "an unreadable file must not become a first run");
+    }
+    auto saved = ReadWidgetLayout(path);
+    Require(saved && saved->size() == 2 && saved->front().col == INT_MAX && saved->front().content.text == L"便签", "preserve out-of-view notes");
+    const auto& items = saved->back().content.items;
+    Require(items.size() == 1 && items.front().text == L"提醒" && items.front().done, "preserve reminder text and state");
+    Require(DeleteFileW(path.c_str()) != FALSE, "could not remove the widget test input");
 }
 
 void CheckRoundTrip()
@@ -174,6 +222,9 @@ int main()
     try {
         CheckPlacement();
         CheckWidgetGrid();
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        CheckWidgetFiles();
+        winrt::uninit_apartment();
         CheckRoundTrip();
         CheckAxes();
         CheckEdgeOf();

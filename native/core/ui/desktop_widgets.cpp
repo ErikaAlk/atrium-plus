@@ -43,6 +43,7 @@ constexpr UINT WM_WIDGET_RESTACK = WM_APP + 2;   // a burst of window events, on
 constexpr UINT WM_WIDGET_PHOTO = WM_APP + 3;     // lParam PhotoRead*: a photo was read
 constexpr UINT WM_WIDGET_WEATHER = WM_APP + 4;   // a new forecast (WeatherSource::Latest)
 constexpr UINT WM_WIDGET_BLUETOOTH = WM_APP + 5; // the Bluetooth batteries changed (BluetoothBatteries::Latest)
+constexpr UINT WM_WIDGET_INVALID_LAYOUT = WM_APP + 6;
 
 DesktopWidgets* g_widgets = nullptr; // the WinEvent hook's way back
 
@@ -189,26 +190,6 @@ struct PhotoRead {
 
 } // namespace
 
-struct DesktopWidgets::Widget {
-    WidgetKind kind = WidgetKind::Clock;
-    WidgetSize size = WidgetSize::Small;
-    int col = 0, row = 0, downCol = 0;
-    std::unique_ptr<Surface> surface;
-    bool down = false, dragging = false;
-    bool hover = false;    // the mouse is over it: the resize grip shows
-    bool tracking = false; // TrackMouseEvent asked for its WM_MOUSELEAVE
-    bool resizing = false; // dragged by the grip
-    bool growLeft = false; // the selected grip is at the bottom left
-    WidgetSize downSize = WidgetSize::Small;
-    POINT downAt{};
-    RECT downRect{}, glideFrom{}, glideTo{};
-    double glideMs = 0;
-    WidgetContent content;
-    std::vector<WidgetHit> hits; // of the last paint
-    ULONGLONG photoAt = 0;       // when the photo was last changed
-    unsigned photoGen = 0;       // the photo being read
-};
-
 DesktopWidgets::DesktopWidgets(HINSTANCE instance)
     : instance_(instance),
       host_([instance] {
@@ -274,7 +255,11 @@ void DesktopWidgets::SetEnabled(bool on)
         return;
     enabled_ = on;
     if (on) {
-        Load();
+        if (!Load()) {
+            Log(L"widgets: cannot read layout, original file kept: %s", LayoutPath().c_str());
+            PostMessageW(host_, WM_WIDGET_INVALID_LAYOUT, 0, 0);
+            return;
+        }
         const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         hook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnWinEvent, 0, 0, flags);
         minHook_ = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, OnWinEvent, 0, 0, flags);
@@ -294,17 +279,10 @@ void DesktopWidgets::SetEnabled(bool on)
         if (KillTimer(host_, kSaveTimer))
             Save(); // typing not saved yet
         Clear();
+        layoutLoaded_ = false;
         UpdateSources();
         Log(L"widgets: off");
     }
-}
-
-void DesktopWidgets::SetMonitor(HMONITOR monitor, bool refresh)
-{
-    if (monitor == monitor_ && !refresh)
-        return;
-    monitor_ = monitor;
-    PlaceAll(false);
 }
 
 void DesktopWidgets::OnShellRestart()
@@ -324,22 +302,6 @@ void DesktopWidgets::SetStatus(const SystemStatus& status)
         for (auto& widget : widgets_)
             if (widget->kind == WidgetKind::Battery && widget->surface)
                 widget->surface->Invalidate();
-}
-
-void DesktopWidgets::SetOnRight(bool onRight)
-{
-    if (onRight == onRight_)
-        return;
-    onRight_ = onRight;
-    PlaceAll(true);
-}
-
-void DesktopWidgets::SetBarEdge(BarEdge edge)
-{
-    if (edge == barEdge_)
-        return;
-    barEdge_ = edge;
-    PlaceAll(true);
 }
 
 WidgetGrid DesktopWidgets::Grid() const
@@ -366,7 +328,7 @@ void DesktopWidgets::PlaceAll(bool glide)
 
 bool DesktopWidgets::Fits(const WidgetGrid& grid, int col, int row, WidgetSize size, const Widget* except) const
 {
-    if (col < 0 || row < 0 || col + WidgetCols(size) > grid.cols || row + WidgetRows(size) > grid.rows)
+    if (col < 0 || row < 0 || col > grid.cols - WidgetCols(size) || row > grid.rows - WidgetRows(size))
         return false;
     return std::ranges::none_of(widgets_, [&](const auto& w) {
         return w.get() != except && col < w->col + WidgetCols(w->size) && w->col < col + WidgetCols(size) && row < w->row + WidgetRows(w->size) &&
@@ -391,68 +353,110 @@ bool DesktopWidgets::FreeCellNear(const WidgetGrid& grid, float col, float row, 
     return best < 1e9f;
 }
 
-void DesktopWidgets::Load()
+static bool ReadReminders(const json::JsonArray& items, WidgetContent& content)
 {
-    const auto grid = Grid();
-    widgets_.clear();
-    unplaced_.clear();
-    std::wstring text = ReadTextFile(LayoutPath());
-    bool read = false;
-    auto add = [&](WidgetKind k, WidgetSize s, int c, int r, const WidgetContent& content) {
-        if (!WidgetSupports(k, s))
-            s = WidgetSize::Small;
-        if (!Fits(grid, c, r, s, nullptr) && !FreeCellNear(grid, float(c), float(r), s, nullptr, c, r))
-            return false; // no room left on this screen
-        Create(k, s, c, r).content = content;
-        return true;
-    };
-    if (!text.empty()) {
-        json::JsonObject o{nullptr};
-        if (json::JsonObject::TryParse(text, o) && o.HasKey(L"widgets")) {
-            read = true;
-            for (const auto& v : o.GetNamedArray(L"widgets")) {
-                if (v.ValueType() != json::JsonValueType::Object)
-                    continue;
-                json::JsonObject e = v.GetObject();
-                WidgetKind k;
-                if (!ParseKind(std::wstring(e.GetNamedString(L"kind", L"")), k))
-                    continue;
-                WidgetContent content;
-                content.text = ClampText(std::wstring(e.GetNamedString(L"text", L"")), kMaxNoteText);
-                content.folder = e.GetNamedString(L"folder", L"");
-                if (e.HasKey(L"cities") && e.GetNamedValue(L"cities").ValueType() == json::JsonValueType::Array)
-                    for (const auto& cv : e.GetNamedArray(L"cities"))
-                        if (cv.ValueType() == json::JsonValueType::String)
-                            content.cities.emplace_back(CanonicalCity(std::wstring(cv.GetString())));
-                if (e.HasKey(L"items") && e.GetNamedValue(L"items").ValueType() == json::JsonValueType::Array)
-                    for (const auto& iv : e.GetNamedArray(L"items")) {
-                        if (iv.ValueType() != json::JsonValueType::Object)
-                            continue;
-                        json::JsonObject io = iv.GetObject();
-                        content.items.push_back(
-                            {ClampText(std::wstring(io.GetNamedString(L"text", L"")), kMaxReminderText), io.GetNamedBoolean(L"done", false)});
-                    }
-                if (!add(k, ParseSize(std::wstring(e.GetNamedString(L"size", L"small"))), int(e.GetNamedNumber(L"col", 0)), int(e.GetNamedNumber(L"row", 0)),
-                         content))
-                    unplaced_.emplace_back(e.Stringify());
+    for (const auto& value : items) {
+        if (value.ValueType() != json::JsonValueType::Object)
+            return false;
+        const auto item = value.GetObject();
+        if (!item.HasKey(L"text") || item.GetNamedValue(L"text").ValueType() != json::JsonValueType::String)
+            return false;
+        const auto text = item.GetNamedString(L"text");
+        const bool hasDone = item.HasKey(L"done");
+        if (text.empty() || text.size() > kMaxReminderText || item.Size() != (hasDone ? 2u : 1u) ||
+            (hasDone && item.GetNamedValue(L"done").ValueType() != json::JsonValueType::Boolean))
+            return false;
+        content.items.push_back({std::wstring(text), hasDone && item.GetNamedBoolean(L"done")});
+    }
+    return true;
+}
+
+static bool ReadPlacement(const json::JsonObject& entry, WidgetPlacement& w)
+{
+    using Type = json::JsonValueType;
+    if (!entry.HasKey(L"kind") || entry.GetNamedValue(L"kind").ValueType() != Type::String ||
+        (entry.HasKey(L"size") && entry.GetNamedValue(L"size").ValueType() != Type::String))
+        return false;
+    const std::wstring size(entry.GetNamedString(L"size", L"small"));
+    if (!DesktopWidgets::ParseNames(std::wstring(entry.GetNamedString(L"kind")), size, w.kind, w.size) || size != SizeName(w.size) ||
+        !WidgetSupports(w.kind, w.size))
+        return false;
+    for (const auto& field : entry) {
+        const auto key = field.Key();
+        const auto v = field.Value();
+        if (key == L"kind" || key == L"size")
+            continue;
+        if (key == L"col" || key == L"row") {
+            if (v.ValueType() != Type::Number)
+                return false;
+            const double n = v.GetNumber();
+            if (n < 0 || n > INT_MAX || n != std::trunc(n))
+                return false;
+            (key == L"col" ? w.col : w.row) = int(n);
+        } else if (key == L"text" && w.kind == WidgetKind::Notes && v.ValueType() == Type::String && v.GetString().size() <= kMaxNoteText) {
+            w.content.text = v.GetString();
+        } else if (key == L"folder" && w.kind == WidgetKind::Photos && v.ValueType() == Type::String) {
+            w.content.folder = v.GetString();
+        } else if (key == L"items" && w.kind == WidgetKind::Reminders && v.ValueType() == Type::Array) {
+            if (!ReadReminders(v.GetArray(), w.content))
+                return false;
+        } else if (key == L"cities" && v.ValueType() == Type::Array) {
+            for (const auto& city : v.GetArray()) {
+                if (city.ValueType() != Type::String)
+                    return false;
+                w.content.cities.emplace_back(CanonicalCity(std::wstring(city.GetString())));
             }
         } else {
-            Log(L"widgets: %s is not valid, starting afresh", LayoutPath().c_str());
+            return false;
         }
     }
-    if (!read) { // first run: a column of widgets at the top left, as macOS starts
-        add(WidgetKind::Clock, WidgetSize::Small, 0, 0, {});
-        add(WidgetKind::Battery, WidgetSize::Small, 1, 0, {});
-        add(WidgetKind::Calendar, WidgetSize::Medium, 0, 1, {});
-        add(WidgetKind::Clock, WidgetSize::Medium, 0, 2, {});
+    return true;
+}
+
+std::optional<std::vector<WidgetPlacement>> ReadWidgetLayout(const std::wstring& path)
+{
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND)
+        return std::vector<WidgetPlacement>{{WidgetKind::Clock, WidgetSize::Small, 0, 0},
+                                            {WidgetKind::Battery, WidgetSize::Small, 1, 0},
+                                            {WidgetKind::Calendar, WidgetSize::Medium, 0, 1},
+                                            {WidgetKind::Clock, WidgetSize::Medium, 0, 2}};
+    json::JsonObject root{nullptr};
+    if (!json::JsonObject::TryParse(ReadTextFile(path), root) || root.Size() != 1 || !root.HasKey(L"widgets") ||
+        root.GetNamedValue(L"widgets").ValueType() != json::JsonValueType::Array)
+        return std::nullopt;
+    std::vector<WidgetPlacement> items;
+    for (const auto& value : root.GetNamedArray(L"widgets")) {
+        if (value.ValueType() != json::JsonValueType::Object || !ReadPlacement(value.GetObject(), items.emplace_back()))
+            return std::nullopt;
     }
+    return items;
+}
+
+bool DesktopWidgets::Load()
+{
+    auto layout = ReadWidgetLayout(LayoutPath());
+    if (!layout)
+        return false;
+    const auto grid = Grid();
+    unplaced_.clear();
+    for (auto& item : *layout) {
+        auto& [kind, size, col, row, content] = item;
+        if (Fits(grid, col, row, size, nullptr) || FreeCellNear(grid, float(col), float(row), size, nullptr, col, row))
+            Create(std::move(item));
+        else
+            unplaced_.push_back(std::move(item));
+    }
+    layoutLoaded_ = true;
     Build(grid);
+    return true;
 }
 
 void DesktopWidgets::Save() const
 {
+    if (!layoutLoaded_)
+        return;
     json::JsonArray list;
-    for (const auto& w : widgets_) {
+    auto append = [&](const WidgetPlacement* w) {
         json::JsonObject e;
         e.SetNamedValue(L"kind", json::JsonValue::CreateStringValue(NameOf(w->kind)));
         e.SetNamedValue(L"size", json::JsonValue::CreateStringValue(SizeName(w->size)));
@@ -482,10 +486,11 @@ void DesktopWidgets::Save() const
             e.SetNamedValue(L"cities", cities);
         }
         list.Append(e);
-    }
-    for (const auto& s : unplaced_)
-        if (json::JsonObject e{nullptr}; json::JsonObject::TryParse(s, e))
-            list.Append(e);
+    };
+    for (const auto& w : widgets_)
+        append(w.get());
+    for (const auto& w : unplaced_)
+        append(&w);
     json::JsonObject o;
     o.SetNamedValue(L"widgets", list);
     if (!WriteTextFile(LayoutPath(), std::wstring(o.Stringify())))
@@ -493,19 +498,6 @@ void DesktopWidgets::Save() const
 }
 
 void DesktopWidgets::SaveSoon() { SetTimer(host_, kSaveTimer, kSaveMs, nullptr); }
-
-// ---- windows -----------------------------------------------------------------
-
-DesktopWidgets::Widget& DesktopWidgets::Create(WidgetKind kind, WidgetSize size, int col, int row)
-{
-    widgets_.push_back(std::make_unique<Widget>(Widget{kind, size, col, row}));
-    return *widgets_.back();
-}
-
-bool DesktopWidgets::Has(const Widget* w) const
-{
-    return std::ranges::any_of(widgets_, [&](const auto& p) { return p.get() == w; });
-}
 
 void DesktopWidgets::Build(const WidgetGrid& grid)
 {
@@ -585,6 +577,8 @@ void DesktopWidgets::Glide()
 
 bool DesktopWidgets::Add(WidgetKind kind, WidgetSize size)
 {
+    if (!layoutLoaded_)
+        return false;
     if (!WidgetSupports(kind, size))
         size = WidgetSize::Small;
     int c = 0, r = 0;
@@ -593,9 +587,8 @@ bool DesktopWidgets::Add(WidgetKind kind, WidgetSize size)
         Log(L"widgets: no room for another");
         return false;
     }
-    Create(kind, size, c, r);
-    if (enabled_)
-        Build(grid);
+    Create({kind, size, c, r});
+    Build(grid);
     Save();
     Log(L"widgets: added %s %s at %d,%d", NameOf(kind), SizeName(size), c, r);
     return true;
@@ -787,6 +780,13 @@ LRESULT CALLBACK DesktopWidgets::HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
             if (auto* gone = reinterpret_cast<Widget*>(l); self->Has(gone))
                 self->RemoveNow(*gone);
             return 0;
+        case WM_WIDGET_INVALID_LAYOUT: {
+            const std::wstring text =
+                Tr(L"Could not read the widget layout. The original file was kept. Check the file, then turn Desktop Widgets off and on again.");
+            if (self->enabled_ && !self->layoutLoaded_)
+                MessageBoxW(h, (text + L"\n\n" + LayoutPath()).c_str(), L"Atrium Plus", MB_ICONWARNING);
+            return 0;
+        }
         case WM_WIDGET_PHOTO: {
             auto read = TakePosted<PhotoRead>(l);
             auto* wd = static_cast<Widget*>(read->widget);

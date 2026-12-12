@@ -229,6 +229,49 @@ bool IsRpcError(HRESULT hr)
            hr == HRESULT_FROM_WIN32(RPC_S_CALL_FAILED_DNE) || hr == HRESULT_FROM_WIN32(RPC_S_SERVER_TOO_BUSY);
 }
 
+// 回调只标记新曲目。每轮失败的重试由读取线程独立安排，暂停时也能按时唤醒。
+struct MediaReadRetry {
+    unsigned attempts = 0;
+    ULONGLONG due = 0;
+
+    constexpr bool Begin(bool changed, ULONGLONG now)
+    {
+        if (changed)
+            attempts = 0;
+        else if (!due || now < due)
+            return false;
+        due = 0;
+        return true;
+    }
+    constexpr void Failed(ULONGLONG now)
+    {
+        if (attempts < 3)
+            due = now + (500ULL << attempts++);
+    }
+    static constexpr DWORD Wait(DWORD interval, ULONGLONG deadline, ULONGLONG now)
+    {
+        if (!deadline)
+            return interval;
+        return now >= deadline ? 0 : std::min(interval, DWORD(deadline - now));
+    }
+};
+
+static_assert(MediaReadRetry::Wait(INFINITE, 600, 100) == 500 && MediaReadRetry::Wait(INFINITE, 600, 601) == 0);
+static_assert(MediaReadRetry::Wait(INFINITE, 0, 100) == INFINITE && MediaReadRetry::Wait(kSampleIntervalMs, 600, 100) == kSampleIntervalMs);
+static_assert([] {
+    MediaReadRetry retry;
+    for (ULONGLONG delay : {500ULL, 1000ULL, 2000ULL}) {
+        retry.Failed(100);
+        if (retry.Begin(false, 99 + delay) || !retry.Begin(false, 100 + delay))
+            return false;
+    }
+    retry.Failed(100);
+    if (retry.due || !retry.Begin(true, 101))
+        return false;
+    retry.Failed(101);
+    return retry.due == 601 && retry.Begin(true, 110) && !retry.due;
+}());
+
 struct TrackedSession {
     winrt::com_ptr<Wmc::IGlobalSystemMediaTransportControlsSession> session;
     winrt::com_ptr<IUnknown> identity;
@@ -236,6 +279,7 @@ struct TrackedSession {
     EventRegistrationToken playbackToken{}, mediaToken{}, timelineToken{};
     std::shared_ptr<std::atomic_bool> mediaDirty = std::make_shared<std::atomic_bool>(true);
     std::shared_ptr<std::atomic_bool> timelineDirty = std::make_shared<std::atomic_bool>(false);
+    MediaReadRetry mediaRetry;
     double lastPlayingMs = 0.0;
     std::shared_ptr<const IconImage> artwork;
     uint64_t artworkHash = 0;
@@ -322,6 +366,7 @@ private:
     winrt::com_ptr<Wmc::IGlobalSystemMediaTransportControlsSessionManager> manager_;
     EventRegistrationToken sessionsToken_{}, currentToken_{};
     int managerFailStreak_ = 0;
+    ULONGLONG nextMediaRetry_ = 0;
     std::vector<std::unique_ptr<TrackedSession>> sessions_;
     std::unordered_map<std::wstring, std::wstring> appNameCache_;
     uint64_t nextSessionUid_ = 1, artworkVersion_ = 0;
@@ -469,7 +514,7 @@ private:
         winrt::com_ptr<Wmc::IGlobalSystemMediaTransportControlsSessionMediaProperties> props;
         if (FAILED(ts.session->TryGetMediaPropertiesAsync(op.put())) || !op || !AwaitAsync<MediaPropsHandler>(op.get(), stopEvent_.handle, kAsyncTimeoutMs) ||
             stop_.load(std::memory_order_acquire) || FAILED(op->GetResults(props.put())) || !props) {
-            ts.mediaDirty->store(true, std::memory_order_release);
+            ts.mediaRetry.Failed(GetTickCount64());
             return;
         }
 
@@ -530,8 +575,10 @@ private:
     {
         const bool timelineUpdated = ts.timelineDirty->exchange(false, std::memory_order_acq_rel);
         // A track change during the asynchronous read belongs to the next refresh.
-        if (ts.mediaDirty->exchange(false, std::memory_order_acq_rel))
+        if (ts.mediaRetry.Begin(ts.mediaDirty->exchange(false, std::memory_order_acq_rel), GetTickCount64()))
             ReadMediaProperties(ts);
+        if (ts.mediaRetry.due && (!nextMediaRetry_ || ts.mediaRetry.due < nextMediaRetry_))
+            nextMediaRetry_ = ts.mediaRetry.due;
 
         outSnap.sessionId = ts.id;
         outSnap.appId = ts.appId;
@@ -669,6 +716,7 @@ private:
             actions.swap(queue_);
         }
 
+        nextMediaRetry_ = 0;
         SyncSessionList();
         winrt::com_ptr<Wmc::IGlobalSystemMediaTransportControlsSession> sysCur;
         winrt::com_ptr<IUnknown> sysCurId;
@@ -753,7 +801,7 @@ private:
             if (woke && !hasCommands && hasPosted_ && WaitForSingleObject(stopEvent_.handle, kDebounceMs) == WAIT_OBJECT_0)
                 break;
             const double nowMs = ClockMs();
-            if (woke || hasCommands || nowMs - refreshedMs >= kRefreshMs) {
+            if (woke || hasCommands || nowMs - refreshedMs >= kRefreshMs || (nextMediaRetry_ && GetTickCount64() >= nextMediaRetry_)) {
                 RefreshAndPost();
                 refreshedMs = nowMs;
             }
@@ -774,7 +822,8 @@ private:
             // Without a manager there are no more events to wake an idle reader.
             const bool retry = !manager_ || managerFailStreak_ != 0;
             const DWORD idleMs = heartRead || retry ? 1000 : INFINITE;
-            const DWORD waitMs = wantSample ? kSampleIntervalMs : hasActivePlayingSession ? static_cast<DWORD>(kRefreshMs) : idleMs;
+            const DWORD interval = wantSample ? kSampleIntervalMs : hasActivePlayingSession ? static_cast<DWORD>(kRefreshMs) : idleMs;
+            const DWORD waitMs = MediaReadRetry::Wait(interval, nextMediaRetry_, GetTickCount64());
             woke = WaitForSingleObject(wake_->handle, waitMs) == WAIT_OBJECT_0;
         }
         ResetManager();
