@@ -14,6 +14,12 @@ namespace {
 
 namespace json = winrt::Windows::Data::Json;
 
+std::wstring LayoutPath()
+{
+    const std::wstring path = SettingsPath();
+    return path.substr(0, path.find_last_of(L'\\')) + L"\\widgets.json";
+}
+
 // 空字符串仅代表文件不存在。空文件、读取失败和解码失败都不允许覆盖。
 std::optional<std::wstring> ReadCurrent(const std::wstring& path)
 {
@@ -68,6 +74,8 @@ bool RetireDraft(const std::wstring& path, const std::wstring& expected)
 } // namespace
 
 std::optional<std::vector<WidgetPlacement>> ReadWidgetLayout(const std::wstring& path) { return WidgetLayoutStore(path).Load(); }
+
+WidgetLayoutStore::WidgetLayoutStore() : WidgetLayoutStore(LayoutPath()) {}
 
 bool WidgetLayoutStore::ReadDraft(const std::wstring& content)
 {
@@ -186,6 +194,14 @@ bool DesktopWidgets::Load()
     RetrySave();
     Build(grid);
     return true;
+}
+
+void DesktopWidgets::ReportInvalidLayout()
+{
+    if (!enabled_ || layoutLoaded_)
+        return;
+    const std::wstring text = Tr(L"Could not read the widget layout. The original file was kept. Check the file, then turn Desktop Widgets off and on again.");
+    MessageBoxW(host_, (text + L"\n\n" + layout_.Path() + L"\n" + layout_.DraftPath()).c_str(), L"Atrium Plus", MB_ICONWARNING);
 }
 
 void DesktopWidgets::SaveSoon()

@@ -216,6 +216,21 @@ void QueryNetwork(SystemStatus& s)
     DeriveNetworkStatus(s, online, connected, globalNet, {});
 }
 
+SystemStatus ReadPowerAndNetwork()
+{
+    SystemStatus s;
+    SYSTEM_POWER_STATUS ps{};
+    if (GetSystemPowerStatus(&ps)) {
+        // 128: no system battery; 255: unknown.
+        s.battery = ps.BatteryFlag != 128 && ps.BatteryFlag != 255 && ps.BatteryLifePercent <= 100;
+        s.batteryPercent = s.battery ? ps.BatteryLifePercent : -1;
+        s.charging = ps.ACLineStatus == 1;
+        s.batteryMinutes = s.battery && !s.charging && ps.BatteryLifeTime != DWORD(-1) ? int(ps.BatteryLifeTime / 60) : -1;
+    }
+    QueryNetwork(s);
+    return s;
+}
+
 } // namespace
 
 int PickPrimaryLink(const std::vector<LinkRouteInfo>& c)
@@ -311,21 +326,6 @@ void SystemStatusReader::Refresh()
 }
 
 void SystemStatusReader::RefreshVolume() { SetEvent(wake_); }
-
-static SystemStatus ReadPowerAndNetwork()
-{
-    SystemStatus s;
-    SYSTEM_POWER_STATUS ps{};
-    if (GetSystemPowerStatus(&ps)) {
-        // 128: no system battery; 255: unknown.
-        s.battery = ps.BatteryFlag != 128 && ps.BatteryFlag != 255 && ps.BatteryLifePercent <= 100;
-        s.batteryPercent = s.battery ? ps.BatteryLifePercent : -1;
-        s.charging = ps.ACLineStatus == 1;
-        s.batteryMinutes = s.battery && !s.charging && ps.BatteryLifeTime != DWORD(-1) ? int(ps.BatteryLifeTime / 60) : -1;
-    }
-    QueryNetwork(s);
-    return s;
-}
 
 void SystemStatusReader::Run()
 {

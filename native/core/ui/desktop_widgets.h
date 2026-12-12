@@ -46,6 +46,7 @@ enum class WidgetAddResult { Disabled, Added, NoRoom, Unreadable, SaveFailed };
 // 草稿与窗口分开保存。关闭小组件时可以释放全部窗口和图像。
 class WidgetLayoutStore {
 public:
+    WidgetLayoutStore();
     explicit WidgetLayoutStore(std::wstring path) : path_(std::move(path)), draftPath_(path_ + L".pending") {}
     std::optional<std::vector<WidgetPlacement>> Load();
     [[nodiscard]] bool Save(std::wstring layout);
@@ -168,8 +169,10 @@ private:
     void OnTimer(UINT_PTR timer);
     void Build(const WidgetGrid& grid);
     void UpdateSources();
+    void OnSourceReady(WidgetKind kind);
     void Clear();
     bool Load();
+    void ReportInvalidLayout();
     std::wstring Serialize(const WidgetPlacement* addition = nullptr) const;
     void Save();
     void RetrySave();

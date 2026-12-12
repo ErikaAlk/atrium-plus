@@ -94,8 +94,8 @@ void CheckWidgetConflicts(const std::wstring& path)
     Require(memory && memory->size() == 2, "turning widgets off and on retains edits even when a draft cannot be written");
     Require(DeleteFileW(store.DraftPath().c_str()) && store.Retry() && ReadTextFile(path) == original, "retry from memory after resolving the conflict");
     {
-        constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-        winrt::file_handle writer(CreateFileW(path.c_str(), GENERIC_WRITE, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        constexpr DWORD kShare = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        winrt::file_handle writer(CreateFileW(path.c_str(), GENERIC_WRITE, kShare, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
         Require(writer && !store.Save(edited) && store.Durable(), "do not replace a file held by another writer");
         Require(WriteTextFile(store.DraftPath(), external) && !store.Retry() && !store.Durable(), "do not retire another writer's draft");
         Require(ReadTextFile(store.DraftPath()) == external && ReadTextFile(path) == original, "external edits stay intact");
@@ -142,8 +142,10 @@ void CheckWidgetFiles()
         winrt::file_handle hold(CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
         Require(hold && !ReadWidgetLayout(path), "an unreadable file must not become a first run");
     }
-    auto saved = ReadWidgetLayout(path);
-    Require(saved && saved->size() == 2 && saved->front().col == INT_MAX && saved->front().content.text == L"便签", "preserve out-of-view notes");
+    const auto saved = ReadWidgetLayout(path);
+    if (!saved || saved->size() != 2)
+        throw std::runtime_error("expected the saved note and reminders");
+    Require(saved->front().col == INT_MAX && saved->front().content.text == L"便签", "preserve out-of-view notes");
     const auto& items = saved->back().content.items;
     Require(items.size() == 1 && items.front().text == L"提醒" && items.front().done, "preserve reminder text and state");
     CheckWidgetRetry(path);

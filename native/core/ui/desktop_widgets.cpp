@@ -6,7 +6,6 @@
 #include "clock.h"
 #include "log.h"
 #include "motion.h"
-#include "settings.h"
 #include "../posted.h"
 
 #include <dwmapi.h>
@@ -70,12 +69,6 @@ const wchar_t* SizeName(WidgetSize s) { return s == WidgetSize::Small ? L"small"
 WidgetSize ParseSize(const std::wstring& s) { return s == L"large" ? WidgetSize::Large : s == L"medium" ? WidgetSize::Medium : WidgetSize::Small; }
 bool Editable(WidgetKind k) { return k == WidgetKind::Notes || k == WidgetKind::Reminders; }
 bool Resizable(WidgetKind k) { return WidgetSupports(k, WidgetSize::Medium) || WidgetSupports(k, WidgetSize::Large); }
-
-std::wstring LayoutPath()
-{
-    std::wstring p = SettingsPath();
-    return p.substr(0, p.find_last_of(L'\\')) + L"\\widgets.json";
-}
 
 std::wstring ClampText(std::wstring s, size_t max) { return s.size() <= max ? s : s.substr(0, max - (max && IS_HIGH_SURROGATE(s[max - 1]) ? 1 : 0)); }
 
@@ -201,7 +194,6 @@ DesktopWidgets::DesktopWidgets(HINSTANCE instance)
         // A hidden top-level window: timers, display changes, the menu's owner.
           return CreateWindowExW(WS_EX_TOOLWINDOW, kHostClass, L"Atrium Widgets", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
       }()),
-      layout_(LayoutPath()),
       network_(std::make_unique<NetworkMonitor>())
 {
     g_widgets = this;
@@ -257,7 +249,7 @@ void DesktopWidgets::SetEnabled(bool on)
     enabled_ = on;
     if (on) {
         if (!Load()) {
-            Log(L"widgets: cannot read layout, original file kept: %s", LayoutPath().c_str());
+            Log(L"widgets: cannot read layout, original file kept: %s", layout_.Path().c_str());
             PostMessageW(host_, WM_WIDGET_INVALID_LAYOUT, 0, 0);
             return;
         }
@@ -353,7 +345,9 @@ bool DesktopWidgets::FreeCellNear(const WidgetGrid& grid, float col, float row, 
     return best < 1e9f;
 }
 
-static bool ReadReminders(const json::JsonArray& items, WidgetContent& content)
+namespace {
+
+bool ReadReminders(const json::JsonArray& items, WidgetContent& content)
 {
     for (const auto& value : items) {
         if (value.ValueType() != json::JsonValueType::Object)
@@ -371,15 +365,21 @@ static bool ReadReminders(const json::JsonArray& items, WidgetContent& content)
     return true;
 }
 
-static bool ReadPlacement(const json::JsonObject& entry, WidgetPlacement& w)
+bool ReadKindAndSize(const json::JsonObject& entry, WidgetPlacement& w)
 {
     using Type = json::JsonValueType;
     if (!entry.HasKey(L"kind") || entry.GetNamedValue(L"kind").ValueType() != Type::String ||
         (entry.HasKey(L"size") && entry.GetNamedValue(L"size").ValueType() != Type::String))
         return false;
     const std::wstring size(entry.GetNamedString(L"size", L"small"));
-    if (!DesktopWidgets::ParseNames(std::wstring(entry.GetNamedString(L"kind")), size, w.kind, w.size) || size != SizeName(w.size) ||
-        !WidgetSupports(w.kind, w.size))
+    return DesktopWidgets::ParseNames(std::wstring(entry.GetNamedString(L"kind")), size, w.kind, w.size) && size == SizeName(w.size) &&
+           WidgetSupports(w.kind, w.size);
+}
+
+bool ReadPlacement(const json::JsonObject& entry, WidgetPlacement& w)
+{
+    using Type = json::JsonValueType;
+    if (!ReadKindAndSize(entry, w))
         return false;
     for (const auto& field : entry) {
         const auto key = field.Key();
@@ -412,6 +412,8 @@ static bool ReadPlacement(const json::JsonObject& entry, WidgetPlacement& w)
     }
     return true;
 }
+
+} // namespace
 
 std::optional<std::vector<WidgetPlacement>> ParseWidgetLayout(const std::wstring& text)
 {
@@ -770,13 +772,7 @@ LRESULT CALLBACK DesktopWidgets::HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
             if (w)
                 self->PrepareForExit();
             return 0;
-        case WM_WIDGET_INVALID_LAYOUT: {
-            const std::wstring text =
-                Tr(L"Could not read the widget layout. The original file was kept. Check the file, then turn Desktop Widgets off and on again.");
-            if (self->enabled_ && !self->layoutLoaded_)
-                MessageBoxW(h, (text + L"\n\n" + self->layout_.Path() + L"\n" + self->layout_.DraftPath()).c_str(), L"Atrium Plus", MB_ICONWARNING);
-            return 0;
-        }
+        case WM_WIDGET_INVALID_LAYOUT: self->ReportInvalidLayout(); return 0;
         case WM_WIDGET_PHOTO: {
             auto read = TakePosted<PhotoRead>(l);
             auto* wd = static_cast<Widget*>(read->widget);
@@ -792,23 +788,8 @@ LRESULT CALLBACK DesktopWidgets::HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
             wd->surface->Invalidate();
             return 0;
         }
-        case WM_WIDGET_WEATHER:
-            if (!self->weather_)
-                return 0;
-            self->world_.weather = self->weather_->Latest();
-            for (auto& wd : self->widgets_)
-                if (wd->kind == WidgetKind::Weather && wd->surface)
-                    wd->surface->Invalidate();
-            return 0;
-        case WM_WIDGET_BLUETOOTH:
-            if (!self->bluetooth_)
-                return 0;
-            self->world_.bluetooth = self->bluetooth_->Latest();
-            self->world_.bluetoothRead = self->bluetooth_->Read();
-            for (auto& wd : self->widgets_)
-                if (wd->kind == WidgetKind::Bluetooth && wd->surface)
-                    wd->surface->Invalidate();
-            return 0;
+        case WM_WIDGET_WEATHER: self->OnSourceReady(WidgetKind::Weather); return 0;
+        case WM_WIDGET_BLUETOOTH: self->OnSourceReady(WidgetKind::Bluetooth); return 0;
         case WM_TIMECHANGE:
             self->world_.city = LocalCity();
             self->lastTick_ = {};
@@ -818,6 +799,21 @@ LRESULT CALLBACK DesktopWidgets::HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
     }
     return DefWindowProcW(h, m, w, l);
+}
+
+void DesktopWidgets::OnSourceReady(WidgetKind kind)
+{
+    if (kind == WidgetKind::Weather && weather_) {
+        world_.weather = weather_->Latest();
+    } else if (kind == WidgetKind::Bluetooth && bluetooth_) {
+        world_.bluetooth = bluetooth_->Latest();
+        world_.bluetoothRead = bluetooth_->Read();
+    } else {
+        return;
+    }
+    for (const auto& wd : widgets_)
+        if (wd->kind == kind && wd->surface)
+            wd->surface->Invalidate();
 }
 
 void DesktopWidgets::UpdateSources()
@@ -1431,7 +1427,7 @@ void DesktopWidgets::PickCity(Widget& w, POINT at)
             auto& saved = target->content.cities;
             if (saved.size() < cities.size())
                 saved.resize(cities.size());
-            std::move(cities.begin(), cities.end(), saved.begin());
+            std::ranges::move(cities, saved.begin());
             Save();
             target->surface->Invalidate();
         });
