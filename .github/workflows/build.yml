@@ -92,7 +92,7 @@ jobs:
               }
             }
           }
-          ./tools/lint.ps1 -Tidy -DotNet -BuildDir native/build/win-x64 @baseArgs
+          ./tools/lint.ps1 -Tidy -DotNet -BuildDir native/build/win-x64-ninja @baseArgs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Test lint rules
         shell: pwsh
@@ -100,9 +100,9 @@ jobs:
       - name: Run native and settings regression checks
         shell: pwsh
         run: |
-          ctest --test-dir native/build/win-x64 --output-on-failure --timeout 60
+          ctest --test-dir native/build/win-x64-ninja --output-on-failure --timeout 60
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          dotnet run --project tests/SettingsChecks/SettingsChecks.csproj -c Release -- --core-normalizer native/build/win-x64/tests/display_settings_tests.exe
+          dotnet run --project tests/SettingsChecks/SettingsChecks.csproj -c Release -- --core-normalizer native/build/win-x64-ninja/tests/display_settings_tests.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet run --project tests/LocalizationChecks/LocalizationChecks.csproj -c Release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

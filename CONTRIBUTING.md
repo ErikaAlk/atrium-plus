@@ -33,14 +33,14 @@ Run these from the repository root before opening a pull request:
 ./tools/build.ps1 -Zip -Tests -Ninja
 
 # Native unit tests & settings / localization checks
-ctest --test-dir native/build/win-x64 --output-on-failure --timeout 60
-dotnet run --project tests/SettingsChecks/SettingsChecks.csproj -c Release -- --core-normalizer native/build/win-x64/tests/display_settings_tests.exe
+ctest --test-dir native/build/win-x64-ninja --output-on-failure --timeout 60
+dotnet run --project tests/SettingsChecks/SettingsChecks.csproj -c Release -- --core-normalizer native/build/win-x64-ninja/tests/display_settings_tests.exe
 dotnet run --project tests/LocalizationChecks -c Release
 ./tools/check-localization.ps1
 ./tools/tests/check-localization.tests.ps1
 
 # Lint & script checks (add -Base origin/main for PR diffs)
-./tools/lint.ps1 -Tidy -DotNet -BuildDir native/build/win-x64
+./tools/lint.ps1 -Tidy -DotNet -BuildDir native/build/win-x64-ninja
 ./tools/tests/lint.tests.ps1
 ```
 

@@ -22,7 +22,6 @@ target_compile_options(atrium_finder PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W3;/WX-
 set_target_properties(atrium_finder PROPERTIES OUTPUT_NAME AtriumFinder RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
 if(ATRIUM_BUILD_TESTS)
-    enable_testing()
     add_executable(finder_file_tests tests/file_operations.cpp src/menu/shell_selection.cpp src/finder/search.cpp)
     target_compile_options(finder_file_tests PRIVATE /W3 /WX- /permissive)
     target_link_libraries(finder_file_tests PRIVATE shlwapi d2d1 windowscodecs)
