@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -40,6 +41,10 @@ public:
     bool Restore(HWND window, std::function<void()> restore);
 
 private:
+    static constexpr UINT_PTR kWatchTimer = 0x4751, kIdleTimer = 0x4752, kFreshTimer = 0x4753, kButtonTimer = 0x4754;
+    static constexpr UINT kIdleMs = 4000; // 最后一次使用后保留动画图层的时间
+    static RECT Frame(HWND h);
+
     struct Picture {
         std::shared_ptr<const WindowPicture> large;
         ULONGLONG taken = 0; // asked for or taken

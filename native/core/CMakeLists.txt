@@ -44,6 +44,7 @@ add_library(atrium_core_lib STATIC
     desktop_helpers.cpp
     notice_actions.cpp
     extras_host.cpp
+    core_instance.cpp
     guard_process.cpp
     near_hover.cpp
     log.cpp
@@ -58,6 +59,7 @@ add_library(atrium_core_lib STATIC
     shell/task_model.cpp
     shell/app_processes.cpp
     shell/app_catalog.cpp
+    shell/app_version.cpp
     shell/start_pins.cpp
     shell/start_layout.cpp
     shell/win_key.cpp
@@ -91,6 +93,7 @@ add_library(atrium_core_lib STATIC
     shell/wechat_open.cpp
     shell/feishu_source.cpp
     ui/surface.cpp
+    ui/surface_placement.cpp
     ui/popup_theme.cpp
     ui/canvas.cpp
     ui/start_menu.cpp
@@ -105,6 +108,7 @@ add_library(atrium_core_lib STATIC
     ui/widget_stacking.cpp
     ui/folder_stack_popup.cpp
     ui/genie_minimize.cpp
+    ui/genie_flight.cpp
     ui/glass_menu.cpp
     ui/ime_bubble.cpp
     ui/ime_bubble_model.cpp

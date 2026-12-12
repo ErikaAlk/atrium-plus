@@ -1,3 +1,4 @@
+// 台前调度存档中的窗口身份校验和最近分组恢复。
 #pragma once
 
 #include "shell/task_model.h"
@@ -38,10 +39,7 @@ struct StageWindowRecord {
 // 同一线程也会复用 HWND。属性随原窗口销毁，进程重启后仍可核实原窗口。
 inline constexpr wchar_t kStageProperty[] = L"Atrium.Stage.ParkedWindow";
 
-inline uintptr_t StageWindowToken(HWND h)
-{
-    return reinterpret_cast<uintptr_t>(GetPropW(h, kStageProperty));
-}
+inline uintptr_t StageWindowToken(HWND h) { return reinterpret_cast<uintptr_t>(GetPropW(h, kStageProperty)); }
 
 struct RemoveStageToken {
     DWORD token = 0;
@@ -91,8 +89,8 @@ inline std::optional<StageWindowRecord> ReadStageWindow(const winrt::Windows::Da
         return v.ValueType() == JsonValueType::Number ? v.GetNumber() : 0.0;
     };
     const double value = number(L"hwnd");
-    constexpr double maxHandle = sizeof(uintptr_t) == 8 ? 9007199254740991.0 : double(UINT32_MAX);
-    if (!(value > 0 && value <= maxHandle) || value != std::trunc(value))
+    constexpr double kMaxHandle = sizeof(uintptr_t) == 8 ? 9007199254740991.0 : double(UINT32_MAX);
+    if (!(value > 0 && value <= kMaxHandle) || value != std::trunc(value))
         return {};
     HWND h = reinterpret_cast<HWND>(uintptr_t(value));
     const uint64_t owner = StageWindowOwner(h);
@@ -100,8 +98,8 @@ inline std::optional<StageWindowRecord> ReadStageWindow(const winrt::Windows::Da
         return {};
     const bool legacy = !o.HasKey(L"pid") && !o.HasKey(L"tid") && !o.HasKey(L"token");
     const uintptr_t token = legacy ? 0 : StageWindowToken(h);
-    if (!legacy && (!token || token > UINT32_MAX || number(L"token") != double(token) ||
-                    number(L"pid") != DWORD(owner >> 32) || number(L"tid") != DWORD(owner)))
+    if (!legacy &&
+        (!token || token > UINT32_MAX || number(L"token") != double(token) || number(L"pid") != DWORD(owner >> 32) || number(L"tid") != DWORD(owner)))
         return {};
     const std::wstring key(o.GetNamedString(L"key"));
     const auto separator = key.rfind(L'|');
@@ -122,8 +120,7 @@ inline std::optional<StageWindowRecord> ReadStageWindow(const winrt::Windows::Da
     return {};
 }
 
-inline std::vector<std::vector<std::wstring>> ReadStageGroups(const winrt::Windows::Data::Json::JsonObject& root,
-                                                              const std::vector<StageWindowRecord>& records)
+inline std::vector<std::vector<std::wstring>> ReadStageGroups(const winrt::Windows::Data::Json::JsonObject& root, const std::vector<StageWindowRecord>& records)
 {
     using winrt::Windows::Data::Json::JsonValueType;
     std::vector<std::vector<std::wstring>> groups;

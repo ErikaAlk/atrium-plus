@@ -2,9 +2,86 @@
 // that keeps a window on its way back out of re-adoption.
 #include "ui/stage_manager.h"
 
+#include "log.h"
+#include "settings.h"
+
 #include <algorithm>
 
+namespace json = winrt::Windows::Data::Json;
+
 namespace atrium {
+
+namespace {
+
+std::wstring StatePath()
+{
+    std::wstring path = SettingsPath();
+    return path.substr(0, path.find_last_of(L'\\')) + L"\\stage.json";
+}
+
+} // namespace
+
+std::vector<HWND> StageManager::ParkedInOrder() const
+{
+    std::vector<std::pair<uint64_t, HWND>> bySeq;
+    bySeq.reserve(parked_.size());
+    for (const auto& [h, p] : parked_)
+        bySeq.emplace_back(p.seq, h);
+    std::ranges::sort(bySeq);
+    std::vector<HWND> out;
+    out.reserve(bySeq.size());
+    for (const auto& [seq, h] : bySeq)
+        out.push_back(h);
+    return out;
+}
+
+void StageManager::Save()
+{
+    if (!applied_)
+        return;
+    json::JsonArray list;
+    for (HWND h : ParkedInOrder()) {
+        const Parked& p = parked_.at(h);
+        if (p.marker)
+            list.Append(WriteStageWindow(h, p.key, p.owner, p.marker.get_deleter().token));
+    }
+    json::JsonArray sets;
+    for (const Set& set : recent_) {
+        json::JsonArray keys;
+        for (const std::wstring& k : set)
+            keys.Append(json::JsonValue::CreateStringValue(k));
+        sets.Append(keys);
+    }
+    json::JsonObject root;
+    root.SetNamedValue(L"parked", list);
+    root.SetNamedValue(L"sets", sets);
+    const std::wstring path = StatePath();
+    if (!SaveStageState(std::wstring(root.Stringify()), saved_, [&](const std::wstring& text) { return WriteTextFile(path, text); }))
+        Log(L"stage: could not write %s", path.c_str());
+}
+
+void StageManager::Load()
+{
+    json::JsonObject root{nullptr};
+    std::wstring text = ReadTextFile(StatePath());
+    if (text.empty() || !json::JsonObject::TryParse(text, root))
+        return;
+    saved_ = text;
+    const auto tasks = tasks_.Snapshot(true);
+    std::vector<StageWindowRecord> records;
+    if (root.HasKey(L"parked") && root.GetNamedValue(L"parked").ValueType() == json::JsonValueType::Array)
+        for (const auto& v : root.GetNamedArray(L"parked")) {
+            if (v.ValueType() != json::JsonValueType::Object)
+                continue;
+            auto record = ReadStageWindow(v.GetObject(), tasks);
+            if (!record || parked_.contains(record->window))
+                continue;
+            parked_[record->window] = Parked{record->key, ++seq_, 0, true, {}, record->owner, MarkStageWindow(record->window, record->token)};
+            disabledTransitions_[record->window] = record->owner;
+            records.push_back(std::move(*record));
+        }
+    recent_ = ReadStageGroups(root, records);
+}
 
 // Back without taking the foreground. Never a synchronous call into another app's window: one that
 // hangs must not hang the bar. A window minimized from maximized comes back maximized:

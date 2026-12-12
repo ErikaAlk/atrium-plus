@@ -1,6 +1,10 @@
 #include "ui/notifications.h"
 
+#include "shell/displays.h"
+#include "shell/games.h"
 #include "ui/notification_layout.h"
+
+#include <shellapi.h>
 
 #include <algorithm>
 
@@ -42,6 +46,29 @@ bool WithdrawNotice(Notice& existing, const Notice& withdrawal)
 }
 
 } // namespace notification
+
+int Notifications::QuietState() const
+{
+    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (FAILED(SHQueryUserNotificationState(&state)))
+        return QUNS_ACCEPTS_NOTIFICATIONS;
+    const HMONITOR fgMon = state == QUNS_BUSY ? MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY) : nullptr;
+    const bool fs = fgMon && FullScreenInFront(fgMon);
+    bool game = false;
+    if (fs && notifyFullscreen_) {
+        const RECT bar = corner_ ? RECT{} : (barRect ? barRect() : (bellRect ? bellRect() : RECT{}));
+        const HMONITOR popMon = MonitorFromRect(&bar, MONITOR_DEFAULTTOPRIMARY);
+        game = GameInFront(fgMon) || (popMon != fgMon && GameInFront(popMon));
+    }
+    const bool ours = state == QUNS_QUIET_TIME && quietIsOurs && quietIsOurs();
+    return notification::AcceptsNotificationPopup(state, ours, fs, notifyFullscreen_, game) ? QUNS_ACCEPTS_NOTIFICATIONS : int(state);
+}
+
+bool Notifications::BodyHidden() const
+{
+    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
+    return hideBody_ || (SUCCEEDED(SHQueryUserNotificationState(&state)) && state == QUNS_PRESENTATION_MODE);
+}
 
 void Notifications::ApplyAlways(bool notifyAlways)
 {

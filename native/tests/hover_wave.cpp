@@ -169,7 +169,8 @@ void CheckIdleHover()
 int main()
 {
     bool passed = true;
-    for (auto check : {CheckSmallLeave, CheckMoveBeforeTick, CheckIndependentChannels, CheckOrdinaryHover, CheckEarlyOnly, CheckDragging, CheckRetarget, CheckIdleHover}) {
+    for (auto check :
+         {CheckSmallLeave, CheckMoveBeforeTick, CheckIndependentChannels, CheckOrdinaryHover, CheckEarlyOnly, CheckDragging, CheckRetarget, CheckIdleHover}) {
         try {
             check();
         } catch (const std::exception& error) {

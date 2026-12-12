@@ -7,6 +7,7 @@
 
 #include "shell/task_model.h"
 #include "shell/app_processes.h"
+#include "shell/app_version.h"
 #include "shell/messengers.h"
 #include "shell/shell_icon.h"
 #include "shell/task_rules.h"
@@ -281,36 +282,6 @@ bool ReadLink(const std::wstring& path, std::wstring& target, std::wstring& aumi
     if (auto store = link.try_as<IPropertyStore>())
         aumid = StoreAumid(store.get());
     return true;
-}
-
-std::wstring FileDescription(const std::wstring& path)
-{
-    DWORD ignored = 0;
-    DWORD size = GetFileVersionInfoSizeW(path.c_str(), &ignored);
-    if (!size)
-        return {};
-    std::vector<BYTE> data(size);
-    if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data()))
-        return {};
-    struct Lang {
-        WORD lang, codepage;
-    };
-    std::vector<Lang> langs;
-    Lang* tr = nullptr;
-    UINT len = 0;
-    if (VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation", reinterpret_cast<void**>(&tr), &len) && tr)
-        for (UINT i = 0; i < len / sizeof(Lang); ++i)
-            langs.push_back(tr[i]);
-    langs.insert(langs.end(), {{0x0409, 0x04B0}, {0x0409, 0x04E4}});
-    for (const Lang& l : langs) {
-        wchar_t sub[80];
-        swprintf_s(sub, L"\\StringFileInfo\\%04x%04x\\FileDescription", l.lang, l.codepage);
-        wchar_t* value = nullptr;
-        UINT n = 0;
-        if (VerQueryValueW(data.data(), sub, reinterpret_cast<void**>(&value), &n) && value && n > 1 && value[0])
-            return value;
-    }
-    return {};
 }
 
 std::wstring ShellDisplayName(const std::wstring& parsingName)
@@ -1122,7 +1093,7 @@ struct TaskModel::Impl {
         if (!job.aumid.empty())
             name = ShellDisplayName(detail::AppsFolderPath(job.aumid));
         if (name.empty() && !job.exePath.empty())
-            name = FileDescription(job.exePath);
+            name = TaskFileDescription(job.exePath);
         if (name.empty() && !job.pinPath.empty() && IsLink(job.pinPath))
             name = FileStem(job.pinPath);
         if (name.empty() && !job.exePath.empty())

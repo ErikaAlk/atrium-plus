@@ -6,6 +6,7 @@
 #include "shell/audio_meter.h"
 #include "shell/media_app.h"
 #include "shell/media_players.h"
+#include "shell/media_wait.h"
 #include "shell/netease_tracks.h"
 #include "win32_path.h"
 
@@ -16,7 +17,6 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wincodec.h>
-#include <asyncinfo.h>
 #include <windows.foundation.h>
 #include <windows.media.control.h>
 #include <windows.storage.streams.h>
@@ -45,6 +45,11 @@ namespace Wmc = ABI::Windows::Media::Control;
 namespace Wf = ABI::Windows::Foundation;
 namespace Wss = ABI::Windows::Storage::Streams;
 
+using media_wait::AwaitAsync;
+using media_wait::RoInitScope;
+using media_wait::ScopedHandle;
+using media_wait::WakeEventHandler;
+
 using ManagerOp = Wf::IAsyncOperation<Wmc::GlobalSystemMediaTransportControlsSessionManager*>;
 using ManagerHandler = Wf::IAsyncOperationCompletedHandler<Wmc::GlobalSystemMediaTransportControlsSessionManager*>;
 using MediaPropsOp = Wf::IAsyncOperation<Wmc::GlobalSystemMediaTransportControlsSessionMediaProperties*>;
@@ -66,73 +71,6 @@ constexpr DWORD kDebounceMs = 30;
 constexpr double kRefreshMs = 500; // the sessions read again while only the level is sampled
 constexpr size_t kMaxArtworkBytes = 16 * 1024 * 1024;
 constexpr int kArtworkSizePx = 128;
-
-struct ScopedHandle {
-    HANDLE handle = nullptr;
-    explicit ScopedHandle(HANDLE h) : handle(h) {}
-    ScopedHandle(const ScopedHandle&) = delete;
-    ScopedHandle& operator=(const ScopedHandle&) = delete;
-    ~ScopedHandle()
-    {
-        if (handle)
-            CloseHandle(handle);
-    }
-};
-
-struct RoInitScope {
-    bool ok = SUCCEEDED(RoInitialize(RO_INIT_MULTITHREADED));
-    RoInitScope() = default;
-    RoInitScope(const RoInitScope&) = delete;
-    RoInitScope& operator=(const RoInitScope&) = delete;
-    ~RoInitScope()
-    {
-        if (ok)
-            RoUninitialize();
-    }
-};
-
-// Each wait has its own event, owned by the handler: a completion that comes after its wait gave up
-// signals nothing anyone else waits on, and never a handle closed since.
-template<typename HandlerT, typename OpT> struct AsyncWaitHandler : winrt::implements<AsyncWaitHandler<HandlerT, OpT>, HandlerT, IAgileObject> {
-    winrt::handle done{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-    HRESULT STDMETHODCALLTYPE Invoke(OpT* /*asyncInfo*/, Wf::AsyncStatus /*status*/) noexcept override
-    {
-        SetEvent(done.get());
-        return S_OK;
-    }
-};
-
-template<typename HandlerT, typename SenderT, typename ArgsT> struct WakeEventHandler
-    : winrt::implements<WakeEventHandler<HandlerT, SenderT, ArgsT>, HandlerT, IAgileObject> {
-    // An invocation already in flight may finish after the session was removed.
-    std::shared_ptr<ScopedHandle> wake;
-    std::shared_ptr<std::atomic_bool> flag;
-    explicit WakeEventHandler(std::shared_ptr<ScopedHandle> w, std::shared_ptr<std::atomic_bool> f = {}) : wake(std::move(w)), flag(std::move(f)) {}
-    HRESULT STDMETHODCALLTYPE Invoke(SenderT* /*sender*/, ArgsT* /*args*/) noexcept override
-    {
-        if (flag)
-            flag->store(true, std::memory_order_release);
-        SetEvent(wake->handle);
-        return S_OK;
-    }
-};
-
-template<typename HandlerT, typename OpT> bool AwaitAsync(OpT* op, HANDLE stopEvent, DWORD timeoutMs)
-{
-    if (!op)
-        return false;
-    auto handler = winrt::make_self<AsyncWaitHandler<HandlerT, OpT>>();
-    if (!handler->done || FAILED(op->put_Completed(handler.get())))
-        return false;
-    HANDLE handles[2] = {stopEvent, handler->done.get()};
-    if (WaitForMultipleObjects(2, handles, FALSE, timeoutMs) == WAIT_OBJECT_0 + 1)
-        return true;
-    // Given up (stopping, or the session never answered): the operation is not wanted any more.
-    winrt::com_ptr<Wf::IAsyncInfo> info;
-    if (SUCCEEDED(op->QueryInterface(IID_PPV_ARGS(info.put()))))
-        info->Cancel();
-    return false;
-}
 
 std::wstring HStringToWide(HSTRING hs)
 {

@@ -286,8 +286,7 @@ void WindowPreview::Place()
         moveFrom_ = surface_.Rect();
         moveTo_ = r;
         moveStart_ = ClockMs();
-        surface_.ReserveResize(D2D1::SizeF(float(std::max(w, moveFrom_.right - moveFrom_.left)) / s,
-                                            float(std::max(h, moveFrom_.bottom - moveFrom_.top)) / s));
+        surface_.ReserveResize(D2D1::SizeF(float(std::max(w, moveFrom_.right - moveFrom_.left)) / s, float(std::max(h, moveFrom_.bottom - moveFrom_.top)) / s));
         SetTimer(surface_.Hwnd(), kFadeTimer, 15, nullptr);
     }
     surface_.Invalidate();
@@ -368,8 +367,8 @@ bool WindowPreview::UpdateThumbs(std::vector<Card>& cards, D2D1_SIZE_F size, flo
         p.fSourceClientAreaOnly = FALSE;
         // DWM 自行更新实时画面。定时器和绘制回调只在参数发生变化时提交一次。
         const auto& last = c.applied;
-        if (p.dwFlags != last.dwFlags || p.opacity != last.opacity || p.fVisible != last.fVisible ||
-            !EqualRect(&p.rcSource, &last.rcSource) || !EqualRect(&p.rcDestination, &last.rcDestination)) {
+        if (p.dwFlags != last.dwFlags || p.opacity != last.opacity || p.fVisible != last.fVisible || !EqualRect(&p.rcSource, &last.rcSource) ||
+            !EqualRect(&p.rcDestination, &last.rcDestination)) {
             if (FAILED(DwmUpdateThumbnailProperties(c.thumb, &p)))
                 continue;
             c.applied = p;
@@ -392,8 +391,8 @@ void WindowPreview::Paint(Canvas& c)
     UpdateThumbs();
 }
 
-void WindowPreview::PaintCards(Canvas& c, std::vector<Card>& cards, const IconImage& icon, const std::wstring& key,
-                               D2D1_SIZE_F size, float opacity, bool active)
+void WindowPreview::PaintCards(Canvas& c, std::vector<Card>& cards, const IconImage& icon, const std::wstring& key, D2D1_SIZE_F size, float opacity,
+                               bool active)
 {
     if (opacity <= 0)
         return;
@@ -474,8 +473,8 @@ bool WindowPreview::OnTimer(WPARAM timerId)
         if (moveStart_) {
             const float t = motion::EaseOut(float((now - moveStart_) / kFadeMs));
             auto edge = [t](LONG a, LONG b) { return a + LONG(std::lround(float(b - a) * t)); };
-            surface_.Move({edge(moveFrom_.left, moveTo_.left), edge(moveFrom_.top, moveTo_.top),
-                           edge(moveFrom_.right, moveTo_.right), edge(moveFrom_.bottom, moveTo_.bottom)});
+            surface_.Move({edge(moveFrom_.left, moveTo_.left), edge(moveFrom_.top, moveTo_.top), edge(moveFrom_.right, moveTo_.right),
+                           edge(moveFrom_.bottom, moveTo_.bottom)});
             if (t >= 1) {
                 moveStart_ = 0;
                 surface_.ReserveResize({});

@@ -7,6 +7,7 @@
 #include "bar_edge.h"
 #include "render/capture.h"
 #include "clock.h"
+#include "core_instance.h"
 #include "desktop_helpers.h"
 #include "extras_host.h"
 #include "guard_process.h"
@@ -72,8 +73,6 @@ namespace {
 
 using namespace atrium;
 
-constexpr wchar_t kHostClass[] = L"AtriumCoreHost";
-constexpr wchar_t kInstanceMutex[] = L"Local\\Atrium.Core";
 constexpr UINT_PTR kStatusTimer = 0x52;       // the bar's status icon
 constexpr UINT_PTR kTrayFocusTimer = 0x53;    // after a forwarded tray click
 constexpr UINT_PTR kDisplaySettleTimer = 0x56; // once more after a display change, the topology settled
@@ -205,13 +204,9 @@ constexpr GUID kVolumeInterface = {0x53f5630d, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00
 
 std::wstring ExeDir()
 {
-    wchar_t path[MAX_PATH];
-    GetModuleFileNameW(nullptr, path, MAX_PATH);
-    std::wstring p(path);
+    const auto p = ModulePath();
     return p.substr(0, p.find_last_of(L'\\'));
 }
-
-bool SameCoreExecutable(HWND window) { return atrium::SameExecutableWindow(window); }
 
 // page: the settings app opens on it ("widgets"); an open window just comes to the front.
 void OpenSettings(const wchar_t* page = nullptr)
@@ -1204,69 +1199,6 @@ std::optional<int> HandleLaunchCommand(const atrium::CoreLaunchOptions& launch)
         CloseHandle(process);
     WaitForGuard();
     return wait == WAIT_OBJECT_0 ? 0 : 1;
-}
-
-HANDLE AcquireInstanceMutex(int& exitCode)
-{
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, kInstanceMutex);
-    if (!mutex) {
-        exitCode = 1;
-        return nullptr;
-    }
-    if (GetLastError() != ERROR_ALREADY_EXISTS)
-        return mutex;
-    HWND other = FindWindowW(kHostClass, nullptr);
-    if (other && SameCoreExecutable(other)) {
-        PostMessageW(other, WM_OPEN_SETTINGS, 0, 0);
-        CloseHandle(mutex);
-        exitCode = 0;
-        return nullptr;
-    }
-    bool replaced = false;
-    if (other && MessageBoxW(nullptr, Tr(L"Atrium Plus is running from another location. Quit it and use the version in this folder?"), L"Atrium Plus",
-                             MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) == IDYES) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(other, &pid);
-        if (HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid)) {
-            PostMessageW(other, WM_CLOSE, 0, 0);
-            replaced = WaitForSingleObject(process, 15000) == WAIT_OBJECT_0;
-            CloseHandle(process);
-        }
-        WaitForGuard();
-    }
-    CloseHandle(mutex);
-    if (!replaced) {
-        exitCode = 0;
-        return nullptr;
-    }
-    mutex = CreateMutexW(nullptr, TRUE, kInstanceMutex);
-    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (mutex)
-            CloseHandle(mutex);
-        exitCode = 0;
-        return nullptr;
-    }
-    Log(L"core: took over from the copy at another location");
-    return mutex;
-}
-
-std::optional<Settings> ReadStartupSettings()
-{
-    // 已持有核心实例互斥锁，设置中心不会再开始离线写入。等已经开始的写入完成。
-    winrt::handle writer{OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, L"Local\\Atrium.Settings.File")};
-    if (writer) {
-        const DWORD wait = WaitForSingleObject(writer.get(), 5000);
-        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
-            return {};
-        ReleaseMutex(writer.get());
-    } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
-        return {};
-    }
-    SettingsFileState state{};
-    Settings settings = LoadSettingsFrom(SettingsPath(), &state);
-    if (state == SettingsFileState::Unreadable)
-        return {};
-    return settings;
 }
 
 void MakeExtras(HINSTANCE instance);

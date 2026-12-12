@@ -1,4 +1,5 @@
 #include "shell/app_processes.h"
+#include "shell/app_version.h"
 #include "shell/task_model.h"
 #include "shell/task_rules.h"
 #include "ui/stage_state.h"
@@ -261,8 +262,9 @@ void StageProbe(const std::wstring& name)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     auto create = [](const std::wstring& title) {
-        Window window(CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_APPWINDOW, L"STATIC", title.c_str(), WS_OVERLAPPEDWINDOW | WS_MINIMIZE | WS_VISIBLE,
-                                      0, 0, 400, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr), DestroyWindow);
+        Window window(CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_APPWINDOW, L"STATIC", title.c_str(), WS_OVERLAPPEDWINDOW | WS_MINIMIZE | WS_VISIBLE, 0, 0, 400,
+                                      300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr),
+                      DestroyWindow);
         Require(window && IsIconic(window.get()), "create a minimized probe window");
         return window;
     };
@@ -328,7 +330,8 @@ void CheckStageRecovery(const wchar_t* self)
     const auto pinned = model.Snapshot(true);
     const auto pinnedKey = StageWindowKey(L"atrium.stage.probe", h);
     Require(!pinned.empty() && pinned.front().pinned && pinned.front().key == L"atrium.stage.probe" &&
-                std::ranges::find(pinned.front().windows, h) != pinned.front().windows.end(), "matching by executable changes the task grouping");
+                std::ranges::find(pinned.front().windows, h) != pinned.front().windows.end(),
+            "matching by executable changes the task grouping");
     const auto pinnedRecord = WriteStageWindow(h, pinnedKey, owner, marker.get_deleter().token);
     const auto repinned = ReadStageWindow(json::JsonObject::Parse(saved), pinned);
     Require(repinned && repinned->key == pinnedKey, "pinning changes the task key of an authenticated window");
@@ -386,6 +389,17 @@ void CheckStageRecovery(const wchar_t* self)
     Require(!StageWindowToken(h) && !ReadStageWindow(json::JsonObject::Parse(saved), items), "even matching owner IDs require the saved window token");
     Require(PostMessageW(h, WM_CLOSE, 0, 0) && WaitForSingleObject(process.get(), 5000) == WAIT_OBJECT_0, "close the stage probe");
     std::cout << "PASS: stage recovery with an isolated minimized window\n";
+}
+
+void CheckAppVersion()
+{
+    wchar_t system[MAX_PATH]{};
+    Require(GetSystemDirectoryW(system, ARRAYSIZE(system)) != 0, "read system directory for version resources");
+    const auto exe = (fs::path(system) / L"cmd.exe").wstring();
+    const auto [description, product] = TrayVersionNames(exe);
+    Require(!description.empty() && !product.empty() && description == TaskFileDescription(exe), "task and tray version labels for the command processor");
+    const auto missing = TrayVersionNames(L"");
+    Require(missing.first.empty() && missing.second.empty() && TaskFileDescription(L"").empty(), "missing version resource has no labels");
 }
 
 void CheckTaskPins()
@@ -462,6 +476,7 @@ int wmain(int argc, wchar_t** argv)
             CheckStageRecovery(self);
             return 0;
         }
+        CheckAppVersion();
         CheckTaskPins();
         if (argc > 1 && std::wstring(argv[1]) == L"--task-pins")
             return 0;

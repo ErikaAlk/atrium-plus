@@ -2,15 +2,11 @@
 
 #include "clock.h"
 #include "log.h"
-#include "settings.h"
 #include "shell/displays.h"
 #include "shell/games.h"
 
 #include <dwmapi.h>
 #include <windowsx.h>
-
-#include <winrt/Windows.Data.Json.h>
-#include <winrt/Windows.Foundation.Collections.h>
 
 #include <algorithm>
 #include <functional>
@@ -18,8 +14,6 @@
 #include <cmath>
 #include <ranges>
 #include <thread>
-
-namespace json = winrt::Windows::Data::Json;
 
 namespace atrium {
 
@@ -52,12 +46,6 @@ constexpr size_t kLargeKept = 4;
 // A window's picture taken this recently (the pointer went to the strip) is used as it is: the window
 // goes at once.
 constexpr ULONGLONG kFreshMs = 4000;
-
-std::wstring StatePath()
-{
-    std::wstring path = SettingsPath();
-    return path.substr(0, path.find_last_of(L'\\')) + L"\\stage.json";
-}
 
 bool OnMonitor(HWND h, HMONITOR m) { return MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == m; }
 
@@ -910,68 +898,6 @@ void StageManager::Prune()
     Save();
 }
 
-std::vector<HWND> StageManager::ParkedInOrder() const
-{
-    std::vector<std::pair<uint64_t, HWND>> bySeq;
-    bySeq.reserve(parked_.size());
-    for (const auto& [h, p] : parked_)
-        bySeq.emplace_back(p.seq, h);
-    std::ranges::sort(bySeq);
-    std::vector<HWND> out;
-    out.reserve(bySeq.size());
-    for (const auto& [seq, h] : bySeq)
-        out.push_back(h);
-    return out;
-}
-
-void StageManager::Save()
-{
-    if (!applied_)
-        return;
-    json::JsonArray list;
-    for (HWND h : ParkedInOrder()) {
-        const Parked& p = parked_.at(h);
-        if (p.marker)
-            list.Append(WriteStageWindow(h, p.key, p.owner, p.marker.get_deleter().token));
-    }
-    json::JsonArray sets;
-    for (const Set& set : recent_) {
-        json::JsonArray keys;
-        for (const std::wstring& k : set)
-            keys.Append(json::JsonValue::CreateStringValue(k));
-        sets.Append(keys);
-    }
-    json::JsonObject root;
-    root.SetNamedValue(L"parked", list);
-    root.SetNamedValue(L"sets", sets);
-    const std::wstring path = StatePath();
-    if (!SaveStageState(std::wstring(root.Stringify()), saved_, [&](const std::wstring& text) { return WriteTextFile(path, text); }))
-        Log(L"stage: could not write %s", path.c_str());
-}
-
-void StageManager::Load()
-{
-    json::JsonObject root{nullptr};
-    std::wstring text = ReadTextFile(StatePath());
-    if (text.empty() || !json::JsonObject::TryParse(text, root))
-        return;
-    saved_ = text;
-    const auto tasks = tasks_.Snapshot(true);
-    std::vector<StageWindowRecord> records;
-    if (root.HasKey(L"parked") && root.GetNamedValue(L"parked").ValueType() == json::JsonValueType::Array)
-        for (const auto& v : root.GetNamedArray(L"parked")) {
-            if (v.ValueType() != json::JsonValueType::Object)
-                continue;
-            auto record = ReadStageWindow(v.GetObject(), tasks);
-            if (!record || parked_.contains(record->window))
-                continue;
-            parked_[record->window] = Parked{record->key, ++seq_, 0, true, {}, record->owner, MarkStageWindow(record->window, record->token)};
-            disabledTransitions_[record->window] = record->owner;
-            records.push_back(std::move(*record));
-        }
-    recent_ = ReadStageGroups(root, records);
-}
-
 // ---- beside the strip --------------------------------------------------------------------------
 
 // A window over the strip's place moves beside it as it takes the stage: up, at once; minimized,
@@ -1093,10 +1019,8 @@ void StageManager::Rebuild(bool keepAnchor)
         closeHot_ = -1;
     if (!sameSlot(closePressed_))
         closePressed_ = -1;
-    const bool changed = next.size() != entries_.size() ||
-                         !std::equal(next.begin(), next.end(), entries_.begin(), [](const Entry& a, const Entry& b) {
-                             return a.keys == b.keys && a.windows == b.windows;
-                         });
+    const auto sameEntry = [](const Entry& a, const Entry& b) { return a.keys == b.keys && a.windows == b.windows; };
+    const bool changed = !std::ranges::equal(next, entries_, sameEntry);
     const bool visible = shown_ && surface_.Visible();
     // A set keeps its card (where it is, how far it is hovered).
     for (Entry& e : next) {

@@ -101,10 +101,7 @@ private:
         RECT frame{};     // where it was on the screen, px (it comes back there)
         uint64_t owner = 0;
         StageMarker marker;
-        bool Current(HWND h) const
-        {
-            return owner && owner == WindowOwner(h) && (!marker || StageWindowToken(h) == marker.get_deleter().token);
-        }
+        bool Current(HWND h) const { return owner && owner == WindowOwner(h) && (!marker || StageWindowToken(h) == marker.get_deleter().token); }
     };
     struct Picture {
         std::shared_ptr<const WindowPicture> picture;

@@ -77,7 +77,7 @@ bool ReadRawFile(const std::wstring& path, std::string& bytes, bool& exists)
     const DWORD attrs = GetFileAttributesW(path.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES) {
         const DWORD err = GetLastError();
-        exists = err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+        exists = err != ERROR_FILE_NOT_FOUND;
         return !exists;
     }
     exists = true;
@@ -86,7 +86,7 @@ bool ReadRawFile(const std::wstring& path, std::string& bytes, bool& exists)
     DWORD err = ERROR_SUCCESS;
     if (ReadSharedFileBytes(path, bytes, &err))
         return true;
-    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+    if (err == ERROR_FILE_NOT_FOUND) {
         exists = false;
         return true;
     }
@@ -125,8 +125,12 @@ void InspectSettingsFile(const std::wstring& path, SettingsFileState& state, dou
     if (bytes.empty())
         return;
     const std::wstring text = Utf8ToWideText(std::move(bytes));
+    if (text.empty()) {
+        state = SettingsFileState::Unreadable;
+        return;
+    }
     json::JsonObject o{nullptr};
-    if (text.empty() || !json::JsonObject::TryParse(text, o)) {
+    if (!json::JsonObject::TryParse(text, o)) {
         state = SettingsFileState::Corrupt;
         return;
     }
