@@ -344,9 +344,11 @@ void CheckStageRecovery(const wchar_t* self)
     model.SetPins({});
     const auto unpinned = model.Snapshot(true);
     const auto migrated = ReadStageWindow(json::JsonObject::Parse(pinnedRecord.Stringify()), unpinned);
-    Require(migrated && migrated->key == key, "an authenticated window regains its original application key after unpinning");
+    if (!migrated || migrated->key != key)
+        throw std::runtime_error("an authenticated window regains its original application key after unpinning");
     const auto secondMigrated = ReadStageWindow(secondRecord, unpinned);
-    Require(secondMigrated && secondMigrated->key != secondPinnedKey, "the second window regains its executable key");
+    if (!secondMigrated || secondMigrated->key == secondPinnedKey)
+        throw std::runtime_error("the second window regains its executable key");
     json::JsonObject state;
     json::JsonArray sets;
     json::JsonArray group;

@@ -398,6 +398,16 @@ struct Meta {
     std::wstring aumid, pinPath, exePath;
     std::vector<HWND> hwnds;
     std::vector<AppProcessIdentity> processTargets; // retained for pinned apps closed to the tray
+    void AddWindow(HWND hwnd, const WinInfo& info)
+    {
+        if (exePath.empty())
+            exePath = info.exePath;
+        if (aumid.empty())
+            aumid = info.aumid;
+        hwnds.push_back(hwnd);
+        if (std::ranges::none_of(processTargets, [&](const AppProcessIdentity& app) { return app.exePath == info.exePath && app.aumid == info.aumid; }))
+            processTargets.push_back({info.exePath, info.aumid});
+    }
     std::wstring Signature() const
     {
         std::wstring sig = aumid + L"|" + pinPath + L"|" + exePath;
@@ -813,14 +823,13 @@ struct TaskModel::Impl {
 
         for (size_t i = 0; i < pins.size(); ++i) {
             const Pin& p = pins[i];
-            TaskItem t;
+            at[p.key] = out.size();
+            TaskItem& t = out.emplace_back();
             t.key = p.key;
             t.name = p.app.name;
             t.pinned = true;
             t.pinIndex = int(i);
             t.multipleWindows = p.multipleWindows;
-            at[p.key] = out.size();
-            out.push_back(std::move(t));
             Meta& m = newMeta[p.key];
             m.aumid = p.aumid;
             m.pinPath = p.app.path;
@@ -843,17 +852,12 @@ struct TaskModel::Impl {
         });
 
         HWND fg = ForegroundRoot();
-        std::unordered_set<std::wstring> running;
         for (const ScanRec* r : sorted) {
             int pin = MatchPin(r->info);
             const std::wstring& key = pin >= 0 ? pins[size_t(pin)].key : r->info.key;
-            auto it = at.find(key);
-            if (it == at.end()) {
-                TaskItem t;
-                t.key = key;
-                it = at.emplace(key, out.size()).first;
-                out.push_back(std::move(t));
-            }
+            auto [it, added] = at.try_emplace(key, out.size());
+            if (added)
+                out.emplace_back().key = key;
             TaskItem& t = out[it->second];
             if (t.windows.empty() && t.name.empty() && r->info.exePath.empty())
                 firstTitle.emplace(key, r->title);
@@ -863,17 +867,8 @@ struct TaskModel::Impl {
             if (attention.contains(r->hwnd))
                 t.attention = true;
             t.badge = std::max(t.badge, ParseTitleBadge(r->title, r->info.webApp, r->info.exePath, r->info.aumid));
-            Meta& m = newMeta[key];
-            if (m.exePath.empty())
-                m.exePath = r->info.exePath;
-            if (m.aumid.empty())
-                m.aumid = r->info.aumid;
-            m.hwnds.push_back(r->hwnd);
-            if (std::ranges::none_of(m.processTargets,
-                                     [&](const AppProcessIdentity& target) { return target.exePath == r->info.exePath && target.aumid == r->info.aumid; }))
-                m.processTargets.push_back({r->info.exePath, r->info.aumid});
+            newMeta[key].AddWindow(r->hwnd, r->info);
             if (it->second >= pinCount) {
-                running.insert(key);
                 auto f = firstSeen.find(key);
                 if (f == firstSeen.end() || (r->info.created && r->info.created < f->second))
                     firstSeen[key] = r->info.created;
@@ -890,9 +885,9 @@ struct TaskModel::Impl {
         }
 
         // Unpinned groups: keep first-seen order, append new ones by process start.
-        std::erase_if(order, [&](const std::wstring& k) { return !running.contains(k); });
+        std::erase_if(order, [&](const std::wstring& k) { return !firstSeen.contains(k); });
         std::vector<std::wstring> fresh;
-        for (const auto& k : running)
+        for (const auto& [k, start] : firstSeen)
             if (std::ranges::find(order, k) == order.end())
                 fresh.push_back(k);
         std::ranges::sort(fresh,
@@ -906,7 +901,11 @@ struct TaskModel::Impl {
         std::vector<Job> nameJobs;
         FinalizeItemMetadata(result, newMeta, firstTitle, nameJobs);
         meta = std::move(newMeta);
+        return PublishItems(std::move(result), std::move(nameJobs));
+    }
 
+    bool PublishItems(std::vector<TaskItem> result, std::vector<Job> nameJobs)
+    {
         std::vector<HWND> newIconic;
         for (const TaskItem& t : result)
             for (HWND h : t.windows)

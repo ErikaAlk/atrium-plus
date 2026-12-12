@@ -25,6 +25,18 @@ struct WinKeyState {
     bool held = false, passed = false, used = false, extended = false;
     DWORD digit = 0, key = 0, scan = 0;
     ULONGLONG lastDownMs = 0;
+
+    WinKeyAction Release(DWORD vk, bool alone)
+    {
+        if (!held || vk != key)
+            return {};
+        held = false;
+        if (passed || used)
+            return {.swallow = !passed};
+        if (alone)
+            return {.swallow = true, .notify = true};
+        return {.swallow = true, .replayAlone = true, .winVk = key, .winScan = scan, .winExtended = extended};
+    }
 };
 
 // Pure state-machine step for WinKey::OnKey. `winAsyncDown` is queried only when `s.held && s.passed` (swallowed keys never set GetAsyncKeyState).
@@ -50,15 +62,8 @@ inline WinKeyAction StepWinKey(WinKeyState& s, DWORD vk, DWORD scan, bool extend
         s.lastDownMs = nowMs;
         return {.swallow = !s.passed};
     }
-    if (win) {
-        const bool held = s.held && vk == s.key && !s.passed;
-        if (s.held && vk == s.key)
-            s.held = false;
-        if (held && !s.used)
-            return alone ? WinKeyAction{.swallow = true, .notify = true} :
-                           WinKeyAction{.swallow = true, .replayAlone = true, .winVk = s.key, .winScan = s.scan, .winExtended = s.extended};
-        return {.swallow = held};
-    }
+    if (win)
+        return s.Release(vk, alone);
     if (s.digit && vk == s.digit) {
         if (!down)
             s.digit = 0;

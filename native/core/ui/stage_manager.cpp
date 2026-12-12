@@ -751,9 +751,7 @@ void StageManager::FlyAdopted(const std::vector<HWND>& flyIn)
 bool StageManager::AdoptMinimized()
 {
     if (!minimizeToStrip_ || !enabled_) {
-        for (const auto& [h, frame] : up_)
-            if (IsWindow(h) && !parked_.contains(h))
-                SetTransitions(h, true);
+        SyncUpTransitions({});
         up_.clear();
         restoring_.clear();
         return false;

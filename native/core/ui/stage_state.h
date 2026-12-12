@@ -34,6 +34,13 @@ struct StageWindowRecord {
     uint64_t owner;
     DWORD token;
     std::wstring savedKey;
+
+    bool MatchesGroupKey(const std::wstring& entry) const
+    {
+        if (entry == savedKey || entry == key)
+            return true;
+        return !token && StageWindowKey(entry, window) == key;
+    }
 };
 
 // 同一线程也会复用 HWND。属性随原窗口销毁，进程重启后仍可核实原窗口。
@@ -90,7 +97,7 @@ inline std::optional<StageWindowRecord> ReadStageWindow(const winrt::Windows::Da
     };
     const double value = number(L"hwnd");
     constexpr double kMaxHandle = sizeof(uintptr_t) == 8 ? 9007199254740991.0 : double(UINT32_MAX);
-    if (!(value > 0 && value <= kMaxHandle) || value != std::trunc(value))
+    if (value <= 0 || value > kMaxHandle || value != std::trunc(value))
         return {};
     HWND h = reinterpret_cast<HWND>(uintptr_t(value));
     const uint64_t owner = StageWindowOwner(h);
@@ -136,9 +143,7 @@ inline std::vector<std::vector<std::wstring>> ReadStageGroups(const winrt::Windo
                 const std::wstring key(entry.GetString());
                 for (const auto& r : records) {
                     // 旧版还会按应用保存一整组窗口，每个窗口单独恢复为一张卡片。
-                    if (r.savedKey != key && r.key != key && (r.token || StageWindowKey(key, r.window) != r.key))
-                        continue;
-                    if (!placed.insert(r.window).second)
+                    if (!r.MatchesGroupKey(key) || !placed.insert(r.window).second)
                         continue;
                     if (r.token)
                         keys.push_back(r.key);

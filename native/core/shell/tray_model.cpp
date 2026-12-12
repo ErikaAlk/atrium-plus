@@ -1012,6 +1012,29 @@ std::map<std::wstring, size_t> BuildWindowsOrder(const std::vector<Record>& reco
     return out;
 }
 
+HRESULT InvokeTrayAction(const Found* target, tray::Action action, const tray::ShellSession& session, tray::Route route)
+{
+    if (!target || !target->element || session != ReadShellSession())
+        return UIA_E_ELEMENTNOTAVAILABLE;
+    // 仅允许本次核实的 Explorer 进程将窗口带到前台。
+    const BOOL allowed = AllowSetForegroundWindow(session.pid);
+    Log(L"tray: click foreground-delegate pid=%lu allowed=%d error=%lu", DWORD(session.pid), allowed, allowed ? 0 : GetLastError());
+    if (route == tray::Route::Toolbar)
+        return ToolbarClick(*target, action);
+    if (route == tray::Route::ContextMenu) {
+        auto e3 = target->element.try_as<IUIAutomationElement3>();
+        return e3 ? e3->ShowContextMenu() : E_NOINTERFACE;
+    }
+    if (route == tray::Route::Invoke) {
+        winrt::com_ptr<IUIAutomationInvokePattern> pattern;
+        const HRESULT hr = target->element->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(pattern.put()));
+        return FAILED(hr) ? hr : pattern ? pattern->Invoke() : E_NOINTERFACE;
+    }
+    winrt::com_ptr<IUIAutomationLegacyIAccessiblePattern> pattern;
+    const HRESULT hr = target->element->GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId, IID_PPV_ARGS(pattern.put()));
+    return FAILED(hr) ? hr : pattern ? pattern->DoDefaultAction() : E_NOINTERFACE;
+}
+
 const wchar_t* ActionName(tray::Action action)
 {
     return action == tray::Action::Right              ? L"right" :
@@ -1370,29 +1393,7 @@ void TrayModel::Worker()
                     return false;
                 };
                 auto invoke = [&](tray::Route route) -> int32_t {
-                    HRESULT hr = UIA_E_ELEMENTNOTAVAILABLE;
-                    if (target && target->element && session == ReadShellSession()) {
-                        // Explorer performs the notification-area callback. Grant only that
-                        // process, never ASFW_ANY or a PID inferred from a GUID rectangle.
-                        const BOOL allowed = AllowSetForegroundWindow(session.pid);
-                        Log(L"tray: click foreground-delegate pid=%lu allowed=%d error=%lu", DWORD(session.pid), allowed, allowed ? 0 : GetLastError());
-                        if (route == tray::Route::Toolbar)
-                            hr = ToolbarClick(*target, job.action);
-                        else if (route == tray::Route::ContextMenu) {
-                            auto e3 = target->element.try_as<IUIAutomationElement3>();
-                            hr = e3 ? e3->ShowContextMenu() : E_NOINTERFACE;
-                        } else if (route == tray::Route::Invoke) {
-                            winrt::com_ptr<IUIAutomationInvokePattern> pattern;
-                            hr = target->element->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(pattern.put()));
-                            if (SUCCEEDED(hr))
-                                hr = pattern ? pattern->Invoke() : E_NOINTERFACE;
-                        } else {
-                            winrt::com_ptr<IUIAutomationLegacyIAccessiblePattern> pattern;
-                            hr = target->element->GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId, IID_PPV_ARGS(pattern.put()));
-                            if (SUCCEEDED(hr))
-                                hr = pattern ? pattern->DoDefaultAction() : E_NOINTERFACE;
-                        }
-                    }
+                    const HRESULT hr = InvokeTrayAction(target, job.action, session, route);
                     Log(L"tray: click attempt route=%s hr=0x%08X", RouteName(route), unsigned(hr));
                     return int32_t(hr);
                 };
@@ -1442,7 +1443,6 @@ void TrayModel::Worker()
 
             bool ordered = false;
             std::vector<Record> records;
-            const ULONGLONG readStart = findStart;
             ReadDiagnostics diagnostics;
             std::vector<int> match = MatchButtons(buttons, records, ordered, labels, version, &diagnostics);
             if (session != ReadShellSession()) {
@@ -1498,7 +1498,7 @@ void TrayModel::Worker()
             }
             if (diagnostics.records > 0 && diagnostics.live == 0)
                 LogShellTrayWindows();
-            LogTrayRefresh(changed, buttons.size(), recognised, ordered, buttons, records, match, GetTickCount64() - readStart, readMs, available);
+            LogTrayRefresh(changed, buttons.size(), recognised, ordered, buttons, records, match, GetTickCount64() - findStart, readMs, available);
             if (changed)
                 PostMessageW(notify_, msg_, 0, 0);
         } catch (...) {
