@@ -31,30 +31,36 @@ namespace atrium {
 
 namespace {
 
-winrt::com_ptr<IAudioEndpointVolume> DefaultVolume(std::wstring* name = nullptr, std::wstring* id = nullptr)
+winrt::com_ptr<IMMDevice> DefaultDevice()
 {
     winrt::com_ptr<IMMDeviceEnumerator> devices;
     winrt::com_ptr<IMMDevice> device;
-    winrt::com_ptr<IAudioEndpointVolume> volume;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(devices.put()))) ||
-        FAILED(devices->GetDefaultAudioEndpoint(eRender, eConsole, device.put())) ||
-        FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_INPROC_SERVER, nullptr, volume.put_void())))
+        FAILED(devices->GetDefaultAudioEndpoint(eRender, eConsole, device.put())))
         return nullptr;
-    if (id) {
-        LPWSTR rawId = nullptr;
-        if (SUCCEEDED(device->GetId(&rawId)) && rawId)
-            *id = rawId;
-        CoTaskMemFree(rawId);
-    }
+    return device;
+}
+
+winrt::com_ptr<IAudioEndpointVolume> ActivateVolume(IMMDevice* device)
+{
+    winrt::com_ptr<IAudioEndpointVolume> volume;
+    if (!device || FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_INPROC_SERVER, nullptr, volume.put_void())))
+        return nullptr;
+    return volume;
+}
+
+winrt::com_ptr<IAudioEndpointVolume> DefaultVolume() { return ActivateVolume(DefaultDevice().get()); }
+
+void ReadDeviceName(IMMDevice* device, std::wstring& name)
+{
     winrt::com_ptr<IPropertyStore> props;
-    if (name && SUCCEEDED(device->OpenPropertyStore(STGM_READ, props.put()))) {
+    if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, props.put()))) {
         PROPVARIANT v;
         PropVariantInit(&v);
         if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &v)) && v.vt == VT_LPWSTR && v.pwszVal)
-            *name = v.pwszVal;
+            name = v.pwszVal;
         PropVariantClear(&v);
     }
-    return volume;
 }
 
 // Forwards Core Audio's volume notifications (on its own thread) as a message.
@@ -245,18 +251,33 @@ void SystemStatusReader::UnwatchVolume()
     watchedEndpointId_.clear();
 }
 
-void SystemStatusReader::WatchVolume()
+void SystemStatusReader::ReadVolume(SystemStatus& status)
 {
-    std::wstring endpointId;
-    winrt::com_ptr<IAudioEndpointVolume> volume = DefaultVolume(nullptr, &endpointId);
-    if (!volume || endpointId.empty()) {
+    auto device = DefaultDevice();
+    if (!device) {
         UnwatchVolume();
         return;
     }
+    std::wstring endpointId;
+    LPWSTR rawId = nullptr;
+    if (SUCCEEDED(device->GetId(&rawId)) && rawId)
+        endpointId = rawId;
+    CoTaskMemFree(rawId);
+    if (watched_ && watchedEndpointId_ != endpointId)
+        UnwatchVolume();
+    auto volume = watched_ ? watched_ : ActivateVolume(device.get());
     float level = 0;
-    if (watched_ && endpointId == watchedEndpointId_ && SUCCEEDED(watched_->GetMasterVolumeLevelScalar(&level)))
+    BOOL mute = FALSE;
+    if (!volume || FAILED(volume->GetMasterVolumeLevelScalar(&level)) || FAILED(volume->GetMute(&mute))) {
+        UnwatchVolume();
         return;
-    UnwatchVolume();
+    }
+    ReadDeviceName(device.get(), status.audioDevice);
+    status.audio = true;
+    status.volume = int(std::lround(level * 100));
+    status.muted = mute != FALSE;
+    if (watched_ || endpointId.empty())
+        return;
     if (!callback_)
         callback_ = winrt::make<VolumeCallback>(notify_, volumeMessage_);
     if (SUCCEEDED(volume->RegisterControlChangeNotify(callback_.get()))) {
@@ -283,26 +304,15 @@ SystemStatusReader::~SystemStatusReader()
     CloseHandle(quit_);
 }
 
-void SystemStatusReader::Refresh() { SetEvent(wake_); }
-
-void SystemStatusReader::Run()
+void SystemStatusReader::Refresh()
 {
-    SetThreadDescription(GetCurrentThread(), L"Atrium system status");
-    winrt::init_apartment(winrt::apartment_type::multi_threaded);
-    HANDLE events[] = {quit_, wake_};
-    while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
-        auto status = std::make_unique<SystemStatus>(QuerySystemStatus());
-        WatchVolume();
-        if (WaitForSingleObject(quit_, 0) == WAIT_OBJECT_0)
-            break;
-        PostOwned(notify_, readyMessage_, 0, std::move(status));
-    }
-    UnwatchVolume();
-    callback_ = nullptr;
-    winrt::uninit_apartment();
+    fullRequested_.store(true, std::memory_order_release);
+    SetEvent(wake_);
 }
 
-SystemStatus QuerySystemStatus()
+void SystemStatusReader::RefreshVolume() { SetEvent(wake_); }
+
+static SystemStatus ReadPowerAndNetwork()
 {
     SystemStatus s;
     SYSTEM_POWER_STATUS ps{};
@@ -313,23 +323,30 @@ SystemStatus QuerySystemStatus()
         s.charging = ps.ACLineStatus == 1;
         s.batteryMinutes = s.battery && !s.charging && ps.BatteryLifeTime != DWORD(-1) ? int(ps.BatteryLifeTime / 60) : -1;
     }
-    try {
-        QueryNetwork(s);
-        // Read interactive volume last: a slower network query must not
-        // deliver a volume value captured before the user's latest input.
-        if (auto v = DefaultVolume(&s.audioDevice)) {
-            float level = 0;
-            BOOL mute = FALSE;
-            v->GetMasterVolumeLevelScalar(&level);
-            v->GetMute(&mute);
-            s.audio = true;
-            s.volume = int(std::lround(level * 100));
-            s.muted = mute != FALSE;
-        }
-    } catch (...) {
-        Log(L"status: query failed");
-    }
+    QueryNetwork(s);
     return s;
+}
+
+void SystemStatusReader::Run()
+{
+    SetThreadDescription(GetCurrentThread(), L"Atrium system status");
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    HANDLE events[] = {quit_, wake_};
+    SystemStatus base;
+    while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+        // A volume event never cancels a pending full refresh. Read audio last so
+        // a slow network query cannot overwrite a more recent slider position.
+        if (fullRequested_.exchange(false, std::memory_order_acq_rel))
+            base = ReadPowerAndNetwork();
+        auto status = std::make_unique<SystemStatus>(base);
+        ReadVolume(*status);
+        if (WaitForSingleObject(quit_, 0) == WAIT_OBJECT_0)
+            break;
+        PostOwned(notify_, readyMessage_, 0, std::move(status));
+    }
+    UnwatchVolume();
+    callback_ = nullptr;
+    winrt::uninit_apartment();
 }
 
 int AdjustVolume(int delta)

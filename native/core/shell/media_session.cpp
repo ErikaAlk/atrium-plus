@@ -7,7 +7,6 @@
 #include "shell/media_app.h"
 #include "shell/media_players.h"
 #include "shell/netease_tracks.h"
-#include "shell/shell_icon.h"
 #include "win32_path.h"
 
 #include <windows.h>
@@ -31,6 +30,7 @@
 #include <cstdint>
 #include <cwctype>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -104,14 +104,15 @@ template<typename HandlerT, typename OpT> struct AsyncWaitHandler : winrt::imple
 
 template<typename HandlerT, typename SenderT, typename ArgsT> struct WakeEventHandler
     : winrt::implements<WakeEventHandler<HandlerT, SenderT, ArgsT>, HandlerT, IAgileObject> {
-    HANDLE wake = nullptr;
-    std::atomic<bool>* flag = nullptr;
-    explicit WakeEventHandler(HANDLE w, std::atomic<bool>* f = nullptr) : wake(w), flag(f) {}
+    // An invocation already in flight may finish after the session was removed.
+    std::shared_ptr<ScopedHandle> wake;
+    std::shared_ptr<std::atomic_bool> flag;
+    explicit WakeEventHandler(std::shared_ptr<ScopedHandle> w, std::shared_ptr<std::atomic_bool> f = {}) : wake(std::move(w)), flag(std::move(f)) {}
     HRESULT STDMETHODCALLTYPE Invoke(SenderT* /*sender*/, ArgsT* /*args*/) noexcept override
     {
         if (flag)
             flag->store(true, std::memory_order_release);
-        SetEvent(wake);
+        SetEvent(wake->handle);
         return S_OK;
     }
 };
@@ -197,14 +198,19 @@ bool DecodeWicSquare(IWICImagingFactory* wic, std::vector<uint8_t>& bytes, IconI
     UINT w = 0, h = 0;
     if (FAILED(converter->GetSize(&w, &h)) || w == 0 || h == 0 || w > 8192 || h > 8192)
         return false;
-    IconImage raw;
-    raw.width = static_cast<int>(w);
-    raw.height = static_cast<int>(h);
-    raw.bgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
-    if (FAILED(converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(raw.bgra.size()), raw.bgra.data())))
+    const UINT side = std::min(w, h);
+    const WICRect crop{INT((w - side) / 2), INT((h - side) / 2), INT(side), INT(side)};
+    winrt::com_ptr<IWICBitmapClipper> clip;
+    winrt::com_ptr<IWICBitmapScaler> scaler;
+    const auto mode = side > kArtworkSizePx ? WICBitmapInterpolationModeFant : WICBitmapInterpolationModeLinear;
+    if (FAILED(wic->CreateBitmapClipper(clip.put())) || FAILED(clip->Initialize(converter.get(), &crop)) || FAILED(wic->CreateBitmapScaler(scaler.put())) ||
+        FAILED(scaler->Initialize(clip.get(), kArtworkSizePx, kArtworkSizePx, mode)))
         return false;
-    out = CropToSquare(raw, kArtworkSizePx);
-    return !out.Empty();
+    out.bgra.resize(kArtworkSizePx * kArtworkSizePx * 4);
+    if (FAILED(scaler->CopyPixels(nullptr, kArtworkSizePx * 4, static_cast<UINT>(out.bgra.size()), out.bgra.data())))
+        return false;
+    out.width = out.height = kArtworkSizePx;
+    return true;
 }
 
 bool SnapshotChanged(const MediaSnapshot& a, const MediaSnapshot& b)
@@ -228,7 +234,8 @@ struct TrackedSession {
     winrt::com_ptr<IUnknown> identity;
     std::wstring id, appId, title, artist, album;
     EventRegistrationToken playbackToken{}, mediaToken{}, timelineToken{};
-    std::atomic<bool> mediaDirty{true}, timelineDirty{false};
+    std::shared_ptr<std::atomic_bool> mediaDirty = std::make_shared<std::atomic_bool>(true);
+    std::shared_ptr<std::atomic_bool> timelineDirty = std::make_shared<std::atomic_bool>(false);
     double lastPlayingMs = 0.0;
     std::shared_ptr<const IconImage> artwork;
     uint64_t artworkHash = 0;
@@ -265,7 +272,7 @@ struct MediaSessionWatcher::Impl {
     {
         stop_.store(true, std::memory_order_release);
         SetEvent(stopEvent_.handle);
-        SetEvent(wake_.handle);
+        SetEvent(wake_->handle);
         if (thread_.joinable())
             thread_.join();
     }
@@ -276,7 +283,7 @@ struct MediaSessionWatcher::Impl {
             std::lock_guard lock(mutex_);
             queue_.push_back(action);
         }
-        SetEvent(wake_.handle);
+        SetEvent(wake_->handle);
     }
     void SetFilter(bool showPaused, std::wstring appMode, std::vector<std::wstring> apps)
     {
@@ -285,18 +292,18 @@ struct MediaSessionWatcher::Impl {
             filter_ = {showPaused, std::move(appMode), std::move(apps)};
             filterDirty_ = true;
         }
-        SetEvent(wake_.handle);
+        SetEvent(wake_->handle);
     }
     void SetSamplingActive(bool barVisible)
     {
         samplingActive_.store(barVisible, std::memory_order_release);
-        SetEvent(wake_.handle);
+        SetEvent(wake_->handle);
     }
     void SetCardVisible(bool visible)
     {
         const bool was = cardVisible_.exchange(visible, std::memory_order_acq_rel);
         if (visible && !was)
-            SetEvent(wake_.handle);
+            SetEvent(wake_->handle);
     }
 
 private:
@@ -305,7 +312,7 @@ private:
     std::function<void(float, bool)> onPeak_;
     std::atomic<bool> stop_{false}, samplingActive_{true}, cardVisible_{false};
     ScopedHandle stopEvent_{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-    ScopedHandle wake_{CreateEventW(nullptr, FALSE, TRUE, nullptr)};
+    std::shared_ptr<ScopedHandle> wake_ = std::make_shared<ScopedHandle>(CreateEventW(nullptr, FALSE, TRUE, nullptr));
     std::mutex mutex_;
     FilterConfig filter_;
     bool filterDirty_ = true;
@@ -381,10 +388,10 @@ private:
 
         auto sessHandler =
             winrt::make<WakeEventHandler<SessionsChangedHandler, Wmc::IGlobalSystemMediaTransportControlsSessionManager, Wmc::ISessionsChangedEventArgs>>(
-                wake_.handle);
+                wake_);
         auto curHandler =
             winrt::make<WakeEventHandler<CurrentChangedHandler, Wmc::IGlobalSystemMediaTransportControlsSessionManager, Wmc::ICurrentSessionChangedEventArgs>>(
-                wake_.handle);
+                wake_);
         manager_->add_SessionsChanged(sessHandler.get(), &sessionsToken_);
         manager_->add_CurrentSessionChanged(curHandler.get(), &currentToken_);
         managerFailStreak_ = 0;
@@ -437,13 +444,13 @@ private:
 
             auto pbHandler =
                 winrt::make<WakeEventHandler<PlaybackChangedHandler, Wmc::IGlobalSystemMediaTransportControlsSession, Wmc::IPlaybackInfoChangedEventArgs>>(
-                    wake_.handle);
+                    wake_);
             auto mdHandler =
                 winrt::make<WakeEventHandler<MediaChangedHandler, Wmc::IGlobalSystemMediaTransportControlsSession, Wmc::IMediaPropertiesChangedEventArgs>>(
-                    wake_.handle, &ts->mediaDirty);
+                    wake_, ts->mediaDirty);
             auto tlHandler = winrt::make<
                 WakeEventHandler<TimelineChangedHandler, Wmc::IGlobalSystemMediaTransportControlsSession, Wmc::ITimelinePropertiesChangedEventArgs>>(
-                wake_.handle, &ts->timelineDirty);
+                wake_, ts->timelineDirty);
             s->add_PlaybackInfoChanged(pbHandler.get(), &ts->playbackToken);
             s->add_MediaPropertiesChanged(mdHandler.get(), &ts->mediaToken);
             s->add_TimelinePropertiesChanged(tlHandler.get(), &ts->timelineToken);
@@ -461,9 +468,10 @@ private:
         winrt::com_ptr<MediaPropsOp> op;
         winrt::com_ptr<Wmc::IGlobalSystemMediaTransportControlsSessionMediaProperties> props;
         if (FAILED(ts.session->TryGetMediaPropertiesAsync(op.put())) || !op || !AwaitAsync<MediaPropsHandler>(op.get(), stopEvent_.handle, kAsyncTimeoutMs) ||
-            stop_.load(std::memory_order_acquire) || FAILED(op->GetResults(props.put())) || !props)
+            stop_.load(std::memory_order_acquire) || FAILED(op->GetResults(props.put())) || !props) {
+            ts.mediaDirty->store(true, std::memory_order_release);
             return;
-        ts.mediaDirty.store(false, std::memory_order_release);
+        }
 
         auto readStr = [&](HRESULT (STDMETHODCALLTYPE Wmc::IGlobalSystemMediaTransportControlsSessionMediaProperties::*fn)(HSTRING*)) {
             HSTRING hs = nullptr;
@@ -520,8 +528,9 @@ private:
 
     bool ReadSessionSnapshot(TrackedSession& ts, bool isSystemCurrent, MediaSnapshot& outSnap, MediaSessionSummary& outSummary)
     {
-        const bool timelineUpdated = ts.timelineDirty.exchange(false, std::memory_order_acq_rel);
-        if (ts.mediaDirty.load(std::memory_order_acquire))
+        const bool timelineUpdated = ts.timelineDirty->exchange(false, std::memory_order_acq_rel);
+        // A track change during the asynchronous read belongs to the next refresh.
+        if (ts.mediaDirty->exchange(false, std::memory_order_acq_rel))
             ReadMediaProperties(ts);
 
         outSnap.sessionId = ts.id;
@@ -762,8 +771,11 @@ private:
             // A player whose heart is read from its files (NetEase) tells no event when it changes: poll
             // every second while active/playing or while the card is open.
             const bool heartRead = lastPosted_.active && PlayerOf(lastPosted_.appId) == MediaPlayer::Netease && cardVisible_.load(std::memory_order_acquire);
-            const DWORD waitMs = wantSample ? kSampleIntervalMs : hasActivePlayingSession ? static_cast<DWORD>(kRefreshMs) : heartRead ? 1000 : INFINITE;
-            woke = WaitForSingleObject(wake_.handle, waitMs) == WAIT_OBJECT_0;
+            // Without a manager there are no more events to wake an idle reader.
+            const bool retry = !manager_ || managerFailStreak_ != 0;
+            const DWORD idleMs = heartRead || retry ? 1000 : INFINITE;
+            const DWORD waitMs = wantSample ? kSampleIntervalMs : hasActivePlayingSession ? static_cast<DWORD>(kRefreshMs) : idleMs;
+            woke = WaitForSingleObject(wake_->handle, waitMs) == WAIT_OBJECT_0;
         }
         ResetManager();
         wic_ = nullptr;

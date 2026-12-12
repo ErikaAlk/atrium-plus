@@ -62,7 +62,8 @@ public:
     // system's (energy saver, dark mode, mobile hotspot), two to a row.
     void SetModules(std::vector<std::wstring> ids);
 
-    std::function<void()> onChanged; // volume, mute or the network changed: the bar's icon updates
+    std::function<void()> onChanged;
+    std::function<void()> onVolumeChanged;
     std::function<void(bool)> onStage; // Stage Manager's switch was pressed: on or off
 
 private:
@@ -73,6 +74,7 @@ private:
     };
     static constexpr UINT_PTR kStatusTimer = 1, kRadioRefreshTimer = 2, kWifiAgainTimer = 3;
     static constexpr UINT WM_CC_MODULES = WM_APP + 0x5A; // the system's switches were read (moduleSlot_)
+    static constexpr UINT WM_CC_VOLUME = WM_APP + 0x5B;
     struct Worker {
         void Post(std::wstring key, std::function<void()> task)
         {
@@ -150,7 +152,10 @@ private:
             return false;
         status_.volume = v;
         status_.muted = status_.muted && !unmute;
-        fastWorker_.Post(L"vol", [v] { SetVolume(v); });
+        fastWorker_.Post(L"vol", [this, v] {
+            SetVolume(v);
+            PostResult(WM_CC_VOLUME, [] {});
+        });
         return true;
     }
     void WifiOp(WifiNetwork n, bool connect, UINT delayMs)
@@ -175,7 +180,10 @@ private:
     bool ActivateSubpage(const std::wstring& id);
     bool OnAsync(UINT m, WPARAM w, LPARAM l)
     {
-        if (m == WM_APP + 0x59 && (ProjectionMode(w) != mode_ || int(l) != monitors_)) {
+        if (m == WM_CC_VOLUME) {
+            if (dragging_.empty() && onVolumeChanged)
+                onVolumeChanged();
+        } else if (m == WM_APP + 0x59 && (ProjectionMode(w) != mode_ || int(l) != monitors_)) {
             mode_ = ProjectionMode(w);
             monitors_ = int(l);
             surface_.Invalidate();

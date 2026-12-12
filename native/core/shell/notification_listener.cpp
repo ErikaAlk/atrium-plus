@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <map>
+#include <memory>
 #include <vector>
 
 namespace atrium {
@@ -114,11 +115,16 @@ void RecordForegroundApp(std::vector<ForegroundApp>& recent, ULONGLONG nowTick)
     }
     if (exe.empty())
         return;
-    const std::wstring aumid = FoldCase(detail::PackagedAumidForExe(exe));
-    if (auto it = std::ranges::find_if(recent, [&](const ForegroundApp& f) { return f.exe == exe && f.aumid == aumid; }); it != recent.end())
-        it->tick = nowTick;
-    else
-        recent.push_back({std::move(exe), aumid, nowTick});
+    auto it = std::ranges::find(recent, exe, &ForegroundApp::exe);
+    if (it == recent.end()) {
+        auto aumid = FoldCase(detail::PackagedAumidForExe(exe));
+        recent.push_back({std::move(exe), std::move(aumid), nowTick});
+        return;
+    }
+    it->tick = nowTick;
+    // Package updates have a new versioned path. Keep retrying a manifest that was unavailable.
+    if (it->aumid.empty() && detail::IsPackagedPath(exe))
+        it->aumid = FoldCase(detail::PackagedAumidForExe(exe));
 }
 
 bool SenderInFront(const SeenToast& toast, const std::vector<ForegroundApp>& recent)
@@ -133,15 +139,25 @@ bool SenderInFront(const SeenToast& toast, const std::vector<ForegroundApp>& rec
     });
 }
 
-void PollOnce(const wunm::UserNotificationListener& listener, HWND notify, UINT msg, std::map<uint32_t, SeenToast>& seen, bool first, bool notifyAlways,
-              std::vector<ForegroundApp>& recentForeground, int& posted)
+bool PollOnce(const wunm::UserNotificationListener& listener, HWND notify, UINT msg, std::map<uint32_t, SeenToast>& seen, bool first, bool notifyAlways,
+              std::vector<ForegroundApp>& recentForeground, int& posted, HANDLE stop)
 {
     if (notifyAlways) // only kept cards need to know who was in front
         RecordForegroundApp(recentForeground, GetTickCount64());
-    auto list = listener.GetNotificationsAsync(wun::NotificationKinds::Toast).get();
+    auto op = listener.GetNotificationsAsync(wun::NotificationKinds::Toast);
+    auto done = std::make_shared<winrt::handle>(winrt::check_pointer(CreateEventW(nullptr, TRUE, FALSE, nullptr)));
+    op.Completed([done](const auto&, auto) noexcept { SetEvent(done->get()); });
+    const HANDLE events[]{stop, done->get()};
+    if (WaitForMultipleObjects(2, events, FALSE, 5000) != WAIT_OBJECT_0 + 1) {
+        op.Cancel();
+        return false;
+    }
+    auto list = op.GetResults();
     std::map<uint32_t, SeenToast> now;
     const auto clock = winrt::clock::now();
     for (const auto& un : list) {
+        if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0)
+            return false;
         // Reading a toast's text parses its XML: every second for every toast in the
         // notification centre, that was most of Atrium's idle CPU. A toast is read when
         // it is new, and while it is recent (senders update theirs in place soon after).
@@ -172,6 +188,7 @@ void PollOnce(const wunm::UserNotificationListener& listener, HWND notify, UINT 
     for (Notice& gone : DiffGoneToasts(seen, now, first, notifyAlways, [&](const SeenToast& t) { return SenderInFront(t, recentForeground); }))
         PostOwned(notify, msg, 0, std::make_unique<Notice>(std::move(gone)));
     seen = std::move(now);
+    return true;
 }
 
 } // namespace
@@ -231,8 +248,8 @@ void NotificationListener::Run()
                     access = nowAccess;
                 }
                 if (access == wunm::UserNotificationListenerAccessStatus::Allowed) {
-                    PollOnce(listener, notify_, msg_, seen, first, always_.load(std::memory_order_relaxed), recentForeground, posted);
-                    first = false;
+                    if (PollOnce(listener, notify_, msg_, seen, first, always_.load(std::memory_order_relaxed), recentForeground, posted, wake_))
+                        first = false;
                 } else {
                     seen.clear();
                     recentForeground.clear();

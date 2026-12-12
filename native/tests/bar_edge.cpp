@@ -1,5 +1,6 @@
 #include "bar_edge.h"
 #include "bar_stacking.h"
+#include "ui/desktop_widgets.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -26,6 +27,25 @@ void CheckPlacement()
     Require(Same(Strip({BarEdge::Top, kScreen}), {-1160, 0, -760, 64}), "top: the strip sits on the top edge");
     Require(Same(Strip({BarEdge::Left, kScreen}), {-1920, 340, -1856, 740}), "left: the strip runs down the left edge");
     Require(Same(Strip({BarEdge::Right, kScreen}), {-64, 340, 0, 740}), "right: the strip runs down the right edge");
+}
+
+void CheckWidgetGrid()
+{
+    const WidgetGrid desktop{kScreen, 1.f, BarEdge::Bottom, false};
+    Require(desktop.cols == 10 && desktop.rows == 5, "desktop grid reserves the bar and both margins");
+    Require(Same(desktop.CellRect(0, 0, WidgetSize::Small), {-1896, 24, -1732, 188}), "leftmost widget starts at the margin");
+    Require(Same(desktop.CellRect(8, 3, WidgetSize::Large), {-368, 564, -24, 908}), "rightmost widget ends at the margin");
+    for (BarEdge edge : {BarEdge::Bottom, BarEdge::Top, BarEdge::Left, BarEdge::Right})
+        for (float scale : {1.f, 1.25f, 1.5f, 1.75f, 2.f})
+            for (bool right : {false, true}) {
+                const WidgetGrid grid{kScreen, scale, edge, right};
+                for (WidgetSize size : {WidgetSize::Small, WidgetSize::Medium, WidgetSize::Large})
+                    for (int row = 0; row <= grid.rows - WidgetRows(size); ++row)
+                        for (int col = 0; col <= grid.cols - WidgetCols(size); ++col) {
+                            const auto cell = grid.DropCell(grid.CellRect(col, row, size), size);
+                            Require(std::lround(cell.x) == col && std::lround(cell.y) == row, "a drop on the same cell preserves its location");
+                        }
+            }
 }
 
 void CheckRoundTrip()
@@ -153,6 +173,7 @@ int main()
 {
     try {
         CheckPlacement();
+        CheckWidgetGrid();
         CheckRoundTrip();
         CheckAxes();
         CheckEdgeOf();

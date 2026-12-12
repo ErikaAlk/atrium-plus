@@ -79,31 +79,33 @@ std::vector<StackWindow> CollectStackSnapshot(const std::vector<HWND>& widgetHwn
     const DWORD ownPid = GetCurrentProcessId();
     std::vector<StackWindow> windows;
     for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(h))
+            continue;
+        const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if (ex & WS_EX_TOPMOST)
+            continue;
+        BOOL cloaked = FALSE;
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+        if (cloaked)
+            continue;
         StackWindow sw;
         sw.hwnd = h;
         sw.cls = WindowClassOf(h);
-        sw.visible = IsWindowVisible(h) != FALSE;
-        if (sw.visible) {
-            BOOL cloaked = FALSE;
-            DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-            const LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE), ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-            wchar_t title[2] = {};
-            DWORD pid = 0;
-            GetWindowThreadProcessId(h, &pid);
-            sw.cloaked = cloaked != FALSE;
-            sw.iconic = IsIconic(h) != FALSE;
-            sw.topmost = (ex & WS_EX_TOPMOST) != 0;
-            sw.toolwindow = (ex & WS_EX_TOOLWINDOW) != 0;
-            sw.appWindow = (ex & WS_EX_APPWINDOW) != 0;
-            sw.owned = GetWindow(h, GW_OWNER) != nullptr && !sw.appWindow;
-            sw.clickThrough = (ex & (WS_EX_TRANSPARENT | WS_EX_LAYERED)) == (WS_EX_TRANSPARENT | WS_EX_LAYERED);
-            sw.hasCaption = (style & WS_CAPTION) != 0;
-            sw.hasTitle = InternalGetWindowText(h, title, 2) > 0;
-            sw.hasDefView = sw.cls == L"WorkerW" && FindWindowExW(h, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr;
-            sw.ours = pid == ownPid;
-            sw.widget = std::ranges::find(widgetHwnds, h) != widgetHwnds.end();
-            GetWindowRect(h, &sw.rect);
-        }
+        sw.visible = true;
+        wchar_t title[2] = {};
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        sw.iconic = IsIconic(h) != FALSE;
+        sw.toolwindow = (ex & WS_EX_TOOLWINDOW) != 0;
+        sw.appWindow = (ex & WS_EX_APPWINDOW) != 0;
+        sw.owned = GetWindow(h, GW_OWNER) != nullptr && !sw.appWindow;
+        sw.clickThrough = (ex & (WS_EX_TRANSPARENT | WS_EX_LAYERED)) == (WS_EX_TRANSPARENT | WS_EX_LAYERED);
+        sw.hasCaption = (GetWindowLongPtrW(h, GWL_STYLE) & WS_CAPTION) != 0;
+        sw.hasTitle = !sw.hasCaption && InternalGetWindowText(h, title, 2) > 0;
+        sw.hasDefView = sw.cls == L"WorkerW" && FindWindowExW(h, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr;
+        sw.ours = pid == ownPid;
+        sw.widget = sw.ours && std::ranges::find(widgetHwnds, h) != widgetHwnds.end();
+        GetWindowRect(h, &sw.rect);
         windows.push_back(std::move(sw));
     }
     return windows;

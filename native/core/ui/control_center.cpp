@@ -178,7 +178,6 @@ void ControlCenter::Open(RECT anchor, RECT bar)
     Place();
     ReadRadios(true);
     ReadModules();
-    ReadAudio(true); // ready for the sound's page
     Scan(false); // what the adapter already knows, ready for the Wi-Fi page
     SetTimer(surface_.Hwnd(), kStatusTimer, 1500, nullptr);
     Log(L"control: opened");
@@ -1052,11 +1051,12 @@ void ControlCenter::Activate(const std::wstring& id)
     } else if (id == L"mute") {
         if (status_.audio) {
             status_.muted = !status_.muted;
-            fastWorker_.Post({}, [] { ToggleMute(); });
+            fastWorker_.Post({}, [this] {
+                ToggleMute();
+                PostResult(WM_CC_VOLUME, [] {});
+            });
         }
         surface_.Invalidate();
-        if (onChanged)
-            onChanged();
     } else if (id.starts_with(L"mod:")) {
         FlipModule(id.substr(4));
     } else if (id == L"stage") {
@@ -1249,8 +1249,8 @@ bool ControlCenter::Message(UINT m, WPARAM w, LPARAM l, LRESULT& /*result*/)
         if (!outputIntent_.empty())
             WriteOutput();
         else {
-            if (onChanged)
-                onChanged();
+            if (onVolumeChanged)
+                onVolumeChanged();
             if (surface_.Visible())
                 ReadAudio(true);
         }
@@ -1327,8 +1327,8 @@ bool ControlCenter::Message(UINT m, WPARAM w, LPARAM l, LRESULT& /*result*/)
         const std::wstring h = pressed_;
         ReleasePointer();
         surface_.Invalidate();
-        if (volume && onChanged)
-            onChanged();
+        if (volume && onVolumeChanged)
+            onVolumeChanged();
         else if (same)
             Activate(h);
         return true;
@@ -1347,8 +1347,6 @@ bool ControlCenter::Message(UINT m, WPARAM w, LPARAM l, LRESULT& /*result*/)
         } else if (status_.audio && (hit == L"slider" || hit == L"mute" || hit == L"sound-page") &&
                    SetVolumeIf(std::clamp(status_.volume + 2 * notches, 0, 100), notches > 0)) {
             surface_.Invalidate();
-            if (onChanged)
-                onChanged();
         }
         return true;
     }

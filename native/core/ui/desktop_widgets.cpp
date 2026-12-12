@@ -31,7 +31,6 @@ namespace atrium {
 
 namespace {
 
-constexpr float kMargin = 24;
 constexpr float kGrip = 30; // DIP: the corner that resizes a widget when dragged
 constexpr double kGlideMs = 240;
 constexpr UINT_PTR kTickTimer = 1, kGlideTimer = 3, kSafetyTimer = 4, kCaretTimer = 5, kSaveTimer = 6;
@@ -221,15 +220,12 @@ DesktopWidgets::DesktopWidgets(HINSTANCE instance)
         // A hidden top-level window: timers, display changes, the menu's owner.
           return CreateWindowExW(WS_EX_TOOLWINDOW, kHostClass, L"Atrium Widgets", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
       }()),
-      weather_(std::make_unique<WeatherSource>(host_, WM_WIDGET_WEATHER)),
-      bluetooth_(std::make_unique<BluetoothBatteries>(host_, WM_WIDGET_BLUETOOTH)),
       network_(std::make_unique<NetworkMonitor>())
 {
     g_widgets = this;
     SetWindowLongPtrW(host_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     world_.city = LocalCity();
     world_.lunar = &lunar_;
-    world_.weather = weather_->Latest(); // the last one, until the first fetch
     world_.network = network_.get();
 }
 
@@ -257,6 +253,8 @@ void DesktopWidgets::ReloadLanguage()
 DesktopWidgets::~DesktopWidgets()
 {
     SetEnabled(false);
+    weather_.reset();
+    bluetooth_.reset();
     {
         std::lock_guard g(photoMu_);
         photoStop_ = true;
@@ -276,11 +274,7 @@ void DesktopWidgets::SetEnabled(bool on)
         return;
     enabled_ = on;
     if (on) {
-        if (onStatusRequest)
-            onStatusRequest();
-        SampleSystem();
         Load();
-        Build();
         const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         hook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnWinEvent, 0, 0, flags);
         minHook_ = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, OnWinEvent, 0, 0, flags);
@@ -288,23 +282,19 @@ void DesktopWidgets::SetEnabled(bool on)
         // after it did (WinUI), must also send raised widgets back down.
         showHook_ = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, nullptr, OnWinEvent, 0, 0, flags);
         uncloakHook_ = SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr, OnWinEvent, 0, 0, flags);
-        SetTimer(host_, kTickTimer, 1000, nullptr);
         SetTimer(host_, kSafetyTimer, 3000, nullptr);
-        Restack();
         Log(L"widgets: on (%zu)", widgets_.size());
     } else {
         for (HWINEVENTHOOK* h : {&hook_, &minHook_, &showHook_, &uncloakHook_})
             if (*h)
                 UnhookWinEvent(std::exchange(*h, nullptr));
-        KillTimer(host_, kTickTimer);
         KillTimer(host_, kSafetyTimer);
-        weather_->SetActive(false);
-        bluetooth_->SetActive(false);
-        network_->SetActive(false);
+        KillTimer(host_, kGlideTimer);
         KillTimer(host_, kCaretTimer);
         if (KillTimer(host_, kSaveTimer))
             Save(); // typing not saved yet
         Clear();
+        UpdateSources();
         Log(L"widgets: off");
     }
 }
@@ -314,11 +304,7 @@ void DesktopWidgets::SetMonitor(HMONITOR monitor, bool refresh)
     if (monitor == monitor_ && !refresh)
         return;
     monitor_ = monitor;
-    if (enabled_) {
-        for (auto& w : widgets_)
-            Place(*w, false);
-        Restack();
-    }
+    PlaceAll(false);
 }
 
 void DesktopWidgets::OnShellRestart()
@@ -345,9 +331,7 @@ void DesktopWidgets::SetOnRight(bool onRight)
     if (onRight == onRight_)
         return;
     onRight_ = onRight;
-    if (enabled_)
-        for (auto& w : widgets_)
-            Place(*w, true);
+    PlaceAll(true);
 }
 
 void DesktopWidgets::SetBarEdge(BarEdge edge)
@@ -355,12 +339,10 @@ void DesktopWidgets::SetBarEdge(BarEdge edge)
     if (edge == barEdge_)
         return;
     barEdge_ = edge;
-    if (enabled_)
-        for (auto& w : widgets_)
-            Place(*w, true);
+    PlaceAll(true);
 }
 
-RECT DesktopWidgets::WorkArea() const
+WidgetGrid DesktopWidgets::Grid() const
 {
     MONITORINFO mi{sizeof(mi)};
     HMONITOR m = monitor_;
@@ -368,54 +350,23 @@ RECT DesktopWidgets::WorkArea() const
         m = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
         GetMonitorInfoW(m, &mi);
     }
-    RECT wa = mi.rcWork;
-    const LONG room = LONG(std::lround(90 * PopupScale(wa)));
-    switch (barEdge_) {
-    case BarEdge::Top: wa.top = std::min(wa.bottom, wa.top + room); break;
-    case BarEdge::Left: wa.left = std::min(wa.right, wa.left + room); break;
-    case BarEdge::Right: wa.right = std::max(wa.left, wa.right - room); break;
-    default: wa.bottom = std::max(wa.top, wa.bottom - room); break;
-    }
-    return wa;
+    return {mi.rcWork, PopupScale(mi.rcWork), barEdge_, onRight_};
 }
 
-float DesktopWidgets::Scale() const { return PopupScale(WorkArea()); }
-
-int DesktopWidgets::Cols() const
+void DesktopWidgets::PlaceAll(bool glide)
 {
-    RECT wa = WorkArea();
-    return std::max(1, int((float(wa.right - wa.left) / Scale() - 2 * kMargin + kWidgetGap) / (kWidgetCell + kWidgetGap)));
+    if (!enabled_ || widgets_.empty())
+        return;
+    const auto grid = Grid();
+    for (auto& w : widgets_)
+        Place(*w, glide, grid);
+    if (!glide)
+        Restack();
 }
 
-int DesktopWidgets::Rows() const
+bool DesktopWidgets::Fits(const WidgetGrid& grid, int col, int row, WidgetSize size, const Widget* except) const
 {
-    RECT wa = WorkArea();
-    return std::max(1, int((float(wa.bottom - wa.top) / Scale() - 2 * kMargin + kWidgetGap) / (kWidgetCell + kWidgetGap)));
-}
-
-// Each half of the grid hugs its own edge (D44): a widget whose middle is left of the grid's
-// middle stands kMargin from the left edge, any other kMargin from the right, so whatever the
-// grid does not fill is left in the middle and both sides have the same margin.
-int DesktopWidgets::VisualCol(int col, WidgetSize size) const { return onRight_ ? Cols() - col - WidgetCols(size) : col; }
-
-bool DesktopWidgets::FromRight(int col, WidgetSize size) const { return 2 * VisualCol(col, size) + WidgetCols(size) >= Cols(); }
-
-RECT DesktopWidgets::CellRect(int col, int row, WidgetSize size) const
-{
-    RECT wa = WorkArea();
-    float s = Scale();
-    const float step = kWidgetCell + kWidgetGap;
-    const int visualCol = VisualCol(col, size);
-    float left = FromRight(col, size) ? float(wa.right - wa.left) / s - kMargin - float(Cols() - visualCol - WidgetCols(size)) * step - WidgetWidth(size) :
-                                        kMargin + float(visualCol) * step;
-    int x = wa.left + int(std::lround(left * s));
-    int y = wa.top + int(std::lround((kMargin + float(row) * (kWidgetCell + kWidgetGap)) * s));
-    return RECT{x, y, x + int(std::lround(WidgetWidth(size) * s)), y + int(std::lround(WidgetHeight(size) * s))};
-}
-
-bool DesktopWidgets::Fits(int col, int row, WidgetSize size, const Widget* except) const
-{
-    if (col < 0 || row < 0 || col + WidgetCols(size) > Cols() || row + WidgetRows(size) > Rows())
+    if (col < 0 || row < 0 || col + WidgetCols(size) > grid.cols || row + WidgetRows(size) > grid.rows)
         return false;
     return std::ranges::none_of(widgets_, [&](const auto& w) {
         return w.get() != except && col < w->col + WidgetCols(w->size) && w->col < col + WidgetCols(size) && row < w->row + WidgetRows(w->size) &&
@@ -423,12 +374,12 @@ bool DesktopWidgets::Fits(int col, int row, WidgetSize size, const Widget* excep
     });
 }
 
-bool DesktopWidgets::FreeCellNear(float col, float row, WidgetSize size, const Widget* except, int& outCol, int& outRow) const
+bool DesktopWidgets::FreeCellNear(const WidgetGrid& grid, float col, float row, WidgetSize size, const Widget* except, int& outCol, int& outRow) const
 {
     float best = 1e9f;
-    for (int r = 0; r < Rows(); ++r)
-        for (int c = 0; c < Cols(); ++c) {
-            if (!Fits(c, r, size, except))
+    for (int r = 0; r <= grid.rows - WidgetRows(size); ++r)
+        for (int c = 0; c <= grid.cols - WidgetCols(size); ++c) {
+            if (!Fits(grid, c, r, size, except))
                 continue;
             float d = (float(c) - col) * (float(c) - col) + (float(r) - row) * (float(r) - row);
             if (d < best) {
@@ -442,6 +393,7 @@ bool DesktopWidgets::FreeCellNear(float col, float row, WidgetSize size, const W
 
 void DesktopWidgets::Load()
 {
+    const auto grid = Grid();
     widgets_.clear();
     unplaced_.clear();
     std::wstring text = ReadTextFile(LayoutPath());
@@ -449,7 +401,7 @@ void DesktopWidgets::Load()
     auto add = [&](WidgetKind k, WidgetSize s, int c, int r, const WidgetContent& content) {
         if (!WidgetSupports(k, s))
             s = WidgetSize::Small;
-        if (!Fits(c, r, s, nullptr) && !FreeCellNear(float(c), float(r), s, nullptr, c, r))
+        if (!Fits(grid, c, r, s, nullptr) && !FreeCellNear(grid, float(c), float(r), s, nullptr, c, r))
             return false; // no room left on this screen
         Create(k, s, c, r).content = content;
         return true;
@@ -494,6 +446,7 @@ void DesktopWidgets::Load()
         add(WidgetKind::Calendar, WidgetSize::Medium, 0, 1, {});
         add(WidgetKind::Clock, WidgetSize::Medium, 0, 2, {});
     }
+    Build(grid);
 }
 
 void DesktopWidgets::Save() const
@@ -554,8 +507,9 @@ bool DesktopWidgets::Has(const Widget* w) const
     return std::ranges::any_of(widgets_, [&](const auto& p) { return p.get() == w; });
 }
 
-void DesktopWidgets::Build()
+void DesktopWidgets::Build(const WidgetGrid& grid)
 {
+    UpdateSources();
     for (auto& wp : widgets_) {
         Widget& w = *wp;
         if (w.surface)
@@ -566,10 +520,11 @@ void DesktopWidgets::Build()
         w.surface->SetGlassless(material_ == WidgetMaterial::Color); // its own face, no glass under it
         w.surface->paint = [this, &w](Canvas& c) { Paint(w, c); };
         w.surface->message = [this, &w](UINT m, WPARAM wp2, LPARAM lp, LRESULT& r) { return Message(w, m, wp2, lp, r); };
-        Place(w, false);
+        Place(w, false, grid);
         if (w.kind == WidgetKind::Photos)
             LoadPhoto(w, true);
     }
+    Restack();
 }
 
 void DesktopWidgets::Clear()
@@ -580,14 +535,13 @@ void DesktopWidgets::Clear()
     widgets_.clear();
 }
 
-void DesktopWidgets::Place(Widget& w, bool glide)
+void DesktopWidgets::Place(Widget& w, bool glide, const WidgetGrid& grid)
 {
     if (!w.surface)
         return;
-    RECT to = CellRect(w.col, w.row, w.size);
+    RECT to = grid.CellRect(w.col, w.row, w.size);
     if (!w.surface->Visible()) {
         w.surface->Show(to, false, POINT{(to.left + to.right) / 2, (to.top + to.bottom) / 2}, true);
-        Restack();
         return;
     }
     if (!glide) {
@@ -634,13 +588,14 @@ bool DesktopWidgets::Add(WidgetKind kind, WidgetSize size)
     if (!WidgetSupports(kind, size))
         size = WidgetSize::Small;
     int c = 0, r = 0;
-    if (!FreeCellNear(0, 0, size, nullptr, c, r)) {
+    const auto grid = Grid();
+    if (!FreeCellNear(grid, 0, 0, size, nullptr, c, r)) {
         Log(L"widgets: no room for another");
         return false;
     }
     Create(kind, size, c, r);
     if (enabled_)
-        Build();
+        Build(grid);
     Save();
     Log(L"widgets: added %s %s at %d,%d", NameOf(kind), SizeName(size), c, r);
     return true;
@@ -665,6 +620,7 @@ void DesktopWidgets::RemoveNow(Widget& w)
         return;
     std::unique_ptr<Widget> gone = std::move(*it);
     widgets_.erase(it);
+    UpdateSources();
     if (gone->surface)
         gone->surface->Hide(false);
     Save();
@@ -676,12 +632,13 @@ void DesktopWidgets::Resize(Widget& w, WidgetSize size)
     if (w.size == size || !WidgetSupports(w.kind, size))
         return;
     int c = w.col, r = w.row;
-    if (!Fits(c, r, size, &w) && !FreeCellNear(float(c), float(r), size, &w, c, r))
+    const auto grid = Grid();
+    if (!Fits(grid, c, r, size, &w) && !FreeCellNear(grid, float(c), float(r), size, &w, c, r))
         return;
     w.size = size;
     w.col = c;
     w.row = r;
-    Place(w, true);
+    Place(w, true, grid);
     w.surface->Invalidate();
     if (w.kind == WidgetKind::Photos)
         LoadPhoto(w, false); // the same photo, cropped for the new size
@@ -693,7 +650,7 @@ int DesktopWidgets::GripAt(const Widget& w, POINT screen) const
     if (!w.surface || !Resizable(w.kind))
         return 0;
     RECT r = w.surface->Rect();
-    int g = int(std::lround(kGrip * Scale()));
+    int g = int(std::lround(kGrip * w.surface->Scale()));
     if (screen.y < r.bottom - g || !PtInRect(&r, screen))
         return 0;
     return screen.x < r.left + g ? -1 : screen.x >= r.right - g ? 1 : 0;
@@ -703,7 +660,8 @@ int DesktopWidgets::GripAt(const Widget& w, POINT screen) const
 // and that fit where it stands; it glides there at once, as the sizes of the menu do.
 void DesktopWidgets::DragSize(Widget& w, POINT screen)
 {
-    float s = Scale();
+    const auto grid = Grid();
+    float s = grid.scale;
     const RECT& d = w.downRect; // the edges that stay: the top, and the side away from the grip
     float width = float(w.growLeft ? d.right - screen.x : screen.x - d.left) / s;
     float height = float(screen.y - d.top) / s;
@@ -718,9 +676,9 @@ void DesktopWidgets::DragSize(Widget& w, POINT screen)
     int col = -1;
     LONG best = LONG(std::lround((kWidgetCell + kWidgetGap) * s / 2));
     for (int c = std::max(0, w.downCol - 2); c <= w.downCol + 2; ++c) {
-        if (!Fits(c, w.row, size, &w))
+        if (!Fits(grid, c, w.row, size, &w))
             continue;
-        RECT r = CellRect(c, w.row, size);
+        RECT r = grid.CellRect(c, w.row, size);
         LONG off = std::abs(w.growLeft ? r.right - d.right : r.left - d.left);
         if (off <= best) {
             best = off;
@@ -731,27 +689,21 @@ void DesktopWidgets::DragSize(Widget& w, POINT screen)
         return;
     w.size = size;
     w.col = col;
-    Place(w, true);
+    Place(w, true, grid);
     w.surface->Invalidate();
 }
-
-bool DesktopWidgets::IsOurs(HWND h) const
-{
-    DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
-    return pid == GetCurrentProcessId();
-}
-
-// ---- the layer -----------------------------------------------------------------
 
 void CALLBACK DesktopWidgets::OnWinEvent(HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG child, DWORD, DWORD)
 {
     if (!g_widgets || obj != OBJID_WINDOW || child != CHILDID_SELF || !h || GetAncestor(h, GA_ROOT) != h)
         return;
-    if (!g_widgets->restackPosted_) {
-        g_widgets->restackPosted_ = true; // a burst of events, one restack right after it
-        PostMessageW(g_widgets->host_, WM_WIDGET_RESTACK, 0, 0);
-    }
+    g_widgets->RequestRestack();
+}
+
+void DesktopWidgets::RequestRestack()
+{
+    if (!restackPosted_ && enabled_ && !widgets_.empty())
+        restackPosted_ = PostMessageW(host_, WM_WIDGET_RESTACK, 0, 0) != FALSE;
 }
 
 void DesktopWidgets::LogRestackAnomaly(const WidgetStackPlan& plan, HWND fg, DWORD swpErr)
@@ -770,6 +722,7 @@ void DesktopWidgets::LogRestackAnomaly(const WidgetStackPlan& plan, HWND fg, DWO
 
 void DesktopWidgets::Restack()
 {
+    restackPosted_ = false;
     if (!enabled_ || widgets_.empty())
         return;
     zMoving_ = true;
@@ -800,9 +753,7 @@ void DesktopWidgets::OnDisplayChanged()
         monitor_ = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
         Log(L"widgets: display missing; falling back to primary %p", monitor_);
     }
-    for (auto& wd : widgets_)
-        Place(*wd, false);
-    Restack();
+    PlaceAll(false);
 }
 
 LRESULT CALLBACK DesktopWidgets::HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -817,24 +768,14 @@ LRESULT CALLBACK DesktopWidgets::HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 self->Restack();
             else if (w == kGlideTimer)
                 self->Glide();
-            else if (w == kSaveTimer) {
-                KillTimer(h, kSaveTimer);
+            else if (w == kSaveTimer && KillTimer(h, kSaveTimer))
                 self->Save();
-            } else if (w == kCaretTimer) {
-                bool any = false;
-                for (auto& wd : self->widgets_)
-                    if (wd->content.editing) {
-                        wd->content.caretOn = !wd->content.caretOn;
-                        wd->surface->Invalidate();
-                        any = true;
-                    }
-                if (!any)
-                    KillTimer(h, kCaretTimer);
-            }
+            else if (w == kCaretTimer)
+                self->BlinkCaret();
             return 0;
         case WM_WIDGET_RESTACK:
-            self->restackPosted_ = false;
-            self->Restack();
+            if (self->restackPosted_)
+                self->Restack();
             return 0;
         case WM_DISPLAYCHANGE:
         case WM_DPICHANGED: self->OnDisplayChanged(); return 0;
@@ -862,12 +803,16 @@ LRESULT CALLBACK DesktopWidgets::HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
             return 0;
         }
         case WM_WIDGET_WEATHER:
+            if (!self->weather_)
+                return 0;
             self->world_.weather = self->weather_->Latest();
             for (auto& wd : self->widgets_)
                 if (wd->kind == WidgetKind::Weather && wd->surface)
                     wd->surface->Invalidate();
             return 0;
         case WM_WIDGET_BLUETOOTH:
+            if (!self->bluetooth_)
+                return 0;
             self->world_.bluetooth = self->bluetooth_->Latest();
             self->world_.bluetoothRead = self->bluetooth_->Read();
             for (auto& wd : self->widgets_)
@@ -876,6 +821,7 @@ LRESULT CALLBACK DesktopWidgets::HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
             return 0;
         case WM_TIMECHANGE:
             self->world_.city = LocalCity();
+            self->lastTick_ = {};
             self->Tick();
             return 0;
         default: break;
@@ -884,31 +830,55 @@ LRESULT CALLBACK DesktopWidgets::HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcW(h, m, w, l);
 }
 
+void DesktopWidgets::UpdateSources()
+{
+    const auto has = [&](WidgetKind kind) { return std::ranges::any_of(widgets_, [kind](const auto& w) { return w->kind == kind; }); };
+    const bool weather = has(WidgetKind::Weather), bluetooth = has(WidgetKind::Bluetooth);
+    if (weather && !weather_) {
+        weather_ = std::make_unique<WeatherSource>(host_, WM_WIDGET_WEATHER);
+        world_.weather = weather_->Latest();
+    }
+    if (bluetooth && !bluetooth_)
+        bluetooth_ = std::make_unique<BluetoothBatteries>(host_, WM_WIDGET_BLUETOOTH);
+    if (weather_)
+        weather_->SetActive(weather);
+    if (bluetooth_)
+        bluetooth_->SetActive(bluetooth);
+    watchNetwork_ = has(WidgetKind::Network);
+    network_->SetActive(watchNetwork_);
+    const bool system = has(WidgetKind::System), battery = has(WidgetKind::Battery);
+    if (system && !watchSystem_) {
+        cpuTotal_ = 0;
+        SampleSystem();
+    }
+    watchSystem_ = system;
+    if (battery && !watchBattery_ && onStatusRequest)
+        onStatusRequest();
+    watchBattery_ = battery;
+    if (watchNetwork_ || watchSystem_ || has(WidgetKind::Clock) || has(WidgetKind::Digital) || has(WidgetKind::Calendar) || has(WidgetKind::Photos))
+        SetTimer(host_, kTickTimer, 1000, nullptr);
+    else
+        KillTimer(host_, kTickTimer);
+}
+
 void DesktopWidgets::Tick()
 {
     SYSTEMTIME t;
     GetLocalTime(&t);
-    bool minute = t.wMinute != lastMinute_;
-    lastMinute_ = t.wMinute;
-    if ((minute || t.wSecond % 30 == 0) && onStatusRequest)
-        onStatusRequest();
-    bool sample = t.wSecond % 2 == 0 && std::ranges::any_of(widgets_, [](const auto& w) { return w->kind == WidgetKind::System; });
+    const bool day = t.wYear != lastTick_.wYear || t.wMonth != lastTick_.wMonth || t.wDay != lastTick_.wDay;
+    const bool minute = day || t.wHour != lastTick_.wHour || t.wMinute != lastTick_.wMinute;
+    const bool sample = watchSystem_ && (minute || t.wSecond / 2 != lastTick_.wSecond / 2);
+    lastTick_ = t;
     if (sample)
         SampleSystem();
     ULONGLONG now = GetTickCount64();
-    // The forecast is fetched while a weather widget is on the desktop.
-    weather_->SetActive(std::ranges::any_of(widgets_, [](const auto& w) { return w->kind == WidgetKind::Weather; }));
-    // The Bluetooth batteries are read while a Bluetooth widget is.
-    bluetooth_->SetActive(std::ranges::any_of(widgets_, [](const auto& w) { return w->kind == WidgetKind::Bluetooth; }));
-    // The link's rates and the minute of them behind them, once a second while a network widget is up.
-    const bool watching = std::ranges::any_of(widgets_, [](const auto& w) { return w->kind == WidgetKind::Network; });
-    network_->SetActive(watching);
-    if (watching)
+    if (watchNetwork_)
         network_->Sample();
     for (auto& w : widgets_) {
         if (!w->surface)
             continue;
-        if (w->kind == WidgetKind::Clock || minute || (sample && w->kind == WidgetKind::System) || (watching && w->kind == WidgetKind::Network))
+        if (w->kind == WidgetKind::Clock || (minute && w->kind == WidgetKind::Digital) || (day && w->kind == WidgetKind::Calendar) ||
+            (sample && w->kind == WidgetKind::System) || w->kind == WidgetKind::Network)
             w->surface->Invalidate();
         if (w->kind == WidgetKind::Photos && w->photoAt && now - w->photoAt > kPhotoMs)
             LoadPhoto(*w, true);
@@ -973,7 +943,7 @@ void DesktopWidgets::LoadPhoto(Widget& w, bool another)
 {
     if (!w.surface)
         return;
-    float s = Scale();
+    float s = Grid().scale;
     UINT pw = UINT(std::lround(WidgetWidth(w.size) * s)), ph = UINT(std::lround(WidgetHeight(w.size) * s));
     unsigned gen = w.photoGen = ++photoGen_;
     w.photoAt = GetTickCount64(); // no second request while this one runs
@@ -1054,10 +1024,8 @@ bool DesktopWidgets::Message(Widget& w, UINT m, WPARAM wp, LPARAM lp, LRESULT& r
         // Activation still gives editable widgets keyboard focus, without changing their layer.
         auto* pos = reinterpret_cast<WINDOWPOS*>(lp);
         if (!zMoving_) {
-            if (!(pos->flags & SWP_NOZORDER) && !restackPosted_) {
-                restackPosted_ = true;
-                PostMessageW(host_, WM_WIDGET_RESTACK, 0, 0);
-            }
+            if (!(pos->flags & SWP_NOZORDER))
+                RequestRestack();
             pos->flags |= SWP_NOZORDER;
         }
         return false;
@@ -1113,7 +1081,7 @@ bool DesktopWidgets::Message(Widget& w, UINT m, WPARAM wp, LPARAM lp, LRESULT& r
             return true;
         }
         int dx = p.x - w.downAt.x, dy = p.y - w.downAt.y;
-        if (!w.dragging && std::abs(dx) + std::abs(dy) > int(6 * Scale())) {
+        if (!w.dragging && std::abs(dx) + std::abs(dy) > int(6 * w.surface->Scale())) {
             w.dragging = true;
             w.glideMs = 0;
             EndEdit(w);
@@ -1149,21 +1117,14 @@ bool DesktopWidgets::Message(Widget& w, UINT m, WPARAM wp, LPARAM lp, LRESULT& r
             }
         } else if (dragged) {
             // Snaps to the nearest free place of the grid and glides there.
-            RECT cur = w.surface->Rect(), wa = WorkArea();
-            float s = Scale();
-            // Counted from the edge the widget was dropped nearer to, as CellRect places it.
-            float col = (float(cur.left - wa.left) / s - kMargin) / (kWidgetCell + kWidgetGap);
-            if (cur.left + cur.right > wa.left + wa.right)
-                col = float(Cols() - WidgetCols(w.size)) - (float(wa.right - cur.right) / s - kMargin) / (kWidgetCell + kWidgetGap);
-            if (onRight_)
-                col = float(Cols() - WidgetCols(w.size)) - col;
-            float row = (float(cur.top - wa.top) / s - kMargin) / (kWidgetCell + kWidgetGap);
+            const auto grid = Grid();
+            const auto drop = grid.DropCell(w.surface->Rect(), w.size);
             int c = w.col, rr = w.row;
-            if (FreeCellNear(col, row, w.size, &w, c, rr)) {
+            if (FreeCellNear(grid, drop.x, drop.y, w.size, &w, c, rr)) {
                 w.col = c;
                 w.row = rr;
             }
-            Place(w, true);
+            Place(w, true, grid);
             Save();
             Restack();
             Log(L"widgets: %s moved to %d,%d", NameOf(w.kind), w.col, w.row);
@@ -1258,6 +1219,19 @@ void DesktopWidgets::Click(Widget& w, POINT content)
     }
 }
 
+void DesktopWidgets::BlinkCaret()
+{
+    bool any = false;
+    for (auto& w : widgets_)
+        if (w->content.editing) {
+            w->content.caretOn = !w->content.caretOn;
+            w->surface->Invalidate();
+            any = true;
+        }
+    if (!any)
+        KillTimer(host_, kCaretTimer);
+}
+
 void DesktopWidgets::StartEdit(Widget& w, int item)
 {
     WidgetContent& c = w.content;
@@ -1298,7 +1272,7 @@ void DesktopWidgets::EndEdit(Widget& w)
     Save();
     if (w.surface)
         w.surface->Invalidate();
-    PostMessageW(host_, WM_WIDGET_RESTACK, 0, 0); // back under the windows
+    RequestRestack();
 }
 
 void DesktopWidgets::Insert(Widget& w, const std::wstring& s)

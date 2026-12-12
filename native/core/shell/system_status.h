@@ -10,6 +10,7 @@
 
 #include <winrt/base.h>
 
+#include <atomic>
 #include <string>
 #include <thread>
 #include <vector>
@@ -28,7 +29,6 @@ struct LinkRouteInfo {
 int PickPrimaryLink(const std::vector<LinkRouteInfo>& candidates);
 void DeriveNetworkStatus(SystemStatus& status, bool globalOnline, bool globalConnected, const std::wstring& globalNetwork, const WifiState& fallbackWifi);
 
-SystemStatus QuerySystemStatus();
 // One background reader shared by the bar and its panels. A refresh never
 // waits on Core Audio, Network List Manager or WLAN on the UI thread.
 class SystemStatusReader {
@@ -38,10 +38,11 @@ public:
     SystemStatusReader(const SystemStatusReader&) = delete;
     SystemStatusReader& operator=(const SystemStatusReader&) = delete;
     void Refresh();
+    void RefreshVolume();
 
 private:
     void Run();
-    void WatchVolume();
+    void ReadVolume(SystemStatus& status);
     void UnwatchVolume();
     HWND notify_;
     UINT readyMessage_, volumeMessage_;
@@ -49,6 +50,7 @@ private:
     winrt::com_ptr<IAudioEndpointVolume> watched_;
     winrt::com_ptr<IAudioEndpointVolumeCallback> callback_;
     std::wstring watchedEndpointId_;
+    std::atomic<bool> fullRequested_{true};
     std::thread thread_;
 };
 // Changes the default playback volume by `delta` percent points; returns the new level.

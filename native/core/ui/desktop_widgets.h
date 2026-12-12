@@ -13,6 +13,8 @@
 #include "ui/glass_menu.h"
 #include "ui/widget_faces.h"
 
+#include <algorithm>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -25,6 +27,49 @@
 namespace atrium {
 
 struct WidgetStackPlan;
+
+// The monitor and its DPI are sampled together, once per layout or gesture step.
+struct WidgetGrid {
+    static constexpr float kMargin = 24, kStep = kWidgetCell + kWidgetGap;
+    RECT work;
+    float scale;
+    bool onRight;
+    int cols, rows;
+
+    WidgetGrid(RECT area, float dpiScale, BarEdge edge, bool right) : work(area), scale(dpiScale), onRight(right)
+    {
+        const LONG room = LONG(std::lround(90 * scale));
+        switch (edge) {
+        case BarEdge::Top: work.top = std::min(work.bottom, work.top + room); break;
+        case BarEdge::Left: work.left = std::min(work.right, work.left + room); break;
+        case BarEdge::Right: work.right = std::max(work.left, work.right - room); break;
+        default: work.bottom = std::max(work.top, work.bottom - room); break;
+        }
+        cols = std::max(1, int((float(work.right - work.left) / scale - 2 * kMargin + kWidgetGap) / kStep));
+        rows = std::max(1, int((float(work.bottom - work.top) / scale - 2 * kMargin + kWidgetGap) / kStep));
+    }
+
+    // Each half hugs its own edge. Leave the unused width in the middle.
+    RECT CellRect(int col, int row, WidgetSize size) const
+    {
+        const int visual = onRight ? cols - col - WidgetCols(size) : col;
+        const bool right = 2 * visual + WidgetCols(size) >= cols;
+        const float left = right ? float(work.right - work.left) / scale - kMargin - float(cols - visual - WidgetCols(size)) * kStep - WidgetWidth(size) :
+                                   kMargin + float(visual) * kStep;
+        const LONG x = work.left + std::lround(left * scale), y = work.top + std::lround((kMargin + float(row) * kStep) * scale);
+        return {x, y, x + std::lround(WidgetWidth(size) * scale), y + std::lround(WidgetHeight(size) * scale)};
+    }
+
+    D2D1_POINT_2F DropCell(RECT cur, WidgetSize size) const
+    {
+        float col = (float(cur.left - work.left) / scale - kMargin) / kStep;
+        if (cur.left + cur.right > work.left + work.right)
+            col = float(cols - WidgetCols(size)) - (float(work.right - cur.right) / scale - kMargin) / kStep;
+        if (onRight)
+            col = float(cols - WidgetCols(size)) - col;
+        return {col, (float(cur.top - work.top) / scale - kMargin) / kStep};
+    }
+};
 
 class DesktopWidgets {
 public:
@@ -56,7 +101,8 @@ private:
     struct Widget;
     static void CALLBACK OnWinEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
     static LRESULT CALLBACK HostProc(HWND, UINT, WPARAM, LPARAM);
-    void Build();
+    void Build(const WidgetGrid& grid);
+    void UpdateSources();
     void Clear();
     void Load();
     void Save() const;
@@ -67,22 +113,24 @@ private:
     void RemoveNow(Widget& w);
     void Resize(Widget& w, WidgetSize size);
     // The grid in the work area of the bar's monitor.
-    float Scale() const;
-    RECT WorkArea() const;
-    int Cols() const;
-    int Rows() const;
-    int VisualCol(int col, WidgetSize size) const;
-    bool FromRight(int col, WidgetSize size) const;        // placed from the right edge
-    RECT CellRect(int col, int row, WidgetSize size) const; // screen px
-    bool Fits(int col, int row, WidgetSize size, const Widget* except) const; // on the grid, over no widget but `except`
-    bool FreeCellNear(float col, float row, WidgetSize size, const Widget* except, int& outCol, int& outRow) const;
-    void Place(Widget& w, bool glide);
+    WidgetGrid Grid() const;
+    bool Fits(const WidgetGrid& grid, int col, int row, WidgetSize size, const Widget* except) const;
+    bool FreeCellNear(const WidgetGrid& grid, float col, float row, WidgetSize size, const Widget* except, int& outCol, int& outRow) const;
+    void Place(Widget& w, bool glide, const WidgetGrid& grid);
+    void PlaceAll(bool glide);
     void Glide();
+    void RequestRestack();
     void Restack();
     void OnDisplayChanged();
     void LogRestackAnomaly(const WidgetStackPlan& plan, HWND fg, DWORD swpErr);
     void Tick();
-    bool IsOurs(HWND h) const;
+    void BlinkCaret();
+    bool IsOurs(HWND h) const
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        return pid == GetCurrentProcessId();
+    }
     // Bottom corner grips: -1 on the left, 1 on the right, 0 outside either grip.
     int GripAt(const Widget& w, POINT screen) const;
     void DragSize(Widget& w, POINT screen);
@@ -134,7 +182,8 @@ private:
     std::unique_ptr<BluetoothBatteries> bluetooth_;
     std::unique_ptr<NetworkMonitor> network_;
     ChineseCalendar lunar_;
-    int lastMinute_ = -1;
+    SYSTEMTIME lastTick_{};
+    bool watchSystem_ = false, watchNetwork_ = false, watchBattery_ = false;
     uint64_t cpuIdle_ = 0, cpuTotal_ = 0; // the last GetSystemTimes
     unsigned photoGen_ = 0;
     std::mutex photoMu_;
