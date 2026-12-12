@@ -1,5 +1,4 @@
 using System.Numerics;
-using System.Text.Json;
 using Microsoft.UI;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml;
@@ -390,11 +389,8 @@ public sealed partial class MainWindow
 
     // ---- Widgets: the desktop, scaled down, with the widgets where the core puts them ----
 
-    // The core's grid (native/core/ui/desktop_widgets.cpp): cells 164, gaps 16, margins 24, a row's room for the bar.
-    private const double WCell = 164, WGap = 16, WMargin = 24;
     private FileSystemWatcher? _widgetWatcher;
-    private sealed record WidgetCell(string Kind, string Size, int Col, int Row, IReadOnlyList<string> Cities);
-    private WidgetCell[]? _widgetLayout;
+    private WidgetPreviewLayout? _widgetLayout;
     private bool _readingLayout;
     private int _layoutVersion;
 
@@ -581,10 +577,10 @@ public sealed partial class MainWindow
         while (!_updatesClosed && _page == 4)
         {
             int version = _layoutVersion;
-            var cells = await Task.Run(ReadWidgets);
+            var layout = await Task.Run(() => WidgetPreviewLayout.Read(WidgetsPath));
             if (_updatesClosed || _page != 4) break;
             if (version != _layoutVersion) continue;
-            _widgetLayout = cells;
+            _widgetLayout = layout;
             ShowWidgetMap();
             break;
         }
@@ -620,41 +616,32 @@ public sealed partial class MainWindow
         var display = displays.FirstOrDefault(d => d.Id == CurrentSettings.DesktopDisplay)
             ?? displays.FirstOrDefault(d => d.Primary)
             ?? displays.FirstOrDefault();
-        double workW = display is { WorkWidth: > 0, WorkHeight: > 0, Scale: > 0 } ? display.WorkWidth / display.Scale : 1920;
-        double workH = display is { WorkWidth: > 0, WorkHeight: > 0, Scale: > 0 } ? display.WorkHeight / display.Scale : 1032;
-        int cols = Math.Max(1, (int)((workW - 2 * WMargin + WGap) / (WCell + WGap)));
-        int rows = Math.Max(1, (int)((workH - 2 * WMargin - 90 + WGap) / (WCell + WGap)));
+        if (display is not { WorkWidth: > 0, WorkHeight: > 0, Scale: > 0 }) return;
+        var grid = new WidgetPreviewGrid(display.WorkWidth, display.WorkHeight, (float)display.Scale, CurrentSettings.BarEdge, CurrentSettings.WidgetsOnRight);
         double stageW = WidgetStage.ActualWidth > 0 ? WidgetStage.ActualWidth : 760;
-        WidgetStage.Height = Math.Clamp(Math.Round(stageW * workH / workW), 220, 560);
-        double k = stageW / workW, kh = WidgetStage.Height / workH;
+        WidgetStage.Height = Math.Clamp(Math.Round(stageW * display.WorkHeight / display.WorkWidth), 220, 560);
+        double sx = stageW / display.WorkWidth, sy = WidgetStage.Height / display.WorkHeight;
+        double stageH = WidgetStage.Height, kk = Math.Min(sx, sy) * display.Scale;
         if (ContinuousCorners.Original(WidgetStage) is not ImageBrush) WidgetStage.Background = PhotoBrush();
 
-        // The tiles where the core puts them, then the bar at the bottom for scale; all glass.
         var tiles = new List<GlassTile>();
         var faces = new List<(string Kind, string Size, IReadOnlyList<string> Cities)>();
         var cells = new List<(string Kind, string Size, int Col, int Row)>();
-        foreach (var (kind, size, col, row, cities) in _widgetLayout)
+        foreach (var (cell, rect) in grid.Place(_widgetLayout.Cells))
         {
-            int wc = size == "small" ? 1 : 2, wr = size == "large" ? 2 : 1;
-            if (col < 0 || row < 0 || col > cols - wc || row > rows - wr) continue; // the core keeps it aside on this screen
-            double w = wc * WCell + (wc - 1) * WGap, h = wr * WCell + (wr - 1) * WGap;
-            int visualCol = CurrentSettings.WidgetsOnRight ? cols - col - wc : col;
-            bool fromRight = 2 * visualCol + wc >= cols;
-            double left = fromRight ? workW - WMargin - (cols - visualCol - wc) * (WCell + WGap) - w : WMargin + visualCol * (WCell + WGap);
-            double top = WMargin + row * (WCell + WGap);
-            tiles.Add(new GlassTile(left * k, top * kh, w * k, h * kh, 22 * Math.Min(k, kh)));
-            faces.Add((kind, size, cities));
-            cells.Add((kind, size, col, row));
+            tiles.Add(new GlassTile(rect.X * sx, rect.Y * sy, rect.W * sx, rect.H * sy, 22 * kk));
+            faces.Add((cell.Kind, cell.Size, cell.Cities));
+            cells.Add((cell.Kind, cell.Size, cell.Col, cell.Row));
         }
-        double barW = 560 * k, barH = Math.Max(4, CurrentSettings.Height * kh);
-        var bar = new GlassTile((stageW - barW) / 2, WidgetStage.Height - barH - Math.Max(2, CurrentSettings.Margin * kh), barW, barH, barH / 2);
+        var bounds = grid.Bar(CurrentSettings.Width, CurrentSettings.Height, CurrentSettings.Margin);
+        double barW = bounds.W * sx, barH = bounds.H * sy;
+        var bar = new GlassTile(bounds.X * sx, bounds.Y * sy, barW, barH, Math.Min(Math.Min(barW, barH) / 2, CurrentSettings.CornerRadius * kk));
+        bool showBar = CurrentSettings.Bar;
         int shown = tiles.Count;
-        double stageH = WidgetStage.Height, kk = Math.Min(k, kh);
         int photoGeneration = Photo.Generation;
         int layoutVersion = _layoutVersion;
-        var placed = new List<(string Kind, string Size, int Col, int Row)>(cells);
         // Each widget carries its own piece of glass, so that it can come, go and move over the picture.
-        PostTiles(WidgetMap, stageW, stageH, kk, [.. tiles, bar], null, frame =>
+        PostTiles(WidgetMap, stageW, stageH, kk, showBar ? [.. tiles, bar] : tiles, null, frame =>
         {
             if (_updatesClosed || _page != 4 || layoutVersion != _layoutVersion) return;
             frame.Apply(WidgetStage);
@@ -663,61 +650,29 @@ public sealed partial class MainWindow
             WidgetMap.Height = stageH;
             WidgetMap.Clip = new RectangleGeometry { Rect = new Rect(0, 0, stageW, stageH) };
             double pad = Math.Round(GlassSpec.InsetDip * kk * frame.Rs) / frame.Rs;
-            PlaceMapCards(tiles, faces, placed, frame, pad);
-            _mapBar ??= new Image { Stretch = Stretch.Fill, IsHitTestVisible = false };
-            if (_mapBar.Parent == null) WidgetMap.Children.Add(_mapBar);
-            _mapBar.Source = frame.Overlay(tiles.Count);
-            _mapBar.Width = bar.W + 2 * pad;
-            _mapBar.Height = bar.H + 2 * pad;
-            Canvas.SetLeft(_mapBar, bar.X - pad);
-            Canvas.SetTop(_mapBar, bar.Y - pad);
+            PlaceMapCards(tiles, faces, cells, frame, pad);
+            if (showBar)
+            {
+                _mapBar ??= new Image { Stretch = Stretch.Fill, IsHitTestVisible = false };
+                if (_mapBar.Parent == null) WidgetMap.Children.Add(_mapBar);
+                _mapBar.Source = frame.Overlay(tiles.Count);
+                _mapBar.Width = bar.W + 2 * pad;
+                _mapBar.Height = bar.H + 2 * pad;
+                Canvas.SetLeft(_mapBar, bar.X - pad);
+                Canvas.SetTop(_mapBar, bar.Y - pad);
+            }
+            else if (_mapBar != null)
+            {
+                WidgetMap.Children.Remove(_mapBar);
+            }
             Ready("widgets", photoGeneration);
         }, overlays: true, scaled: true);
 
         WidgetMapCaption.Text = !CurrentSettings.Widgets ? Loc.T("Desktop widgets are off")
+            : !_widgetLayout.Available ? Loc.T("Unavailable")
             : shown == 0 ? Loc.T("No widgets yet")
             : Loc.F("{0} widget(s)", shown);
         WidgetMap.Opacity = CurrentSettings.Widgets ? 1 : 0.5;
-    }
-
-    private static WidgetCell[] ReadWidgets()
-    {
-        JsonElement root = default;
-        try { root = JsonElement.Parse(File.ReadAllText(WidgetsPath)); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-        catch (System.Text.Json.JsonException) { }
-        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("widgets", out var list) || list.ValueKind != JsonValueKind.Array) return [];
-        var cells = new List<WidgetCell>();
-        foreach (var e in list.EnumerateArray())
-        {
-            if (e.ValueKind != JsonValueKind.Object || !e.TryGetProperty("kind", out var type) ||
-                type.ValueKind != JsonValueKind.String || type.GetString() is not { Length: > 0 } kind)
-            {
-                continue;
-            }
-            string size = "small";
-            if (e.TryGetProperty("size", out var extent))
-            {
-                if (extent.ValueKind != JsonValueKind.String || extent.GetString() is not ("small" or "medium" or "large")) continue;
-                size = extent.GetString()!;
-            }
-            if (!Coordinate(e, "col", out int col) || !Coordinate(e, "row", out int row)) continue;
-            string[] cities = e.TryGetProperty("cities", out var a) && a.ValueKind == JsonValueKind.Array
-                ? [.. a.EnumerateArray().Where(c => c.ValueKind == JsonValueKind.String).Select(c => c.GetString()!)]
-                : [];
-            cells.Add(new WidgetCell(kind, size, col, row, cities));
-        }
-        return [.. cells];
-
-        static bool Coordinate(JsonElement cell, string property, out int value)
-        {
-            value = 0;
-            if (!cell.TryGetProperty(property, out var node)) return true;
-            if (node.ValueKind != JsonValueKind.Number || !node.TryGetDouble(out double n) || n is < 0 or > int.MaxValue || n != Math.Truncate(n)) return false;
-            value = (int)n;
-            return true;
-        }
     }
 
     private void OnHideBodyToggled(object sender, RoutedEventArgs e)
