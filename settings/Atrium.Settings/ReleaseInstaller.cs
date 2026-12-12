@@ -339,6 +339,9 @@ internal static class ReleaseInstaller
 
     internal static void Restart(Prepared ready, bool startCore)
     {
+        IntPtr host = FindWindow("AtriumCoreHost", null);
+        if (host != IntPtr.Zero && GetWindowThreadProcessId(host, out uint pid) != 0 && !ProcessImage.Matches(pid, CoreClient.CoreExe()))
+            throw new IOException(Loc.T("Close Atrium Plus running from another location before installing the update."));
         string finder = Path.Combine(InstallDirectory, "Finder", "AtriumFinder.exe");
         bool finderRunning = false;
         foreach (var process in Process.GetProcessesByName("AtriumFinder"))

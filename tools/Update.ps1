@@ -90,13 +90,14 @@ function Add-ExpectedHash($Map, [string]$Rel, [string]$Sha) {
     [void]$Map[$Rel].Add($Sha)
 }
 
-function Read-PackageManifest([string]$RootDir, [string]$Label, [switch]$VerifyHashes, [string]$Version = '') {
+function Read-PackageManifest([string]$RootDir, [string]$Label, [string]$Version = '') {
     $manifestPath = Join-Path $RootDir 'package-manifest.json'
     if (!(Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
         throw "${Label}缺少 package-manifest.json。"
     }
+    $json = [IO.File]::ReadAllText($manifestPath)
     try {
-        $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $manifest = $json | ConvertFrom-Json
     } catch {
         throw "${Label}的 package-manifest.json 已损坏：$($_.Exception.Message)"
     }
@@ -117,19 +118,28 @@ function Read-PackageManifest([string]$RootDir, [string]$Label, [switch]$VerifyH
         if ($map.ContainsKey($norm)) { throw "${Label}的 package-manifest.json 包含重复路径：$norm" }
         $expected = [string]$entry.sha256
         Add-ExpectedHash $map $norm $expected
-        if ($VerifyHashes) {
-            $full = Join-Path $RootDir $norm
-            if (!(Test-Path -LiteralPath $full -PathType Leaf)) { throw "${Label}缺少清单文件：$norm" }
-            $actual = Get-FileSha256 $full
-            if ($actual -cne $expected) { throw "${Label}文件校验失败：$norm" }
-        }
     }
     return $map
 }
 
+function Assert-PackageHashes([string]$RootDir, $Files) {
+    foreach ($rel in $Files.Keys) {
+        $full = Join-Path $RootDir $rel
+        if (!(Test-Path -LiteralPath $full -PathType Leaf)) { throw "新安装包缺少清单文件：$rel" }
+        if (!$Files[$rel].Contains((Get-FileSha256 $full))) { throw "新安装包文件校验失败：$rel" }
+    }
+}
+
+function Test-PackageReadFailure([Exception]$Exception) {
+    $cause = $Exception.GetBaseException()
+    if ($cause -is [IO.FileNotFoundException] -or $cause -is [IO.DirectoryNotFoundException]) { return $false }
+    return $cause -is [IO.IOException] -or $cause -is [UnauthorizedAccessException]
+}
+
 function Read-LegacyHashCatalog([string]$CatalogPath, [string]$RootDir) {
+    $json = [IO.File]::ReadAllText($CatalogPath)
     try {
-        $catalog = Get-Content -LiteralPath $CatalogPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $catalog = $json | ConvertFrom-Json
     } catch {
         throw "已知旧版清单已损坏：$($_.Exception.Message)"
     }
@@ -288,10 +298,36 @@ function Get-ProgramProcesses([string]$Executable) {
     }
 }
 
-function Assert-FinderClosed {
+function Assert-SessionCoreLocation([string]$Executable) {
+    $programName = [IO.Path]::GetFileNameWithoutExtension($Executable)
+    $current = [Diagnostics.Process]::GetCurrentProcess()
+    try {
+        foreach ($process in @(Get-Process -Name $programName -ErrorAction SilentlyContinue)) {
+            if ($process.SessionId -eq $current.SessionId -and
+                ![string]::Equals($process.Path, $Executable, [StringComparison]::OrdinalIgnoreCase)) {
+                throw '请先退出另一位置正在运行的 Atrium Plus，再安装更新。'
+            }
+        }
+    } finally { $current.Dispose() }
+}
+
+function Assert-UpdateProcesses {
+    $sessionCore = $null
+    if ($StartCore -eq '0' -and [Threading.Mutex]::TryOpenExisting('Local\Atrium.Core', [ref]$sessionCore)) {
+        try { Assert-SessionCoreLocation $coreExe }
+        finally { $sessionCore.Dispose() }
+    }
     if (Get-ProgramProcesses (Join-Path $install 'Finder\AtriumFinder.exe')) {
         throw '请等待访达完成文件操作，关闭此安装目录的访达窗口后重试更新。'
     }
+}
+
+function Wait-SettingsExit([int]$ProcessId) {
+    $settingsProcess = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (!$settingsProcess) { return }
+    try {
+        if (!$settingsProcess.WaitForExit(30000)) { throw '设置中心尚未退出，更新未安装。' }
+    } finally { $settingsProcess.Dispose() }
 }
 
 function Write-Result([string]$ErrorText) {
@@ -366,7 +402,9 @@ try {
     $coreExe = Join-Path $install 'Atrium.exe'
     $settingsExe = Join-Path $install 'Settings\Atrium.Settings.exe'
     if (![IO.File]::Exists($coreExe) -or ![IO.File]::Exists($settingsExe)) { throw '找不到完整的 Atrium 程序文件。' }
-    Assert-FinderClosed
+    # 旧版设置中心可能在异目录的核心运行时发起更新。先等它退出，失败提示才会由新窗口读取。
+    if ($StartCore -eq '0') { Wait-SettingsExit $WaitForProcessId }
+    Assert-UpdateProcesses
     $downloadMutex = New-Object System.Threading.Mutex($false, "Local\Atrium.Update.$installHash")
     if (!(Enter-UpdateMutex $downloadMutex 30000)) { throw '后台更新仍在准备，请稍后重试。' }
     try {
@@ -378,10 +416,11 @@ try {
     } finally { $downloadMutex.ReleaseMutex() }
     $checkingPackage = $true
     $packageManifestHash = Get-FileSha256 (Join-Path $package 'package-manifest.json')
-    $newFiles = Read-PackageManifest $package '新安装包' -VerifyHashes -Version $version
+    $newFiles = Read-PackageManifest $package '新安装包' -Version $version
     if (!$newFiles.ContainsKey('Atrium.exe') -or !$newFiles.ContainsKey('Settings\Atrium.Settings.exe')) {
         throw '更新包清单缺少 Atrium 程序文件，请重新下载。'
     }
+    Assert-PackageHashes $package $newFiles
     $checkingPackage = $false
     $oldManifestPath = Join-Path $install 'package-manifest.json'
     $hasOldManifest = Test-Path -LiteralPath $oldManifestPath -PathType Leaf
@@ -462,9 +501,8 @@ try {
     if ((Get-FileSha256 (Join-Path $incoming 'package-manifest.json')) -cne $packageManifestHash) {
         throw '更新包清单在准备期间发生变化，请重新检查更新。'
     }
-    $settingsProcess = Get-Process -Id $WaitForProcessId -ErrorAction SilentlyContinue
-    if ($settingsProcess -and !$settingsProcess.WaitForExit(30000)) { throw '设置中心尚未退出，更新未安装。' }
-    Assert-FinderClosed
+    if ($StartCore -eq '1') { Wait-SettingsExit $WaitForProcessId }
+    Assert-UpdateProcesses
     $coreRunning = @(Get-ProgramProcesses $coreExe)
     if ($coreRunning.Count) {
         $instances = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='Atrium.exe'" |
@@ -486,7 +524,7 @@ try {
             if (!$process.WaitForExit(5000)) { throw "请关闭 $exe 后重试更新。" }
         }
     }
-    Assert-FinderClosed
+    Assert-UpdateProcesses
     Assert-TemporaryPath $backup
     Assert-TemporaryPath $incoming
     $backupStarted = $true
@@ -555,6 +593,8 @@ try {
     Write-Result ''
 } catch {
     $failure = $_.Exception.Message
+    $readFailure = $checkingPackage -and (Test-PackageReadFailure $_.Exception)
+    if ($readFailure) { $failure = "暂时无法读取更新包，请稍后重试。$failure" }
     if ($confirmed -and [IO.Directory]::Exists($backup)) { $failure += " 旧版副本位于 $backup。" }
     if ($backupStarted -and !$confirmed) {
         $rollbackErrors = New-Object 'System.Collections.Generic.List[string]'
@@ -626,7 +666,7 @@ try {
     }
     Write-Result $failure
     if ($claimed -and !$confirmed) {
-        if ($checkingPackage) {
+        if ($checkingPackage -and !$readFailure) {
             [IO.File]::Delete($claimPath)
         } elseif (Enter-UpdateMutex $downloadMutex 30000) {
             try {

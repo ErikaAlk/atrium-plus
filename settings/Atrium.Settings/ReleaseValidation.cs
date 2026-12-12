@@ -78,6 +78,7 @@ internal static class ReleaseValidation
 
     private static Version ReadFileVersion(string path)
     {
+        using var guard = File.OpenRead(path);
         var info = FileVersionInfo.GetVersionInfo(path);
         return new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart, info.FilePrivatePart);
     }
@@ -251,12 +252,14 @@ internal static class ReleaseValidation
         string? workDirectory,
         Action<Exception>? logError = null) where T : class
     {
+        // 清单和版本核验主动抛出的 IOException 使用 COR_E_IO。文件占用等系统错误保留就绪记录。
+        const int ManagedIOException = unchecked((int)0x80131620);
         try
         {
             return readPrepared();
         }
-        catch (Exception error) when (error is IOException or JsonException or FormatException
-            or InvalidDataException or ArgumentException)
+        catch (Exception error) when (error is JsonException or FormatException or InvalidDataException or ArgumentException
+            or FileNotFoundException or DirectoryNotFoundException or IOException { HResult: ManagedIOException })
         {
             logError?.Invoke(error);
             try { if (File.Exists(statePath)) File.Delete(statePath); }
