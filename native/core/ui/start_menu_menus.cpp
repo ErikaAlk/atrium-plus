@@ -1,4 +1,4 @@
-// Start menu's popup menus and Windows Start sync.
+// Start menu's popup menus, Windows Start sync and layout refresh.
 #include "ui/start_menu.h"
 
 #include "localization.h"
@@ -68,6 +68,61 @@ void MergeWindowsFolder(std::vector<StartTile>& tiles, const CatalogFolder& f, b
 }
 
 } // namespace
+
+void StartMenu::Rebuild()
+{
+    ClearItemHits();
+    std::vector<Tile> oldTiles;
+    oldTiles.swap(tiles_);
+    std::vector<Row> oldRows;
+    if (Listing())
+        oldRows.swap(query_.empty() ? list_ : results_);
+    std::map<std::wstring, const CatalogApp*> known;
+    for (const CatalogApp& a : view_->apps)
+        known.emplace(a.id, &a);
+    for (const CatalogApp& a : view_->pins)
+        known.emplace(a.id, &a);
+    SyncWindowsPins();
+    if (!layout_.custom)
+        BuildDefaultTiles();
+    else
+        BuildCustomTiles(known);
+    std::vector<std::wstring> ids;
+    for (const Tile& t : tiles_) {
+        // A folder's apps are read ahead with the tiles': opening it must find them there.
+        if (!t.folder) {
+            ids.push_back(t.key);
+            continue;
+        }
+        for (const CatalogApp& a : t.apps)
+            ids.push_back(a.id);
+    }
+    catalog_.SetStartIds(std::move(ids));
+    if (allApps_)
+        list_ = AllApps();
+    if (!query_.empty())
+        results_ = Results();
+
+    const StartMenuRefresh refresh{oldTiles, tiles_, layout_.custom};
+    const int oldFolder = folder_;
+    folder_ = refresh.TileIndex(oldFolder);
+    page_ = std::clamp(page_, 0, Pages() - 1);
+    if (oldFolder >= 0 && !folderClosing_) {
+        sel_ = refresh.FolderItem(oldFolder, folder_, sel_);
+        folderPage_ = sel_ >= 0 ? sel_ / (FolderCols() * FolderRows()) : std::clamp(folderPage_, 0, FolderPages() - 1);
+    } else if (Listing()) {
+        sel_ = refresh.RowIndex(oldRows, RowsShown(), sel_, !query_.empty());
+        EnsureVisible();
+    } else {
+        sel_ = refresh.TileIndex(sel_);
+        if (sel_ >= 0)
+            page_ = sel_ / PerPage();
+    }
+    if (folder_ < 0)
+        folderClosing_ = false;
+    if (naming_)
+        RefreshNaming();
+}
 
 void StartMenu::OpenSyncMenu()
 {
@@ -298,8 +353,11 @@ void StartMenu::RunContextCommand(int cmd, const CatalogApp& app, const std::wst
         break;
     case kUngroup:
     case kRemoveFolder:
-        if (folder_ >= 0 && tiles_[size_t(folder_)].key == folderKey)
-            folder_ = -1, folderClosing_ = naming_ = false;
+        if (folder_ >= 0 && tiles_[size_t(folder_)].key == folderKey) {
+            folder_ = -1;
+            folderClosing_ = naming_ = false;
+            sel_ = kStartSelectionLost;
+        }
         Arrange([&](std::vector<StartTile>& tiles) {
             if (cmd == kRemoveFolder)
                 RemoveStartFolder(tiles, folderKey);
@@ -349,8 +407,11 @@ void StartMenu::StartNaming(const std::wstring& key)
             begin(tiles_[size_t(folder_)].key, L"ftitle", tiles_[size_t(folder_)].name);
         return;
     }
-    if (Listing())
+    if (Listing()) {
+        ClearItemHits();
+        sel_ = -1;
         query_.clear(), composition_.clear(), results_.clear(), allApps_ = searchFocused_ = false;
+    }
     for (size_t i = 0; i < tiles_.size(); ++i) {
         if (!tiles_[i].folder && tiles_[i].key == key) {
             if (folder_ >= 0)
@@ -368,6 +429,34 @@ void StartMenu::StartNaming(const std::wstring& key)
                     return;
                 }
     }
+}
+
+void StartMenu::RefreshNaming()
+{
+    if (namingHit_ == L"ftitle") {
+        if (folder_ >= 0) {
+            namingKey_ = tiles_[size_t(folder_)].key;
+            return;
+        }
+    } else if (namingHit_.starts_with(L"tile:")) {
+        const auto tile = std::ranges::find(tiles_, namingKey_, &Tile::key);
+        if (tile != tiles_.end()) {
+            const int index = int(tile - tiles_.begin());
+            namingHit_ = L"tile:" + std::to_wstring(index);
+            page_ = index / PerPage();
+            return;
+        }
+    } else if (folder_ >= 0) {
+        const auto& apps = tiles_[size_t(folder_)].apps;
+        const auto app = std::ranges::find(apps, namingKey_, &CatalogApp::id);
+        if (app != apps.end()) {
+            const int index = int(app - apps.begin());
+            namingHit_ = L"fapp:" + std::to_wstring(index);
+            folderPage_ = index / (FolderCols() * FolderRows());
+            return;
+        }
+    }
+    FinishNaming(false);
 }
 
 void StartMenu::FinishNaming(bool keep)

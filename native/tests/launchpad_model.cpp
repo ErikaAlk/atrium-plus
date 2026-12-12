@@ -1,4 +1,5 @@
 #include "ui/launchpad_model.h"
+#include "ui/start_menu_selection.h"
 #include "app_menus.h"
 #include "shell/shell_icon.h"
 
@@ -96,6 +97,33 @@ void TestAppSearch()
     Check(AppQuery(L"").Matches(calc), "empty query matches any app");
 }
 
+void TestStartSelection(const CatalogApp& a, const CatalogApp& b, const CatalogApp& c, const CatalogApp& d)
+{
+    const std::vector<StartMenuRow> rows{{0, -1, a}, {0, -1, b}};
+    const std::vector<StartMenuRow> updated{{0, 1, {}}, {0, -1, a}, {0, -1, b}};
+    const std::vector<StartMenuRow> removed{{0, -1, a}, {0, -1, c}};
+    const std::vector<StartMenuTile> before{{a.id, a.name, a, {}, false}, {b.id, b.name, b, {}, false}};
+    const std::vector<StartMenuTile> after{{c.id, c.name, c, {}, false}, {L"folder:1", L"记事本", {}, {a, d}, true}, before[1]};
+    const StartMenuRefresh refresh{before, after, true};
+    Check(refresh.TileIndex(1) == 2 && refresh.TileIndex(0) == -1, "grid follows the application, never the previous slot");
+    Check(refresh.RowIndex(rows, updated, 1, true) == 2, "a folder inserted before the selected application keeps keyboard focus");
+    Check(refresh.RowIndex(rows, updated, -1, true) == 1, "the implicit first search result also has an identity");
+    const int lost = refresh.RowIndex(rows, removed, 1, true);
+    Check(StartRowIndex(lost, true) < 0 && StartRowIndex(refresh.RowIndex(removed, updated, lost, true), true) < 0,
+          "removing a result inhibits Enter across later refreshes");
+    Check(StartRowIndex(-1, true) == 0 && StartRowIndex(-1, false) < 0, "typing a fresh query enables the default result");
+
+    const std::vector<StartMenuTile> reordered{{L"folder:1", L"记事本", {}, {c, a, d}, true}, before[1]};
+    const StartMenuRefresh custom{after, reordered, true};
+    const std::vector<StartMenuRow> indexed{{L'J', -1, {}}, {0, 0, {}}, {0, -1, b}};
+    Check(custom.RowIndex(updated, indexed, 0, false) == 1, "a moved folder keeps its identity across a letter heading");
+    Check(custom.FolderItem(1, custom.TileIndex(1), 1) == 2, "a folder follows the selected shortcut after insertion");
+    const StartMenuRefresh reverse{reordered, after, true};
+    Check(reverse.FolderItem(0, reverse.TileIndex(0), 0) < 0, "a removed shortcut leaves its folder unselected");
+    const std::vector<StartMenuTile> windows{{L"folder:1", L"其他", {}, {b, c}, true}, {L"folder:2", L"记事本", {}, {d, a}, true}};
+    Check(StartMenuRefresh{reordered, windows, false}.TileIndex(0) == 1, "Windows folder numbers can change between scans");
+}
+
 void TestCatalogRefresh()
 {
     namespace fs = std::filesystem;
@@ -113,7 +141,7 @@ void TestCatalogRefresh()
         winrt::check_hresult(link->SetIconLocation(icons.c_str(), icon));
         winrt::check_hresult(link.as<IPersistFile>()->Save(path.c_str(), TRUE));
     };
-    const auto a = dir / L"记事本 A.lnk", b = dir / L"记事本 B.lnk", c = dir / L"记事本 C.lnk";
+    const auto a = dir / L"记事本 A.lnk", b = dir / L"记事本 B.lnk", c = dir / L"记事本 C.lnk", d = dir / L"记事本 D.lnk";
     save(a, 0);
     save(b, 0);
     CatalogSnapshot first;
@@ -137,6 +165,7 @@ void TestCatalogRefresh()
     Check(!custom.ShortcutsChanged({b.wstring()}), "unchanged pinned link outside Programs");
 
     save(c, 0);
+    save(d, 0);
     save(b, 3);
     fs::last_write_time(b, fs::last_write_time(b) + std::chrono::seconds(2));
     Check(custom.ShortcutsChanged({b.wstring()}), "changed pinned link outside Programs");
@@ -144,6 +173,7 @@ void TestCatalogRefresh()
     auto updated = layout;
     updated.apps.insert(updated.apps.begin(), CatalogApp{L"记事本 C", c.wstring()});
     updated.IndexIcons();
+    TestStartSelection(first.apps[0], first.apps[1], updated.apps[0], {d.stem().wstring(), d.wstring()});
     Check(RestoreLaunchpadSelection(updated.apps, selected, 2, page) == 2 && page == 1, "selected app stays visible after moving to next page");
     Check(updated.IconChanged(layout, selected) && !updated.IconChanged(layout, a.wstring()), "invalidate only changed shortcut pixels");
     Check(cached.Expired(layout, updated) == std::vector<std::wstring>{L"b32", L"b64"}, "release all old sizes of changed shortcut");
@@ -153,7 +183,7 @@ void TestCatalogRefresh()
     removed.IndexIcons();
     Check(RestoreLaunchpadSelection(removed.apps, selected, 2, page) == -1 && page == 0, "Enter cannot open another app after removal");
     Check(cached.Expired(updated, removed) == std::vector<std::wstring>{L"b32"}, "release removed shortcut bitmap");
-    Check(fs::remove(a) && fs::remove(b) && fs::remove(c) && fs::remove(dir), "remove test shortcuts");
+    Check(fs::remove(a) && fs::remove(b) && fs::remove(c) && fs::remove(d) && fs::remove(dir), "remove test shortcuts");
 }
 
 void TestMoveSelection()

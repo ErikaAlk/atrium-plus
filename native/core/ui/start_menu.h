@@ -24,6 +24,7 @@
 #include "shell/system_status.h"
 #include "shell/task_model.h"
 #include "ui/glass_menu.h"
+#include "ui/start_menu_selection.h"
 #include "ui/surface.h"
 
 #include <functional>
@@ -87,20 +88,8 @@ private:
         D2D1_RECT_F rect; // DIP, content coordinates
         std::wstring id;
     };
-    // A tile of the grid: an app, or a folder of apps.
-    struct Tile {
-        std::wstring key; // the app's id, or the folder's
-        std::wstring name;
-        CatalogApp app;
-        std::vector<CatalogApp> apps; // a folder's
-        bool folder = false;
-    };
-    // A line of the search results or of the A-Z list.
-    struct Row {
-        wchar_t letter = 0; // a heading of the list (no app)
-        int folder = -1;    // a folder: its tile
-        CatalogApp app;
-    };
+    using Tile = StartMenuTile;
+    using Row = StartMenuRow;
     struct PowerRow {
         const wchar_t* glyph;
         const wchar_t* name;
@@ -146,6 +135,8 @@ private:
 
     // The tiles, the rows.
     void Rebuild();
+    void ClearItemHits();
+    void RefreshSearch();
     void BuildDefaultTiles();
     void BuildCustomTiles(const std::map<std::wstring, const CatalogApp*>& known);
     void SyncWindowsPins();            // tiles_ from the layout (or the Windows pins) and the catalog
@@ -155,6 +146,7 @@ private:
     int Pages() const;
     int FolderPages() const;
     void SetPage(int page);
+    void SetFolderPage(int page);
     // Changing the arrangement: the Windows pins copied in first, saved after.
     void Arrange(const std::function<void(std::vector<StartTile>&)>& change);
     // The sync button: what is pinned to the Windows start menu, and the All apps list's folders
@@ -213,6 +205,7 @@ private:
     void OpenFolder(int tile);
     void CloseFolder();
     void StartNaming(const std::wstring& key = L"");
+    void RefreshNaming();
     void FinishNaming(bool keep);
 
     // Dragging tiles; resizing.
@@ -240,6 +233,7 @@ private:
     void RunPower(int index);
     std::wstring HitAt(POINT pt) const;
     const std::vector<Row>& RowsShown() const { return query_.empty() ? list_ : results_; }
+    int SelectedRow() const { return folder_ >= 0 && !folderClosing_ ? -1 : StartRowIndex(sel_, !query_.empty()); }
     bool Listing() const { return !query_.empty() || allApps_; }
     void MoveSelection(int dx, int dy);
     void EnsureVisible();
@@ -278,6 +272,7 @@ private:
     float scroll_ = 0, scrollTarget_ = 0, contentH_ = 0;
     int sel_ = -1;
     std::wstring hover_, pressed_;
+    std::optional<std::wstring> contextPress_;
     std::vector<Hit> hits_;
     SystemStatus status_;
     HWND previous_ = nullptr;

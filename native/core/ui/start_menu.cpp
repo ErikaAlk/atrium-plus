@@ -24,6 +24,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <utility>
 
 namespace atrium {
 
@@ -514,11 +515,8 @@ void StartMenu::Refresh(bool listChanged, bool syncComplete)
     const bool changed = UpdateCatalog();
     if (!surface_.Visible() && !pendingSync_.ready)
         return;
-    if (changed) {
-        if (pressed_.starts_with(L"row:"))
-            pressed_.clear();
+    if (changed)
         Rebuild();
-    }
     if (pendingSync_.ready) {
         auto sync = pendingSync_;
         pendingSync_ = {};
@@ -581,42 +579,33 @@ void StartMenu::BuildCustomTiles(const std::map<std::wstring, const CatalogApp*>
     }
 }
 
-void StartMenu::Rebuild()
+void StartMenu::ClearItemHits()
 {
-    const std::wstring openKey = folder_ >= 0 && folder_ < int(tiles_.size()) ? tiles_[size_t(folder_)].key : L"";
-    std::map<std::wstring, const CatalogApp*> known;
-    for (const CatalogApp& a : view_->apps)
-        known.emplace(a.id, &a);
-    for (const CatalogApp& a : view_->pins)
-        known.emplace(a.id, &a);
-    SyncWindowsPins();
-    tiles_.clear();
-    if (!layout_.custom)
-        BuildDefaultTiles();
-    else
-        BuildCustomTiles(known);
-    std::vector<std::wstring> ids;
-    for (const Tile& t : tiles_) {
-        // A folder's apps are read ahead with the tiles': opening it must find them there.
-        if (!t.folder) {
-            ids.push_back(t.key);
-            continue;
-        }
-        for (const CatalogApp& a : t.apps)
-            ids.push_back(a.id);
+    // 重绘前，旧坐标中的行号和网格位置已经失效。
+    auto item = [](const std::wstring& id) { return id.starts_with(L"row:") || id.starts_with(L"tile:") || id.starts_with(L"fapp:") || id == L"ftitle"; };
+    std::erase_if(hits_, [&](const Hit& hit) { return item(hit.id); });
+    std::erase_if(hoverAnim_, [&](const auto& entry) { return item(entry.first); });
+    if (item(rippleId_))
+        rippleId_.clear();
+    if (item(pressed_))
+        pressed_.clear();
+    if (item(hover_))
+        hover_.clear();
+    contextPress_.reset();
+    if (drag_.armed) {
+        drag_.armed = false;
+        if (GetCapture() == surface_.Hwnd())
+            ReleaseCapture();
     }
-    catalog_.SetStartIds(std::move(ids));
-    folder_ = -1;
-    for (size_t i = 0; i < tiles_.size() && !openKey.empty(); ++i)
-        if (tiles_[i].key == openKey)
-            folder_ = int(i);
-    if (folder_ < 0)
-        folderClosing_ = naming_ = false;
-    if (allApps_)
-        list_ = AllApps();
-    if (!query_.empty())
-        results_ = Results();
-    page_ = std::clamp(page_, 0, Pages() - 1);
+}
+
+void StartMenu::RefreshSearch()
+{
+    ClearItemHits();
+    results_ = Results();
+    sel_ = -1;
+    scroll_ = scrollTarget_ = 0;
+    surface_.Invalidate();
 }
 
 void StartMenu::Restage()
@@ -732,6 +721,17 @@ void StartMenu::SetPage(int page)
     surface_.Invalidate();
 }
 
+void StartMenu::SetFolderPage(int page)
+{
+    const int next = std::clamp(page, 0, FolderPages() - 1);
+    if (next == folderPage_)
+        return;
+    folderPage_ = next;
+    sel_ = -1;
+    ClearItemHits();
+    surface_.Invalidate();
+}
+
 bool StartMenu::Hidden(const std::wstring& id) const { return std::ranges::find(layout_.hidden, id) != layout_.hidden.end(); }
 
 void StartMenu::SetHidden(const CatalogApp& app, bool hidden)
@@ -754,6 +754,7 @@ void StartMenu::SetHidden(const CatalogApp& app, bool hidden)
 void StartMenu::ShowHidden()
 {
     // The A-Z list, at its hidden apps.
+    ClearItemHits();
     allApps_ = true;
     query_.clear();
     results_.clear();
@@ -1206,7 +1207,7 @@ void StartMenu::PaintRows(Canvas& c, const Theme& t, const std::vector<Row>& row
     if (shown <= 0.01f)
         return;
     const int rowPx = int(std::lround(kRowIcon * c.scale * 1.1f));
-    const bool firstIsDefault = !query_.empty() && sel_ < 0;
+    const int selectedRow = SelectedRow();
     c.Clip(D2D1::RectF(0, kListTop, w, bottom));
     int staged = 0;
     float y = kListTop - scroll_;
@@ -1235,7 +1236,7 @@ void StartMenu::PaintRows(Canvas& c, const Theme& t, const std::vector<Row>& row
             continue;
         }
         const std::wstring id = L"row:" + std::to_wstring(i);
-        const bool selected = int(i) == sel_ || (firstIsDefault && i == 0);
+        const bool selected = int(i) == selectedRow;
         float hv = Hover(c, id, hover_ == id || selected);
         D2D1_RECT_F plate = D2D1::RectF(r.left, r.top + 2, r.right, r.bottom - 2);
         const float pr = (plate.bottom - plate.top) / 2;
@@ -1664,7 +1665,7 @@ std::vector<int> StartMenu::FolderOrder() const
 
 void StartMenu::BeginDrag()
 {
-    if (naming_)
+    if (naming_ || pressed_.empty())
         return;
     const float s = surface_.Scale(), px = float(pressPt_.x) / s, py = float(pressPt_.y) / s;
     Drag d;
@@ -2002,6 +2003,7 @@ void StartMenu::Activate(const std::wstring& id)
     } else if (id == L"sync") {
         OpenSyncMenu();
     } else if (id == L"allapps") {
+        ClearItemHits();
         allApps_ = query_.empty() ? !allApps_ : true;
         query_.clear();
         composition_.clear();
@@ -2016,13 +2018,13 @@ void StartMenu::Activate(const std::wstring& id)
     } else if (id.starts_with(L"page:")) {
         SetPage(Index(id, 5));
     } else if (id.starts_with(L"fpage:")) {
-        folderPage_ = std::clamp(Index(id, 6), 0, FolderPages() - 1);
-        surface_.Invalidate();
+        SetFolderPage(Index(id, 6));
     } else if (id == L"ftitle") {
         StartNaming();
     } else if (id == L"fcard" || id == L"resize" || id == L"azbar" || id == L"search") {
         // The folder's card itself, the grip, the search field: nothing to do on a click.
     } else if (id == L"clear") {
+        ClearItemHits();
         query_.clear();
         composition_.clear();
         searchFocused_ = false;
@@ -2065,9 +2067,8 @@ void StartMenu::MoveSelection(int dx, int dy)
                 selectable.push_back(i);
         if (selectable.empty())
             return;
-        int at = int(std::ranges::find(selectable, sel_) - selectable.begin());
-        if (sel_ < 0)
-            at = !query_.empty() ? 0 : -1;
+        const int selected = SelectedRow();
+        int at = selected < 0 ? -1 : int(std::ranges::find(selectable, selected) - selectable.begin());
         int step = dy + dx;
         at = std::clamp(at < 0 ? 0 : at + step, 0, int(selectable.size()) - 1);
         sel_ = selectable[size_t(at)];
@@ -2334,7 +2335,7 @@ bool StartMenu::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
                 ReleaseCapture();
         }
         std::wstring h = HitAt(pt);
-        bool same = !h.empty() && h == pressed_;
+        bool same = !stale_ && !h.empty() && h == pressed_;
         pressed_.clear();
         if (same)
             Activate(h);
@@ -2357,10 +2358,13 @@ bool StartMenu::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
             surface_.Invalidate();
         }
         return false;
-    case WM_RBUTTONUP:
-        if (!drag_.on && !sizing_ && !scrubbing_)
-            ContextMenu(HitAt(pt), surface_.ContentToScreen(content));
+    case WM_RBUTTONDOWN: contextPress_ = HitAt(pt); return true;
+    case WM_RBUTTONUP: {
+        auto pressed = std::exchange(contextPress_, std::nullopt);
+        if (pressed && !stale_ && !drag_.on && !sizing_ && !scrubbing_ && *pressed == HitAt(pt))
+            ContextMenu(*pressed, surface_.ContentToScreen(content));
         return true;
+    }
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL: {
         POINT client = surface_.ScreenToContent(pt);
@@ -2377,7 +2381,7 @@ bool StartMenu::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
             // The folder's pages.
             wheelAcc_ += m == WM_MOUSEWHEEL ? -notches : notches;
             if (std::fabs(wheelAcc_) >= 1) {
-                folderPage_ = std::clamp(folderPage_ + (wheelAcc_ > 0 ? 1 : -1), 0, FolderPages() - 1);
+                SetFolderPage(folderPage_ + (wheelAcc_ > 0 ? 1 : -1));
                 wheelAcc_ = 0;
             }
         } else if (Listing()) {
@@ -2449,12 +2453,7 @@ bool StartMenu::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
                 if (sel_ >= 0)
                     Activate(L"fapp:" + std::to_wstring(sel_));
             } else if (Listing()) {
-                const auto& rows = RowsShown();
-                int i = sel_;
-                if (i < 0 && !query_.empty())
-                    for (int k = 0; k < int(rows.size()) && i < 0; ++k)
-                        if (!rows[size_t(k)].letter)
-                            i = k;
+                const int i = SelectedRow();
                 if (i >= 0)
                     Activate(L"row:" + std::to_wstring(i));
             } else if (sel_ >= 0) {
@@ -2463,24 +2462,18 @@ bool StartMenu::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
         } else if (ch == 8) {
             if (!query_.empty()) {
                 query_.pop_back();
-                results_ = Results();
                 if (query_.empty())
                     Restage();
             }
-            sel_ = -1;
-            scroll_ = scrollTarget_ = 0;
-            surface_.Invalidate();
+            RefreshSearch();
         } else if (ch >= 32 && query_.size() < 64) {
             searchFocused_ = true;
             CloseFolder(); // typing searches, wherever the menu was
             if (query_.empty())
                 Restage(); // the results slide in
             query_ += ch;
-            results_ = Results();
-            sel_ = -1;
-            scroll_ = scrollTarget_ = 0;
             powerOpen_ = false;
-            surface_.Invalidate();
+            RefreshSearch();
             PlaceIme();
         }
         return true;
