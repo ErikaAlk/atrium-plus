@@ -6,6 +6,7 @@
 
 #include "finder.h"
 #include "archive.h"
+#include "search_results.h"
 #include "image_cache.h"
 #include "shelf.h"
 #include "file_details.h"
@@ -1139,7 +1140,7 @@ static void WatchFolder() {
 }
 
 static void StartRename(int i);
-static void RunSearch();
+static void RunSearch(bool refresh = false, search::Paths retained = {}, std::vector<std::wstring> restored = {});
 
 // Relê a pasta mantendo seleção, rolagem e miniaturas (sem piscar).
 static void RefreshTagView();
@@ -1149,7 +1150,7 @@ static void Reload() {
     g_reloadPending = false;
     g_detailsPath.clear();
     g_detailsRows.clear();
-    if (g_searching) { RunSearch(); return; }
+    if (g_searching) { RunSearch(true); return; }
     if (g_tagView >= 0) { RefreshTagView(); return; }
     ReadFolder();
     std::unordered_set<std::wstring> keys;
@@ -1411,6 +1412,9 @@ struct SearchRequest {
     int gen;
     std::wstring query, folder;
     decltype(g_emblems) emblems;
+    bool refresh;
+    search::Paths retained;
+    std::vector<std::wstring> restored;
 };
 static std::mutex g_searchMutex;
 static std::condition_variable_any g_searchWake;
@@ -1420,9 +1424,10 @@ const int SEARCH_MAX = 3000;
 
 // Thread de busca: pergunta ao índice do Windows Search e manda os caminhos em lotes para a
 // janela. Se a pasta não está no índice, varre pelo nome. Para assim que outra busca começa.
-static void ExecuteSearch(const SearchRequest& request) {
-    const auto& [hwnd, gen, q, folder, emblems] = request;
-    const auto cancelled = [&] { return g_searchGen != gen; };
+static void ExecuteSearch(SearchRequest& request) {
+    auto& [hwnd, gen, q, folder, emblems, refresh, retained, restored] = request;
+    bool failed = false;
+    const auto cancelled = [&] { return failed || g_searchGen != gen; };
     if (cancelled()) return;
     auto b = std::make_unique<SearchBatch>();
     auto publish = [&] {
@@ -1434,27 +1439,22 @@ static void ExecuteSearch(const SearchRequest& request) {
     auto onPath = [&](const std::wstring& p) {
         if (cancelled()) return false;
         Entry entry;
-        if (!EntryFromPath(p, entry, emblems)) return true;
+        if (!EntryFromPath(p, entry, emblems)) return false;
         b->entries.push_back(std::move(entry));
         if (b->entries.size() >= 200 || GetTickCount() - last > 150) {
-            if (!publish()) return false;
+            if (!publish()) { failed = true; return false; }
             b = std::make_unique<SearchBatch>();
             last = GetTickCount();
         }
         return true;
     };
-    // primeiro o índice do Spotlight (nomes, instantâneo); depois o Windows Search acrescenta o que só
-    // casa pelo conteúdo, sem repetir
-    std::unordered_set<std::wstring> seen;
-    auto once = [&](const std::wstring& p) {
-        std::wstring k = p; for (auto& c : k) c = towlower(c);
-        if (!seen.insert(k).second) return g_searchGen == gen;
-        return onPath(p);
-    };
-    int n = search::Spotlight(q, folder, SEARCH_MAX, once, cancelled);
-    if (!cancelled() && (int)seen.size() < SEARCH_MAX)
-        n = std::max(n, 0) + std::max(search::Index(q, folder, SEARCH_MAX - (int)seen.size(), once, cancelled), 0);
-    if (n <= 0 && !folder.empty() && !cancelled()) search::Walk(q, folder, SEARCH_MAX, once, cancelled);
+    search::Results results(SEARCH_MAX, onPath, std::move(retained));
+    for (const auto& path : restored)
+        if (cancelled() || !results.Submit(path)) break;
+    if (!cancelled() && !results.Full()) search::Spotlight(q, folder, results, cancelled);
+    if (!cancelled() && !results.Full()) search::Index(q, folder, results, cancelled);
+    if (!cancelled() && results.NeedWalk(folder, refresh)) search::Walk(q, folder, results, cancelled);
+    if (cancelled()) return;
     b->done = true;
     publish();
 }
@@ -1473,24 +1473,32 @@ static void SearchThread(std::stop_token stop) {
     CoUninitialize();
 }
 
-static void RunSearch() {
+static std::wstring SearchFolder() {
+    return g_searchScope == 1 ? g_searchHome : L"";
+}
+
+static void RunSearch(bool refresh, search::Paths retained, std::vector<std::wstring> restored) {
     KillTimer(g_hwnd, T_SEARCH);
     if (!g_searching || g_search.text.empty()) return;
     int gen = ++g_searchGen;
     g_gen++;
     thumbs::SetGeneration(g_gen);
     ReleaseImages();
-    g_all.clear();
-    g_items.clear();
+    g_pressPath.clear();
+    g_slowRenamePath.clear();
+    g_detailsPath.clear();
+    g_detailsRows.clear();
+    std::erase_if(g_items, [&](const auto& e) { return !e.sel || !retained.contains(e.path); });
+    g_all = g_items;
     ApplyFilter();
     SetScroll(0);
     g_searchBusy = true;
-    std::wstring folder = g_searchScope == 1 ? g_searchHome : L"";
+    std::wstring folder = SearchFolder();
     Log(L"busca: \"%ls\" em %ls", g_search.text.c_str(), folder.empty() ? L"Este Computador" : folder.c_str());
     if (!g_searchWorker.joinable()) g_searchWorker = std::jthread(SearchThread);
     {
         std::lock_guard lock(g_searchMutex);
-        g_pendingSearch = SearchRequest{g_hwnd, gen, g_search.text, folder, g_emblems};
+        g_pendingSearch = SearchRequest{g_hwnd, gen, g_search.text, folder, g_emblems, refresh, std::move(retained), std::move(restored)};
     }
     g_searchWake.notify_one();
     Invalidate();
@@ -1510,8 +1518,10 @@ static void EnterSearch() {
 static void ExitSearch() {
     if (!g_searching) return;
     KillTimer(g_hwnd, T_SEARCH);
-    std::wstring home = g_searchHome;
-    Navigate(home, false);  // também limpa o campo e cancela a thread
+    auto home = search::ExistingAncestor(g_searchHome);
+    if (!home.empty()) Navigate(home, false);
+    if (g_searching) NavigateTag(VIEW_COMPUTER);
+    if (!SamePath(g_searchHome, g_folder)) Flash(Tr(L"Não foi possível abrir ") + g_searchHome);
 }
 
 // Chamado a cada mudança no campo de busca.
@@ -1650,6 +1660,7 @@ static void StartRename(int i) {
 struct UndoOp {
     enum Kind { Trash, Rename } kind;
     std::vector<std::pair<std::wstring, std::wstring>> items;  // Lixeira: (original, -); renomear: (novo, antigo)
+    std::wstring query, scope;
 };
 static std::vector<UndoOp> g_undo;
 
@@ -1677,7 +1688,7 @@ static void EndRename(bool commit) {
         if (nn.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos) { Flash(Tr(L"Um nome não pode conter \\ / : * ? \" < > |")); }
         else if (MoveFileExW(g_items[i].path.c_str(), Join(Parent(g_items[i].path), nn).c_str(), 0)) {
             PushUndo({ UndoOp::Rename, { { Join(Parent(g_items[i].path), nn), g_items[i].path } } });
-            if (g_searching) RunSearch();
+            if (g_searching) RunSearch(true);
             else {
                 if (g_tagView < 0) g_selectAfterReload = nn;
                 Reload();
@@ -1694,10 +1705,15 @@ static void EndRename(bool commit) {
 // renomear. Excluir permanente (Shift) não tem volta, como no Mac.
 
 // depois de excluir: os que sumiram foram para a Lixeira
-static void RecordTrash(const std::vector<std::wstring>& paths) {
-    if (GetKeyState(VK_SHIFT) < 0) return;  // permanente
+static void RecordTrash(const std::vector<std::wstring>& paths, const search::Selection& before, bool permanent) {
     UndoOp op{ UndoOp::Trash };
-    for (auto& p : paths) if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) op.items.push_back({ p, L"" });
+    auto changes = before.AfterDelete(paths);
+    if (!permanent) for (auto& path : changes.removed) op.items.emplace_back(std::move(path), L"");
+    if (g_searching) {
+        op.query = g_search.text;
+        op.scope = SearchFolder();
+        RunSearch(true, std::move(changes.retained));
+    }
     if (!op.items.empty()) PushUndo(std::move(op));
 }
 
@@ -1792,6 +1808,10 @@ static void Undo() {
     for (auto& [o, _] : op.items) orig.push_back(o);
     int n = RestoreFromBin(orig);
     if (n == 0) { Flash(Tr(L"Os itens não estão mais na Lixeira")); return; }
+    if (g_searching && op.query == g_search.text && op.scope == SearchFolder()) {
+        RunSearch(true, {}, std::move(orig));
+        return;
+    }
     if (orig.size() == 1 && SamePath(Parent(orig[0]), g_folder)) g_selectAfterReload = orig[0].substr(orig[0].find_last_of(L'\\') + 1);
     Reload();
 }
@@ -4796,9 +4816,12 @@ static void RunVerb(const char* verb) {
     auto paths = SelectedPaths();
     if (paths.empty()) return;
     std::wstring folder = g_folder.empty() ? Parent(paths[0]) : g_folder;
+    const bool deleting = !strcmp(verb, "delete");
+    const bool permanent = GetKeyState(VK_SHIFT) < 0;
+    search::Selection before(paths, deleting && g_searching);
     HRESULT hr = ctxmenu::InvokeVerb(g_hwnd, folder, paths, verb);
     if (FAILED(hr)) Flash(Tr(L"Não foi possível concluir a ação"));
-    else if (!strcmp(verb, "delete")) RecordTrash(paths);
+    if (deleting && (SUCCEEDED(hr) || g_searching)) RecordTrash(paths, before, permanent);
 }
 
 static void RemoveFavorite(int fav);
@@ -5215,9 +5238,10 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
         break;
     }
     case M_MORE: {  // o menu do Windows, no mesmo lugar
+        search::Selection before(paths, g_searching);
         auto r = ctxmenu::Show(g_hwnd, screen, base, paths, false);
         if (r.rename && paths.size() == 1) { for (int i = 0; i < (int)g_items.size(); i++) if (SamePath(g_items[i].path, paths[0])) { StartRename(i); break; } }
-        else if (r.chosen && r.verb == L"delete") RecordTrash(paths);
+        else if (r.chosen && r.verb == L"delete") RecordTrash(paths, before, GetKeyState(VK_SHIFT) < 0);
         break;
     }
     }
@@ -5275,12 +5299,14 @@ static void ShowContextMenu(POINT screen, bool keyboard, bool keepPoint = false)
     }
     Render();
     if (GetKeyState(VK_SHIFT) >= 0 && g_tagView < 0) { ShowMacMenu(screen, folder, paths); return; }  // Shift: o menu completo do Windows
+    search::Selection before(paths, g_searching);
     auto r = ctxmenu::Show(g_hwnd, screen, folder, paths, GetKeyState(VK_SHIFT) < 0);
     if (r.rename && paths.size() == 1) {
         for (int i = 0; i < (int)g_items.size(); i++) if (SamePath(g_items[i].path, paths[0])) { StartRename(i); break; }
     } else if (r.chosen && FAILED(r.hr)) {
         Flash(Tr(L"A ação falhou (0x") + std::to_wstring((unsigned)r.hr) + L")");
-    } else if (r.chosen && r.verb == L"delete") RecordTrash(paths);
+    }
+    if (r.chosen && r.verb == L"delete" && (SUCCEEDED(r.hr) || g_searching)) RecordTrash(paths, before, GetKeyState(VK_SHIFT) < 0);
     Invalidate();
 }
 

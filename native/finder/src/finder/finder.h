@@ -152,13 +152,12 @@ void DropCustom(const DropSpot& spot, const std::vector<std::wstring>& paths);  
 void SpringLoad(const std::wstring& path);  // arrastando parado sobre uma pasta: ela abre (pastas com mola do Mac)
 
 // Busca: índice do Windows Search (folder vazio = tudo que está indexado) e varredura pelo nome.
-// onPath devolve false para parar. Index devolve -1 se o índice não respondeu.
 namespace search {
 using Cancelled = std::function<bool()>;
-int Index(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath, const Cancelled& cancelled);
-int Walk(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath, const Cancelled& cancelled);
-// o índice do Spotlight do Shell (nomes de tudo, instantâneo); -1 se não houver índice
-int Spotlight(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath, const Cancelled& cancelled);
+class Results;
+bool Index(const std::wstring& q, const std::wstring& folder, Results& results, const Cancelled& cancelled);
+void Walk(const std::wstring& q, const std::wstring& folder, Results& results, const Cancelled& cancelled);
+bool Spotlight(const std::wstring& q, const std::wstring& folder, Results& results, const Cancelled& cancelled);
 // "Buscar por" do Finder do Leopard (buscas prontas no índice, dentro da pasta do usuário, as mais novas primeiro):
 // 0 Hoje, 1 Ontem, 2 Semana Passada, 3 Todas as Imagens, 4 Todos os Filmes, 5 Todos os Documentos
 int Smart(int kind, int max, const std::function<bool(const std::wstring&)>& onPath);

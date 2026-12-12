@@ -1,5 +1,6 @@
 #include "../src/finder/finder.h"
 #include "../src/finder/archive.h"
+#include "../src/finder/search_results.h"
 #include "../src/finder/image_cache.h"
 #include "../src/menu/context_menu.h"
 #include <filesystem>
@@ -156,11 +157,54 @@ static bool CheckOtherVolume(const fs::path& root, const fs::path& other) {
     return fs::remove(dest) && fs::remove(zip) && fs::remove(local) && fs::remove(plain);
 }
 
+static bool CheckSearchChanges(const fs::path& root) {
+    const auto home = root / L"搜索";
+    const auto first = home / L"甲" / L"条目.txt";
+    const auto second = home / L"乙" / L"条目.txt";
+    if (!fs::create_directories(first.parent_path()) || !fs::create_directory(second.parent_path())) return false;
+    std::ofstream(first) << "first";
+    std::ofstream(second) << "second";
+    const std::vector<std::wstring> selected{first.native(), second.native(), (home / L"已移除.txt").native()};
+    search::Selection before(selected, true);
+    const auto moved = root / L"保留原文件.txt";
+    if (!MoveFileExW(first.c_str(), moved.c_str(), 0) || !search::Missing(first.native()) || !before.Unchanged(second.native())) return false;
+    auto changes = before.AfterDelete(selected);
+    if (changes.removed != std::vector<std::wstring>{first.native()} || changes.retained != search::Paths{second.native()}) return false;
+    const auto third = home / L"新条目.txt";
+    std::ofstream(third) << "third";
+    std::vector<std::wstring> hits;
+    auto record = [&](const std::wstring& p) {
+        if (!fs::is_regular_file(p)) return false;
+        hits.push_back(p);
+        return true;
+    };
+    search::Results results(2, record);
+    if (!results.Submit(first.native()) || results.Count() || !results.NeedWalk(home.native(), false)) return false;
+    if (!results.Submit(second.native()) || !results.Submit(second.native()) || results.Count() != 1) return false;
+    if (results.NeedWalk(home.native(), false) || !results.NeedWalk(home.native(), true) || results.NeedWalk({}, true)) return false;
+    search::Walk(L"条目", home.native(), results, [] { return false; });
+    if (!results.Full() || hits != std::vector<std::wstring>{second.native(), third.native()}) return false;
+    std::ofstream(first) << "replacement";
+    if (before.Unchanged(first.native()) || !before.Unchanged(second.native()) || search::Missing(first.native())) return false;
+    changes = before.AfterDelete(selected);
+    if (!changes.removed.empty() || changes.retained != search::Paths{second.native()}) return false;
+    if (!fs::remove(first) || !MoveFileExW(moved.c_str(), first.c_str(), 0) || !before.Unchanged(first.native())) return false;
+    hits.clear();
+    search::Results restored(3, record, {second.native()});
+    if (!restored.Submit(first.native())) return false;
+    search::Walk(L"条目", home.native(), restored, [] { return false; });
+    if (!restored.Full() || hits != std::vector<std::wstring>{first.native(), third.native()}) return false;
+    if (search::ExistingAncestor(first.parent_path()) != first.parent_path().native()) return false;
+    if (fs::remove_all(home) != 6) return false;
+    return search::ExistingAncestor(first.parent_path()) == root.native();
+}
+
 static int CheckFiles(const fs::path& other) {
     const auto root = fs::current_path() / (L"finder-test-" + std::to_wstring(GetTickCount64()));
     if (!fs::create_directory(root)) return 2;
     if (!CheckLockedDirectory(root)) return 23;
     if (!CheckCancelledCopy(root)) return 24;
+    if (!CheckSearchChanges(root)) return 25;
     const auto base = (root / L"压缩测试").wstring();
     for (unsigned i = 1; i <= 100; ++i)
         if (!fs::create_directory(finder_archive::Numbered(base, i))) return 3;
@@ -175,7 +219,8 @@ static int CheckFiles(const fs::path& other) {
     std::ofstream(root / L"压缩测试.zip") << "existing";
     std::vector<std::wstring> paths{first.wstring(), second.wstring(), third.wstring()};
     std::vector<std::wstring> results;
-    search::Walk(L"文件", root.native(), 50, [&](const auto& hit) { results.push_back(hit); return true; }, [] { return false; });
+    search::Results matches(50, [&](const auto& hit) { results.push_back(hit); return true; });
+    search::Walk(L"文件", root.native(), matches, [] { return false; });
     if (results.size() != 2) return 20;
     const auto pressed = results.front();
     std::ranges::reverse(results);
@@ -210,8 +255,9 @@ static int CheckFiles(const fs::path& other) {
     if (!fs::remove(nested) || !CheckDamagedArchive(root, first)) return 18;
     if (!other.empty() && !CheckOtherVolume(root, other)) return 19;
     int ticks = 0;
-    int hits = search::Walk(L"not-present", root.wstring(), 50, [](const auto&) { return true; }, [&] { return ++ticks >= 7; });
-    if (hits != 0 || ticks != 7) return 9;
+    search::Results missing(50, [](const auto& path) { return fs::exists(path); });
+    search::Walk(L"not-present", root.wstring(), missing, [&] { return ++ticks >= 7; });
+    if (missing.Count() != 0 || ticks != 7) return 9;
     for (const auto& path : {first, second, third, out1, out2, out3, out1.parent_path(), out2.parent_path(), dest,
                              root / L"压缩测试.zip", root / L"压缩测试 2.zip", root / L"压缩测试 3.zip"})
         if (!fs::remove(path)) return 10;
