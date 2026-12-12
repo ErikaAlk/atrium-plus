@@ -164,6 +164,8 @@ internal sealed partial class CoreClient : IDisposable
             // The name is session-wide; only this distribution's executable owns our settings.
             if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle.DangerousGetHandle(), out uint pid))
             {
+                _connectionLost = true;
+                ConnectionError = Loc.T("The core did not respond or the connection was lost; the running state is not confirmed.");
                 pipe.Dispose();
                 return false;
             }
@@ -216,6 +218,8 @@ internal sealed partial class CoreClient : IDisposable
         var pipe = _pipe;
         var connection = _connection;
         if (pipe is not { IsConnected: true } || connection == null || _lifetime.IsCancellationRequested) return null;
+        // 同一份程序可以使用不同的数据目录。核实核心的配置路径后才能向它发送修改。
+        if (!StateConfirmed && request["op"]?.GetValue<string>() != "get") return null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(connection.Token, _lifetime.Token);
         deadline.CancelAfter(TimeSpan.FromSeconds(5)); // includes queueing, writing and the reply
         bool entered = false;
@@ -258,18 +262,30 @@ internal sealed partial class CoreClient : IDisposable
     // State from the core, or from the file when it is not running.
     public async Task<CoreState> GetAsync()
     {
+        var pipe = _pipe;
         var r = await RequestAsync(new JsonObject { ["op"] = "get" });
-        if (r?["op"]?.GetValue<string>() == "state")
+        if (pipe != null && ReferenceEquals(pipe, _pipe))
         {
-            StateConfirmed = true;
-            InstanceId = ParseNonEmptyString(r["instanceId"]);
-            Revision = ParseRevision(r["revision"]);
-            return new CoreState(
-                BarSettings.FromJson(r["saved"] as JsonObject, new()),
-                BarSettings.FromJson(r["current"] as JsonObject, new()),
-                InstanceId,
-                Revision,
-                true);
+            string? path = ParseNonEmptyString(r?["path"]);
+            if (r != null && ParseNonEmptyString(r["op"]) == "state" && r["saved"] is JsonObject saved && r["current"] is JsonObject current &&
+                path != null && Path.IsPathFullyQualified(path) && path.IndexOfAny(Path.GetInvalidPathChars()) < 0 &&
+                string.Equals(Path.GetFullPath(path), Path.GetFullPath(_settingsPath), StringComparison.OrdinalIgnoreCase))
+            {
+                StateConfirmed = true;
+                InstanceId = ParseNonEmptyString(r["instanceId"]);
+                Revision = ParseRevision(r["revision"]);
+                return new CoreState(
+                    BarSettings.FromJson(saved, new()),
+                    BarSettings.FromJson(current, new()),
+                    InstanceId,
+                    Revision,
+                    true);
+            }
+            _connectionLost = true;
+            ConnectionError = path == null
+                ? Loc.T("The core did not respond or the connection was lost; the running state is not confirmed.")
+                : Loc.T("Atrium Plus is using a different settings folder. Open Settings from the running taskbar.");
+            Disconnect();
         }
         var file = await ReadFileSerializedAsync();
         return new CoreState(file, file.Clone(), null, 0, false);
@@ -286,7 +302,7 @@ internal sealed partial class CoreClient : IDisposable
         {
             return new CommitResult(
                 CommitStatus.Error,
-                Error: Loc.T("The connection to the core was lost; the save result is not confirmed. Reconnect and check the saved settings."));
+                Error: ConnectionError ?? Loc.T("The connection to the core was lost; the save result is not confirmed. Reconnect and check the saved settings."));
         }
         var snapshot = s.Clone();
         bool entered = false;
@@ -294,7 +310,7 @@ internal sealed partial class CoreClient : IDisposable
         {
             await _io.WaitAsync(_lifetime.Token);
             entered = true;
-            if (_lifetime.IsCancellationRequested)
+            if (_connectionLost || _lifetime.IsCancellationRequested)
             {
                 return new CommitResult(
                     CommitStatus.Error,

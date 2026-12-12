@@ -87,7 +87,7 @@ public sealed partial class MainWindow : Window, IDisposable
     private readonly SettingsSession _session = new();
     private readonly List<(SliderDef Def, SliderTile Tile)> _rows = [];
     private readonly List<(uint Rgb, Button Button, FrameworkElement Ring)> _tintButtons = [];
-    private bool _loading;
+    private bool _loading, _settingsLoaded;
     private bool _previewBusy, _previewPending;
     private Task<bool>? _saveTask;
     private bool _closePending, _closeAfterCore;
@@ -104,6 +104,8 @@ public sealed partial class MainWindow : Window, IDisposable
     public MainWindow(int startPage = -1)
     {
         InitializeComponent();
+        CenterScroll.IsEnabled = InspectorScroll.IsEnabled = false;
+        StatusMessage.Text = Loc.T("Connecting…");
         AutomationProperties.SetAutomationId(SaveButton, "SaveButton");
         AutomationProperties.SetAutomationId(ClockSecondsSwitch.Switch, "ClockSecondsSwitch");
         // Windows 10 (#106): no Mica there, and a bitmap decoded during the first frame takes its XAML
@@ -156,10 +158,18 @@ public sealed partial class MainWindow : Window, IDisposable
         _updateMessage = (handle, message, wparam, lparam, id, data) =>
         {
             if (message == App.OpenPageMessage) { if (wparam.ToUInt64() < (ulong)_mains.Length) SelectPage((int)wparam.ToUInt64()); return IntPtr.Zero; }
-            if (message == App.CloseForUninstallMessage) { _client.Dispose(); Close(); return IntPtr.Zero; }
+            if (message == App.CloseForUninstallMessage) { _ = CloseRequestedAsync(); return IntPtr.Zero; }
             if (message == 0x02E0) UpdateWindowMinimumSize((uint)(wparam.ToUInt64() & 0xFFFF), lparam);
             if (message is 0x007E or 0x02E0 || (message == 0x001A && wparam.ToUInt64() == 0x002F))
-                DispatcherQueue.TryEnqueue(() => { RefreshDisplays(); UpdateWindowMinimumSize(); }); // hotplug, DPI or work-area changed
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (_updatesClosed) return;
+                    RefreshDisplays();
+                    if (_page == 4) ShowWidgetMap();
+                    UpdateWindowMinimumSize();
+                });
+            }
             return DefSubclassProc(handle, message, wparam, lparam);
         };
         SetWindowSubclass(hwnd, _updateMessage, 1, UIntPtr.Zero);
@@ -205,7 +215,6 @@ public sealed partial class MainWindow : Window, IDisposable
         InitHero();
         PhotoChanged += () =>
         {
-            if (_page == 4) { ShowWidgetMap(); RefreshGallery(); }
             if (_page == 3) ShowNotifyPreview(false);
             if (_page == 5) ShowStagePreview(false);
             if (IsModulePage(_page)) ShowModulePreview(_page);
@@ -220,7 +229,7 @@ public sealed partial class MainWindow : Window, IDisposable
         int page = startPage >= 0 ? startPage : App.PageFromArgs(Environment.GetCommandLineArgs()) ?? 0;
         SelectPage(page);
         _ = ConnectAndLoadAsync();
-        if (!Environment.GetCommandLineArgs().Contains("--development")) _ = CheckForUpdatesAsync();
+        if (!CoreClient.Development) _ = CheckForUpdatesAsync();
     }
 
     private void UpdateWindowMinimumSize(uint dpi = 0, IntPtr suggestedRect = 0)
@@ -394,8 +403,9 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private async Task LoadFromCoreAsync()
     {
-        await _client.ConnectAsync(800);
         long draftBefore = _session.DraftVersion;
+        await _client.ConnectAsync(800);
+        if (_updatesClosed || _session.Closed) return;
         var state = await _client.GetAsync();
         if (_updatesClosed || _session.Closed) return;
         var pending = App.TakePendingState();
@@ -410,6 +420,8 @@ public sealed partial class MainWindow : Window, IDisposable
         WatchSettingsFile();
         ShowStatus(_client.Connected);
         LoadIntoControls();
+        _settingsLoaded = true;
+        CenterScroll.IsEnabled = InspectorScroll.IsEnabled = true;
         UpdateButtons();
         if (_session.HasUnsavedChanges && !_session.HasPinOverflow) SchedulePreview();
         if (Content is FrameworkElement { IsLoaded: true }) App.SignalStartupReady(_client.Connected && _client.StateConfirmed);
@@ -449,7 +461,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private async Task ReconnectAsync()
     {
-        if (_reconnecting || _coreChanging || _updatesClosed || _client.Connected) return;
+        if (_reconnecting || _coreChanging || _updatesClosed || _client.Connected || _saveTask != null || _closePending) return;
         _reconnecting = true;
         try
         {
@@ -615,8 +627,6 @@ public sealed partial class MainWindow : Window, IDisposable
         if (!_session.ApplyExternalChange(state.Saved, state.Revision)) return;
         LoadIntoControls();
         UpdateButtons();
-        if (_page == 4) ShowWidgetMap();
-        if (_page == 5) ShowStagePreview(true);
         if (_session.HasUnsavedChanges && !_session.HasPinOverflow) SchedulePreview(); // the edits made here, over the new state
     }
 
@@ -894,6 +904,7 @@ public sealed partial class MainWindow : Window, IDisposable
         UpdateGallery();
         if (_loading) return;
         CurrentSettings.Widgets = WidgetsSwitch.IsOn;
+        if (_page == 4) ShowWidgetMap();
         Changed();
     }
 
@@ -903,7 +914,7 @@ public sealed partial class MainWindow : Window, IDisposable
         if (_loading || sender is not RadioButton { Tag: string tag } || tag == CurrentSettings.WidgetMaterial) return;
         CurrentSettings.WidgetMaterial = tag;
         Changed();
-        if (_page == 4) { ShowWidgetMap(); RefreshGallery(); }
+        if (_page == 4) ShowWidgetMap();
     }
 
     private void OnWidgetBackdropChecked(object sender, RoutedEventArgs e)
@@ -1122,6 +1133,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void Changed()
     {
+        if (!_settingsLoaded) return;
         _session.MarkEdited();
         UpdateButtons();
         UpdateHero();
@@ -1137,7 +1149,7 @@ public sealed partial class MainWindow : Window, IDisposable
     private void UpdateButtons()
     {
         bool dirty = _session.HasUnsavedChanges;
-        bool canEdit = dirty && _saveTask == null;
+        bool canEdit = _settingsLoaded && dirty && _saveTask == null;
         RevertButton.IsEnabled = canEdit; SaveButton.IsEnabled = canEdit && !_session.HasPinOverflow;
         _flashId++;
         DirtyText.Text = Loc.T("Unsaved");
@@ -1168,29 +1180,26 @@ public sealed partial class MainWindow : Window, IDisposable
     // so dragging a slider never queues up stale frames.
     private async void SchedulePreview()
     {
-        if (!_client.Connected || _updatesClosed || _session.HasPinOverflow) return;
+        if (!_settingsLoaded || !_client.StateConfirmed || !_client.Connected || _updatesClosed || _session.HasPinOverflow) return;
         if (_previewBusy) { _previewPending = true; return; }
         _previewBusy = true;
         do
         {
             _previewPending = false;
             if (_session.HasPinOverflow) break;
-            await _client.PreviewAsync(CurrentSettings.Clone());
+            await _client.PreviewAsync(CurrentSettings);
             await Task.Delay(16);
         } while (_previewPending && !_updatesClosed && !_session.HasPinOverflow);
         _previewBusy = false;
         if (!_updatesClosed && !_client.Connected) ShowStatus(false);
     }
 
-    private async void OnSave(object sender, RoutedEventArgs e) { if (_saveTask == null) await SaveAsync(); }
+    private async void OnSave(object sender, RoutedEventArgs e) { if (!_closePending && _saveTask == null) await SaveAsync(); }
 
     private async Task<bool> SaveAsync()
     {
-        if (_saveTask != null)
-        {
-            if (!await _saveTask) return false;
-            if (!_session.HasUnsavedChanges) return true;
-        }
+        if (!_settingsLoaded || _session.Closed || _updatesClosed) return false;
+        if (_saveTask != null) return await _saveTask;
         var task = SaveCoreAsync();
         _saveTask = task;
         UpdateButtons();
@@ -1211,9 +1220,12 @@ public sealed partial class MainWindow : Window, IDisposable
         if (_session.HasPinOverflow) { ShowPinOverflow(); return false; }
         // What is saved is this snapshot: edits made while it is on its way stay unsaved.
         var sent = _session.Draft.Clone();
-        if (!sent.Finder && _session.Saved.Finder && !await RunFinderAssociationAsync(false)) return false;
+        string? instanceId = _session.InstanceId;
+        ulong revision = _session.Revision;
         bool languageChanged = sent.Language != _session.Saved.Language;
-        var result = await _client.CommitAsync(sent.Clone(), _session.InstanceId, _session.Revision);
+        if (!sent.Finder && _session.Saved.Finder && !await RunFinderAssociationAsync(false)) return false;
+        if (_updatesClosed || _session.Closed) return false;
+        var result = await _client.CommitAsync(sent, instanceId, revision);
         if (_updatesClosed || _session.Closed) return false;
         if (result.IsConflict && result.ServerSaved != null)
         {
@@ -1235,7 +1247,7 @@ public sealed partial class MainWindow : Window, IDisposable
         RefreshFinder();
         // The settings window's XAML is Chinese source text: re-create it in
         // the new language, carrying edits made while the save was in flight.
-        if (languageChanged)
+        if (languageChanged && (!_closePending || _session.HasUnsavedChanges))
         {
             Loc.Apply(sent.Language);
             App.ReloadWindow(7, _session.Draft, _session.Saved);
@@ -1252,6 +1264,8 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private async void OnRevert(object sender, RoutedEventArgs e)
     {
+        if (!_settingsLoaded || _saveTask != null) return;
+        _previewPending = false;
         _session.Revert();
         Status.IsOpen = false;
         LoadIntoControls();
@@ -1309,16 +1323,22 @@ public sealed partial class MainWindow : Window, IDisposable
     // and update button explicitly use the same save/exit path before calling it.
     private async Task CloseRequestedAsync()
     {
-        if (_closePending) return;
+        if (_closePending || _updatesClosed || _session.Closed) return;
         if (_coreChanging) { _closeAfterCore = true; return; }
         if (_dialog != null) // a close while a dialog is up dismisses the dialog
         {
+            _restartUpdate = null;
             _dialog.Hide();
             return;
         }
         _closePending = true;
         try
         {
+            if (_saveTask is { } saving && (!await saving || _updatesClosed || _session.Closed))
+            {
+                _restartUpdate = null;
+                return;
+            }
             if (_session.HasUnsavedChanges)
             {
                 var dialog = new ContentDialog
@@ -1331,8 +1351,12 @@ public sealed partial class MainWindow : Window, IDisposable
                     DefaultButton = ContentDialogButton.Primary,
                 };
                 var result = await AskAsync(dialog);
-                if (result == ContentDialogResult.None) { _restartUpdate = null; return; }
-                if (result == ContentDialogResult.Primary && !await SaveAsync()) { _restartUpdate = null; return; }
+                if (result == ContentDialogResult.None || _updatesClosed || _session.Closed ||
+                    (result == ContentDialogResult.Primary && (!await SaveAsync() || _session.HasUnsavedChanges || _updatesClosed || _session.Closed)))
+                {
+                    _restartUpdate = null;
+                    return;
+                }
             }
             if (_restartUpdate != null)
             {
