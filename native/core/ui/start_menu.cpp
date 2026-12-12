@@ -528,45 +528,6 @@ void StartMenu::Refresh(bool listChanged, bool syncComplete)
     surface_.Invalidate();
 }
 
-// An arrangement of the user's own still takes what is pinned to the Windows start menu later: it
-// joins at the end (#63). A pin the user removed here stays out; one unpinned in Windows and pinned
-// again is new again.
-void StartMenu::SyncWindowsPins()
-{
-    if ((pendingSync_.on && pendingSync_.pins) || !layout_.custom || !view_->loaded || view_->pins.empty())
-        return; // no complete list of the Windows pins (the export can fail): nothing to compare
-    std::vector<std::wstring> now;
-    now.reserve(view_->pins.size());
-    for (const CatalogApp& p : view_->pins)
-        now.push_back(p.id);
-    if (!layout_.windowsPinsKnown) { // an arrangement from before: today's pins are its starting point
-        layout_.windowsPins = now;
-        layout_.windowsPinsKnown = true;
-        SaveStartLayout(layout_);
-        return;
-    }
-    auto has = [](const std::vector<std::wstring>& list, const std::wstring& id) { return std::ranges::find(list, id) != list.end(); };
-    auto placed = [&](const std::wstring& id) {
-        for (const StartTile& t : layout_.tiles)
-            if (t.id == id || std::ranges::any_of(t.apps, [&](const StartTile& a) { return a.id == id; }))
-                return true;
-        return false;
-    };
-    size_t added = 0;
-    for (const CatalogApp& p : view_->pins)
-        if (!has(layout_.windowsPins, p.id) && !placed(p.id) && !Hidden(p.id)) {
-            layout_.tiles.push_back({p.id, p.name, {}});
-            ++added;
-        }
-    if (added || now != layout_.windowsPins) {
-        layout_.windowsPins = std::move(now);
-        layout_.Clamp();
-        SaveStartLayout(layout_);
-        if (added)
-            Log(L"start: %zu new Windows start pin(s) added at the end", added);
-    }
-}
-
 void StartMenu::BuildDefaultTiles()
 {
     unsigned long nextFolder = 1;
@@ -1140,7 +1101,7 @@ void StartMenu::PaintTileFace(Canvas& c, const Theme& t, const Tile& tile, D2D1_
     const bool twoLines = 2.f * (c.Caret(L"A", lr, LabelSize(), DWRITE_FONT_WEIGHT_NORMAL, 0).bottom - lr.top) <= (lr.bottom - lr.top) + 0.5f;
     const float tip = Hover(c, L"#tip:" + id, !drag_.on && !menuOpen_ && hover_ == id && id != L"#carried" && (folder_ < 0 || id.starts_with(L"fapp:")));
     const bool showName = tip > 0 && c.TextWidth(tile.name, LabelSize()) > lr.right - lr.left &&
-        (!twoLines || c.Caret(tile.name, lr, LabelSize(), DWRITE_FONT_WEIGHT_NORMAL, tile.name.size()).bottom > lr.bottom + 0.5f);
+                          (!twoLines || c.Caret(tile.name, lr, LabelSize(), DWRITE_FONT_WEIGHT_NORMAL, tile.name.size()).bottom > lr.bottom + 0.5f);
     if (showName)
         nameTips_.push_back({tile.name, lr, tip});
     if (!showName || tip < 1)

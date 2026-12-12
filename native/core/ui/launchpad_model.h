@@ -95,8 +95,7 @@ inline LaunchpadSlice PageSlice(size_t count, int page, int perPage)
 
 inline constexpr size_t kLaunchpadCoverIcons = 9;
 
-template<class App>
-int RestoreLaunchpadSelection(const std::vector<App>& shown, std::wstring_view selected, int perPage, int& page)
+template<class App> int RestoreLaunchpadSelection(const std::vector<App>& shown, std::wstring_view selected, int perPage, int& page)
 {
     page = std::clamp(page, 0, std::max(0, PageCount(shown.size(), perPage) - 1));
     if (selected.empty() || perPage <= 0)

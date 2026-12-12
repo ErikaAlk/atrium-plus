@@ -27,10 +27,7 @@ namespace {
 constexpr size_t kIconBudget = 16 * 1024 * 1024;
 constexpr size_t kIconCount = 512;
 
-size_t PrefetchLimit(int px)
-{
-    return std::min(kIconCount / 2, kIconBudget / 2 / (size_t(px) * px * 4));
-}
+size_t PrefetchLimit(int px) { return std::min(kIconCount / 2, kIconBudget / 2 / (size_t(px) * px * 4)); }
 
 std::wstring Fold(const std::wstring& s)
 {
@@ -507,9 +504,7 @@ void AppCatalog::SetVisibleIcons(VisibleIconsOwner owner, const std::vector<std:
 
 void AppCatalog::PruneIcons(const CatalogSnapshot* previous)
 {
-    auto protectedIcon = [&](const auto& key) {
-        return visibleIcons_[0].contains(key) || visibleIcons_[1].contains(key);
-    };
+    auto protectedIcon = [&](const auto& key) { return visibleIcons_[0].contains(key) || visibleIcons_[1].contains(key); };
     if (previous) {
         std::erase_if(prefetchJobs_, [&](const auto& key) {
             if (snapshot_->ContainsIcon(key.first) || startIds_.contains(key.first) || protectedIcon(key))
@@ -781,8 +776,7 @@ AppSearchKey::AppSearchKey(const CatalogApp& app) : name(Fold(app.name)), initia
     target = Fold(tail(app.target));
 }
 
-AppQuery::AppQuery(const std::wstring& query)
-    : folded_(Fold(query)), initials_(std::ranges::all_of(folded_, [](wchar_t c) { return c < 128 && iswalnum(c); }))
+AppQuery::AppQuery(const std::wstring& query) : folded_(Fold(query)), initials_(std::ranges::all_of(folded_, [](wchar_t c) { return c < 128 && iswalnum(c); }))
 {
 }
 
@@ -792,9 +786,6 @@ bool AppQuery::Matches(const AppSearchKey& key) const
            (folded_.size() >= 3 && (key.id.find(folded_) != std::wstring::npos || key.target.find(folded_) != std::wstring::npos));
 }
 
-bool AppCatalog::Matches(const CatalogApp& app, const std::wstring& query)
-{
-    return AppQuery(query).Matches(AppSearchKey(app));
-}
+bool AppCatalog::Matches(const CatalogApp& app, const std::wstring& query) { return AppQuery(query).Matches(AppSearchKey(app)); }
 
 } // namespace atrium

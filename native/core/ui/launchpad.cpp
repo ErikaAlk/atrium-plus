@@ -106,10 +106,7 @@ RECT Launchpad::Monitor(RECT work)
     return mi.rcMonitor;
 }
 
-std::vector<std::wstring> Launchpad::PageIds(int page) const
-{
-    return LaunchpadPageIds(Shown(), system_, kFolderId, page, grid_.perPage);
-}
+std::vector<std::wstring> Launchpad::PageIds(int page) const { return LaunchpadPageIds(Shown(), system_, kFolderId, page, grid_.perPage); }
 
 int Launchpad::IconPx(RECT work) const { return int(std::lround(grid_.iconDip * PopupScale(work))); }
 

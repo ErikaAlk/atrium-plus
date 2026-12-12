@@ -263,7 +263,8 @@ bool PinsEqual(const PinnedApp& a, const PinnedApp& b)
 
 bool AddUniquePin(std::vector<PinnedApp>& pins, const PinnedApp& pin)
 {
-    if ((pin.path.empty() && pin.aumid.empty()) || pins.size() >= 64 || std::ranges::any_of(pins, [&](const PinnedApp& existing) { return PinsEqual(existing, pin); }))
+    if ((pin.path.empty() && pin.aumid.empty()) || pins.size() >= 64 ||
+        std::ranges::any_of(pins, [&](const PinnedApp& existing) { return PinsEqual(existing, pin); }))
         return false;
     pins.push_back(pin);
     return true;

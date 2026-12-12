@@ -93,6 +93,39 @@ void StartMenu::OpenSyncMenu()
         [this] { FinishMenuClose(surface_, menu, menuOpen_, [this] { Close(false); }); });
 }
 
+// An arrangement of the user's own still takes what is pinned to the Windows start menu later: it
+// joins at the end (#63). A pin the user removed here stays out; one unpinned in Windows and pinned
+// again is new again.
+void StartMenu::SyncWindowsPins()
+{
+    if ((pendingSync_.on && pendingSync_.pins) || !layout_.custom || !view_->loaded || view_->pins.empty())
+        return; // no complete list of the Windows pins (the export can fail): nothing to compare
+    std::vector<std::wstring> now;
+    now.reserve(view_->pins.size());
+    for (const CatalogApp& p : view_->pins)
+        now.push_back(p.id);
+    if (!layout_.windowsPinsKnown) { // an arrangement from before: today's pins are its starting point
+        layout_.windowsPins = now;
+        layout_.windowsPinsKnown = true;
+        SaveStartLayout(layout_);
+        return;
+    }
+    auto has = [](const std::vector<std::wstring>& list, const std::wstring& id) { return std::ranges::find(list, id) != list.end(); };
+    size_t added = 0;
+    for (const CatalogApp& p : view_->pins)
+        if (!has(layout_.windowsPins, p.id) && !TileHasApp(layout_.tiles, p.id) && !Hidden(p.id)) {
+            layout_.tiles.push_back({p.id, p.name, {}});
+            ++added;
+        }
+    if (added || now != layout_.windowsPins) {
+        layout_.windowsPins = std::move(now);
+        layout_.Clamp();
+        SaveStartLayout(layout_);
+        if (added)
+            Log(L"start: %zu new Windows start pin(s) added at the end", added);
+    }
+}
+
 // Pins in the Windows order, at the end; a folder of All apps as a folder of its own (one of the
 // same name already here takes the apps it lacks). An app already somewhere in the menu stays where
 // it is; hidden apps stay hidden.
