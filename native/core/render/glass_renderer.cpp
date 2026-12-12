@@ -129,16 +129,15 @@ GlassRenderer::GlassRenderer(Gpu gpu, HWND hwnd, int width, int height, bool top
     D3D11_BUFFER_DESC ccbd{16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
     Check(dev->CreateBuffer(&ccbd, nullptr, cmpCb_.put()));
     Check(dev->CreateBuffer(&ccbd, nullptr, edgeCb_.put()));
-    // Out[0] changed pixels, Out[1] max difference (per-tile slots unused here).
-    D3D11_BUFFER_DESC ob{4 * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
+    D3D11_BUFFER_DESC ob{sizeof(UINT), D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, sizeof(UINT)};
     Check(dev->CreateBuffer(&ob, nullptr, cmpOut_.put()));
-    D3D11_BUFFER_DESC sb{4 * 4, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
+    D3D11_BUFFER_DESC sb{sizeof(UINT), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
     for (auto& s : slots_)
         Check(dev->CreateBuffer(&sb, nullptr, s.counters.put()));
     D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
     ud.Format = DXGI_FORMAT_UNKNOWN;
     ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-    ud.Buffer.NumElements = 4;
+    ud.Buffer.NumElements = 1;
     Check(dev->CreateUnorderedAccessView(cmpOut_.get(), &ud, cmpUav_.put()));
 
     D3D11_SAMPLER_DESC sd{};
@@ -283,7 +282,7 @@ void GlassRenderer::CreateSizeDependent()
     Check(dev->CreateTexture2D(&td, nullptr, presented_.put()));
     Check(dev->CreateShaderResourceView(presented_.get(), nullptr, presentedSrv_.put()));
 
-    const UINT cp[4] = {rw, rh, 1, 1u << 30}; // one tile covering everything
+    const UINT cp[4] = {rw, rh, 0, 0};
     gpu_.context->UpdateSubresource(cmpCb_.get(), 0, nullptr, cp, 0, 0);
     glassCache_ = nullptr;
     glassCacheRtv_ = nullptr;
@@ -291,6 +290,7 @@ void GlassRenderer::CreateSizeDependent()
     cachedGlassParams_.clear();
     glassCacheValid_ = false;
     hasPresented_ = false;
+    presentedDirty_ = false;
     hasBackdrop_ = false;
     comparisonPending_ = false;
     mipsDirty_ = false;
@@ -332,6 +332,7 @@ void GlassRenderer::UpdateBackdrop(ID3D11Texture2D* frame, int x, int y)
     if (x0 < 0 || y0 < 0 || x1 > int(fd.Width) || y1 > int(fd.Height))
         ExtendBackdropEdges(frame, fd, x0, y0);
     mipsDirty_ = true;
+    presentedDirty_ = true;
     hasBackdrop_ = true;
     comparisonPending_ = true;
     QueueComparison();
@@ -468,12 +469,13 @@ bool GlassRenderer::ReadSlot(int slot, Readback& out)
     if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
         return false;
     Check(hr); // a lost device is rebuilt by RenderThread, not polled indefinitely
-    out.changed = static_cast<const UINT*>(m.pData)[0] != 0;
+    const bool changed = static_cast<const UINT*>(m.pData)[0] != 0;
     ctx->Unmap(slots_[slot].counters.get(), 0);
     hr = ctx->Map(slots_[slot].grid.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
     if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
         return false; // the counter copy can finish before the luminance copy
     Check(hr);
+    out.changed |= changed;
     out.gridW = gridW_;
     out.gridH = gridH_;
     out.cellX = float(roiW_) / float(gridW_);
@@ -507,21 +509,21 @@ float Readback::RegionLuma(float x0, float y0, float x1, float y1) const
 
 std::optional<Readback> GlassRenderer::Poll()
 {
-    std::optional<Readback> merged;
+    Readback merged;
+    bool received = false;
     while (!inFlight_.empty()) {
-        Readback r;
-        if (!ReadSlot(inFlight_.front(), r))
+        if (!ReadSlot(inFlight_.front(), merged))
             break;
         inFlight_.pop_front();
-        bool changed = r.changed || (merged && merged->changed);
-        merged = r;
-        merged->changed = changed;
+        received = true;
     }
     // Poll can run after the host's batch Flush. Submit deferred work here so
     // it also completes when the desktop stops producing capture frames.
     if (QueueComparison())
         gpu_.context->Flush();
-    return merged;
+    if (received)
+        return merged;
+    return std::nullopt;
 }
 
 void GlassRenderer::EnsureBackBufferRtv()
@@ -655,8 +657,6 @@ bool GlassRenderer::PresentSpan(std::span<const GlassParams> shapes, const std::
             RenderGlassShapes(glassCacheRtv_.get(), normParams_);
             cachedGlassParams_.assign(normParams_.begin(), normParams_.end());
             glassCacheValid_ = true;
-            ctx->CopySubresourceRegion(presented_.get(), 0, 0, 0, 0, roi_.get(), 0, nullptr);
-            hasPresented_ = hasBackdrop_;
         }
         winrt::com_ptr<ID3D11Resource> back;
         rtv_->GetResource(back.put());
@@ -667,8 +667,11 @@ bool GlassRenderer::PresentSpan(std::span<const GlassParams> shapes, const std::
         PrepareBackdrop(); // a present can need the newest glass before its comparison completes
         RenderGlassShapes(rtv_.get(), normParams_);
         lastGlassDrawn_ = true;
+    }
+    if (lastGlassDrawn_ && presentedDirty_) {
         ctx->CopySubresourceRegion(presented_.get(), 0, 0, 0, 0, roi_.get(), 0, nullptr);
         hasPresented_ = hasBackdrop_;
+        presentedDirty_ = false;
     }
     HRESULT hr = swap_->Present(sync_, 0);
     if (SUCCEEDED(hr)) {

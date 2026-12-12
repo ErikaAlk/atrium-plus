@@ -1,6 +1,4 @@
-// Exact comparison of the current backdrop ROI with the ROI that was last
-// presented. Out[0] = changed pixel count, Out[1] = max channel difference
-// (0..255), Out[2 + tile] = per-tile max difference.
+// 比较当前背景与已显示的背景。显示器捕获使用 UNORM，忽略透明度通道。
 
 Texture2D<float4> Cur : register(t0);
 Texture2D<float4> Prev : register(t1);
@@ -14,6 +12,23 @@ cbuffer CompareParams : register(b0)
     uint TileSize;
 };
 
+// 任务栏和面板只需要知道颜色是否改变。每组最多写一次全局结果。
+groupshared uint GroupChanged;
+
+[numthreads(16, 16, 1)] void CSChanged(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {
+    if (index == 0)
+        GroupChanged = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x < Width && id.y < Height) {
+        if (any(Cur.Load(int3(id.xy, 0)).rgb != Prev.Load(int3(id.xy, 0)).rgb))
+            InterlockedOr(GroupChanged, 1);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (index == 0 && GroupChanged != 0)
+        InterlockedOr(Out[0], 1);
+}
+
+// 诊断热力图需要变化像素数、最大色差和各区域的最大色差。
 groupshared uint GroupCount;
 groupshared uint GroupMax;
 
@@ -32,8 +47,7 @@ groupshared uint GroupMax;
     if (m != 0) {
         InterlockedAdd(GroupCount, 1);
         InterlockedMax(GroupMax, m);
-        // The production renderer uses one tile; the heatmap fixture uses 16 px tiles.
-        // Preserve arbitrary tile sizes if a future caller crosses a tile in one group.
+        // 处理同一组横跨多个区域的情况。
         if (TileSize != 16 && TileSize < max(Width, Height))
             InterlockedMax(Out[2 + (id.y / TileSize) * TilesX + id.x / TileSize], m);
     }

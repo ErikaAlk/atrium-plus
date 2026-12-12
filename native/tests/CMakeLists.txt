@@ -23,6 +23,12 @@ add_executable(window_picture_tests window_picture.cpp)
 target_link_libraries(window_picture_tests PRIVATE atrium_core_lib)
 add_test(NAME window_picture COMMAND window_picture_tests)
 
+add_executable(backdrop_compare_tests backdrop_compare.cpp)
+add_dependencies(backdrop_compare_tests atrium_shaders)
+target_include_directories(backdrop_compare_tests PRIVATE "${CMAKE_BINARY_DIR}/core/shaders")
+target_link_libraries(backdrop_compare_tests PRIVATE d3d11 windowsapp)
+add_test(NAME backdrop_compare COMMAND backdrop_compare_tests)
+
 add_executable(near_hover_tests near_hover.cpp)
 target_link_libraries(near_hover_tests PRIVATE atrium_core_lib)
 add_test(NAME near_hover COMMAND near_hover_tests)

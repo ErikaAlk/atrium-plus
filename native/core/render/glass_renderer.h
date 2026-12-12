@@ -143,7 +143,7 @@ private:
     winrt::com_ptr<ID3D11Texture2D> edgeSource_;
     winrt::com_ptr<ID3D11ShaderResourceView> edgeSourceSrv_;
     winrt::com_ptr<ID3D11ComputeShader> cs_;
-    // Readback ring: comparison counters and a small mip (luminance grid).
+    // 每一项包含一份变化标记和一张亮度采样图。
     struct Slot {
         winrt::com_ptr<ID3D11Buffer> counters;
         winrt::com_ptr<ID3D11Texture2D> grid;
@@ -173,6 +173,7 @@ private:
     bool glassCacheValid_ = false;
     bool lastGlassDrawn_ = false;
     bool hasPresented_ = false;
+    bool presentedDirty_ = false;
     // The bar waits for the display between frames; a popup's glass is shown
     // at once, as its content is (Surface presents without waiting), so a
     // frame of the two lands in the same composition.
