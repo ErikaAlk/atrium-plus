@@ -1250,6 +1250,25 @@ HANDLE AcquireInstanceMutex(int& exitCode)
     return mutex;
 }
 
+std::optional<Settings> ReadStartupSettings()
+{
+    // 已持有核心实例互斥锁，设置中心不会再开始离线写入。等已经开始的写入完成。
+    winrt::handle writer{OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, L"Local\\Atrium.Settings.File")};
+    if (writer) {
+        const DWORD wait = WaitForSingleObject(writer.get(), 5000);
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
+            return {};
+        ReleaseMutex(writer.get());
+    } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+        return {};
+    }
+    SettingsFileState state{};
+    Settings settings = LoadSettingsFrom(SettingsPath(), &state);
+    if (state == SettingsFileState::Unreadable)
+        return {};
+    return settings;
+}
+
 void MakeExtras(HINSTANCE instance);
 
 std::optional<RECT> GenieIconTarget(HWND window)
@@ -1456,6 +1475,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     SetCurrentProcessExplicitAppUserModelID(kAppId);
     g_app.instance = instance;
     Log(L"core: starting");
+    auto initial = ReadStartupSettings();
+    if (!initial) {
+        Log(L"core: settings file could not be read, startup stopped before changing the desktop");
+        if (g_readyEvent.empty())
+            MessageBoxW(nullptr, Tr(L"Could not read the settings file. The original file was kept. Please try again."), L"Atrium Plus", MB_OK | MB_ICONERROR);
+        ShutdownLog();
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+        return 1;
+    }
     if (LowIntegrity())
         Log(L"core: running at low integrity (Atrium.exe has a Low label?): settings cannot be saved, the Windows key is left alone");
     RegisterApplication(ExeDir());
@@ -1475,7 +1504,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     g_app.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     ChangeWindowMessageFilterEx(g_app.host, g_app.taskbarCreated, MSGFLT_ALLOW, nullptr);
 
-    Settings settings = LoadSettings();
+    Settings settings = std::move(*initial);
     SetLanguage(settings.language);
     std::thread startupThread = StartLogonUpdate(settings);
     if (!settings.pins) {

@@ -588,6 +588,8 @@ internal sealed class BarSettings
         Highlight == o.Highlight && Shadow == o.Shadow && Tint == o.Tint;
 }
 
+internal sealed record SettingsFileSnapshot(BarSettings Settings, string? Contents, double Version = 0, bool Corrupt = false);
+
 internal static class SettingsPersistence
 {
     private static readonly SemaphoreSlim WriteGate = new(1, 1);
@@ -648,71 +650,64 @@ internal static class SettingsPersistence
         return false;
     }
 
-    public static BarSettings ReadSettings(string path)
+    public static BarSettings ReadSettings(string path) =>
+        ReadSnapshot(path)?.Settings ?? throw new IOException(path);
+
+    public static SettingsFileSnapshot? ReadSnapshot(string path, bool backupOnRead = true)
     {
+        string text;
         try
         {
-            if (!File.Exists(path)) return new BarSettings();
-            string text = File.ReadAllText(path, Encoding.UTF8);
-            if (text.Length == 0) return new BarSettings();
+            text = File.ReadAllText(path, new UTF8Encoding(false, true));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or DecoderFallbackException)
+        {
+            // 缺失表示首次启动。读取失败时禁止把默认值作为已有设置提交。
+            return e is FileNotFoundException or DirectoryNotFoundException ? new(new(), null) : null;
+        }
+        if (text.Length == 0) return new(new(), text);
+        try
+        {
             if (JsonNode.Parse(text) is JsonObject obj)
-                return BarSettings.FromJson(obj, new());
+            {
+                double version = obj["version"] is JsonValue key && key.TryGetValue(out double v) && double.IsFinite(v) ? v : 0;
+                return new(BarSettings.FromJson(obj, new()), text, version);
+            }
         }
         catch (JsonException)
         {
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            return new BarSettings();
-        }
-        TryBackupCorrupt(path);
-        return new BarSettings();
+        if (backupOnRead) TryBackupCorrupt(path);
+        return new(new(), text, Corrupt: true);
     }
 
     public static bool WriteSettings(
-        string path, BarSettings s, Func<string, object?[], string>? formatError = null, Func<string, bool>? backupCorrupt = null)
+        string path, BarSettings s, Func<string, object?[], string>? formatError = null, Func<string, bool>? backupCorrupt = null) =>
+        CommitSnapshot(path, s, null, formatError, backupCorrupt).StartupChanged;
+
+    internal static (SettingsFileSnapshot File, bool Conflict, bool StartupChanged) CommitSnapshot(
+        string path, BarSettings s, SettingsFileSnapshot? expected, Func<string, object?[], string>? formatError = null,
+        Func<string, bool>? backupCorrupt = null)
     {
         WriteGate.Wait();
         try
         {
-            bool startupChanged = new BarSettings().StartOnLogin != s.StartOnLogin;
-            if (File.Exists(path))
+            var disk = ReadSnapshot(path, backupOnRead: false) ?? throw new IOException(Format(formatError,
+                "The settings file could not be read. Saving is disabled until the file can be loaded."));
+            if (expected != null && disk.Contents != expected.Contents) return (disk, true, false);
+            if (disk.Version > BarSettings.CurrentVersion)
             {
-                string text = File.ReadAllText(path, Encoding.UTF8);
-                if (text.Length > 0)
-                {
-                    JsonObject? obj = null;
-                    try { obj = JsonNode.Parse(text) as JsonObject; }
-                    catch (JsonException) { }
-                    if (obj == null)
-                    {
-                        bool backedUp = backupCorrupt != null ? backupCorrupt(path) : TryBackupCorrupt(path);
-                        if (!backedUp)
-                        {
-                            throw new IOException(Format(
-                                formatError,
-                                "Could not back up corrupt settings file {0} before saving; original file was kept.",
-                                path));
-                        }
-                    }
-                    else
-                    {
-                        if (obj["version"] is JsonValue verNode && verNode.TryGetValue(out double ver) &&
-                            double.IsFinite(ver) && ver > BarSettings.CurrentVersion)
-                        {
-                            throw new IOException(Format(
-                                formatError,
-                                "Could not save {0}: settings file uses a newer format version (v{1} > v{2}). Update Atrium Plus before saving.",
-                                path, ver, BarSettings.CurrentVersion));
-                        }
-                        startupChanged = BarSettings.FromJson(obj, new()).StartOnLogin != s.StartOnLogin;
-                    }
-                }
+                throw new IOException(Format(formatError,
+                    "Could not save {0}: settings file uses a newer format version (v{1} > v{2}). Update Atrium Plus before saving.",
+                    path, disk.Version, BarSettings.CurrentVersion));
             }
+            if (disk.Corrupt && !(backupCorrupt != null ? backupCorrupt(path) : TryBackupCorrupt(path)))
+                throw new IOException(Format(formatError, "Could not back up corrupt settings file {0} before saving; original file was kept.", path));
             string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            WriteAtomicText(path, s.ToJson().ToJsonString());
-            return startupChanged;
+            string json = s.ToJson().ToJsonString();
+            WriteAtomicText(path, json);
+            return (new(s, json, BarSettings.CurrentVersion), false, disk.Settings.StartOnLogin != s.StartOnLogin);
         }
         finally
         {

@@ -247,6 +247,17 @@ void CheckSettingsServerLifecycle()
               state.GetNamedObject(L"saved").GetNamedNumber(L"height", 0) == 64 && server.Current().height == 88 && ReadBytes(cfgPath) == before,
           "declined edit preserves file, revision and preview");
     {
+        HandleCloser locked;
+        locked.handle = CreateFileW(cfgPath.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        Check(locked.handle != INVALID_HANDLE_VALUE, "lock existing settings against reads");
+        atrium::SettingsFileState fileState{};
+        bool backedUp = true;
+        atrium::LoadSettingsFrom(cfgPath.wstring(), &fileState, &backedUp);
+        Check(fileState == atrium::SettingsFileState::Unreadable && !backedUp, "locked settings are distinct from new and corrupt files");
+        Check(!atrium::SaveSettingsTo(cfgPath.wstring(), initial), "do not replace unreadable settings");
+    }
+    Check(ReadBytes(cfgPath) == before, "opening an unavailable file leaves the original intact");
+    {
         HandleCloser held;
         held.handle = CreateFileW(cfgPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
         Check(held.handle != INVALID_HANDLE_VALUE, "hold settings file against replacement");

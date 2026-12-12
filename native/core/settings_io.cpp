@@ -99,25 +99,23 @@ std::wstring Utf8ToWideText(std::string bytes)
         bytes.erase(0, 3); // UTF-8 BOM, e.g. saved by Notepad or Windows PowerShell
     if (bytes.empty())
         return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), int(bytes.size()), nullptr, 0);
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), int(bytes.size()), nullptr, 0);
     if (n <= 0)
         return {};
     std::wstring w(size_t(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, bytes.data(), int(bytes.size()), w.data(), n);
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), int(bytes.size()), w.data(), n);
     return w;
 }
 
-void InspectSettingsFile(const std::wstring& path, SettingsFileState& state, double& fileVersion, Settings& parsed, bool& readError)
+void InspectSettingsFile(const std::wstring& path, SettingsFileState& state, double& fileVersion, Settings& parsed)
 {
     state = SettingsFileState::Missing;
     fileVersion = 0;
     parsed = Settings{};
-    readError = false;
     std::string bytes;
     bool exists = false;
     if (!ReadRawFile(path, bytes, exists)) {
-        readError = true;
-        state = SettingsFileState::Corrupt;
+        state = SettingsFileState::Unreadable;
         return;
     }
     if (!exists)
@@ -414,13 +412,12 @@ Settings LoadSettingsFrom(const std::wstring& path, SettingsFileState* stateOut,
     SettingsFileState state = SettingsFileState::Missing;
     double fileVersion = 0;
     Settings s;
-    bool readError = false;
-    InspectSettingsFile(path, state, fileVersion, s, readError);
+    InspectSettingsFile(path, state, fileVersion, s);
     bool backupOk = false;
     if (state == SettingsFileState::FutureVersion) {
         Log(L"settings: %s uses newer version %.0f (supported %d); reading compatible fields read-only", path.c_str(), fileVersion, Settings::kVersion);
     } else if (state == SettingsFileState::Corrupt) {
-        backupOk = !readError && BackupCorruptSettings(path, 3);
+        backupOk = BackupCorruptSettings(path, 3);
         Log(L"settings: %s is not valid JSON (%s), using defaults", path.c_str(), backupOk ? L"backed up" : L"backup failed");
         s = Settings{};
     }
@@ -487,8 +484,12 @@ bool SaveSettingsTo(const std::wstring& path, const Settings& s, std::wstring* e
     SettingsFileState state = SettingsFileState::Missing;
     double fileVersion = 0;
     Settings existing;
-    bool readError = false;
-    InspectSettingsFile(path, state, fileVersion, existing, readError);
+    InspectSettingsFile(path, state, fileVersion, existing);
+    if (state == SettingsFileState::Unreadable) {
+        if (error)
+            *error = Tr(L"Could not read the settings file. The original file was kept. Please try again.");
+        return false;
+    }
     if (state == SettingsFileState::FutureVersion) {
         Log(L"settings: refused to overwrite %s (version %.0f > %d)", path.c_str(), fileVersion, Settings::kVersion);
         if (error)
@@ -497,7 +498,7 @@ bool SaveSettingsTo(const std::wstring& path, const Settings& s, std::wstring* e
         return false;
     }
     if (state == SettingsFileState::Corrupt) {
-        const bool backedUp = !readError && (backupCorrupt ? backupCorrupt(path) : BackupCorruptSettings(path, 3));
+        const bool backedUp = backupCorrupt ? backupCorrupt(path) : BackupCorruptSettings(path, 3);
         if (!backedUp) {
             Log(L"settings: could not back up corrupt %s before saving; original kept", path.c_str());
             if (error)

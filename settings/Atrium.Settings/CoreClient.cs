@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.CSharp.RuntimeBinder;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace Atrium.Settings;
 
@@ -31,21 +32,24 @@ internal sealed partial class CoreClient : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetNamedPipeServerProcessId(IntPtr pipe, out uint processId);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeWaitHandle OpenMutex(uint access, bool inherit, string name);
+
     private readonly string _pipeName;
+    private readonly bool _sessionPipe;
     private readonly string _settingsPath;
     private readonly string? _expectedServerExe;
-    private readonly Func<BarSettings, string?>? _writeFileOverride;
 
     internal CoreClient(
         string? pipeName = null,
         string? settingsPath = null,
-        string? expectedServerExe = null,
-        Func<BarSettings, string?>? writeFileOverride = null)
+        string? expectedServerExe = null)
     {
-        _pipeName = pipeName ?? "Atrium.Core." + Process.GetCurrentProcess().SessionId;
+        using var process = Process.GetCurrentProcess();
+        _sessionPipe = pipeName == null;
+        _pipeName = pipeName ?? "Atrium.Core." + process.SessionId;
         _settingsPath = settingsPath ?? SettingsPath;
         _expectedServerExe = expectedServerExe;
-        _writeFileOverride = writeFileOverride;
     }
 
     internal static bool TryParseDataDirArgument(string[] args, out string? dir, out bool specified)
@@ -110,6 +114,8 @@ internal sealed partial class CoreClient : IDisposable
     private readonly byte[] _readBuffer = new byte[4096];
     private NamedPipeClientStream? _pipe;
     private bool _connectionLost;
+    private SettingsFileSnapshot? _fileSnapshot;
+    private bool _needsFileRead = true;
     internal static bool Development
     {
         get
@@ -127,6 +133,19 @@ internal sealed partial class CoreClient : IDisposable
     public string? ConnectionError { get; private set; }
 
     public bool Connected => _pipe is { IsConnected: true };
+    public bool CanSave => !_lifetime.IsCancellationRequested && !_connectionLost &&
+        (_pipe == null ? !_needsFileRead : Connected && StateConfirmed);
+    public bool ShouldReconnect => !Connected && (_connectionLost || _needsFileRead || SessionCoreExists());
+
+    private bool SessionCoreExists()
+    {
+        if (!_sessionPipe || !OperatingSystem.IsWindows()) return false;
+        using var handle = OpenMutex(0x00100000 /* SYNCHRONIZE */, false, @"Local\Atrium.Core");
+        return !handle.IsInvalid || Marshal.GetLastPInvokeError() != 2 /* ERROR_FILE_NOT_FOUND */;
+    }
+
+    private static string BusyMessage => Loc.T("Another window is connected to Atrium Plus or the core is starting. Settings will reconnect automatically.");
+    private static string ReadError => Loc.T("The settings file could not be read. Saving is disabled until the file can be loaded.");
     public int ProcessId { get; private set; }
     public bool StateConfirmed { get; private set; }
     public string? InstanceId { get; private set; }
@@ -153,9 +172,15 @@ internal sealed partial class CoreClient : IDisposable
         return new ProcessStartInfo(exe) { UseShellExecute = true };
     }
 
-    public async Task<bool> ConnectAsync(int timeoutMs)
+    public async Task<bool> ConnectAsync(int timeoutMs, bool waitForStartup = false)
     {
         Disconnect();
+        if (_sessionPipe && !waitForStartup && !SessionCoreExists())
+        {
+            _connectionLost = false;
+            ConnectionError = null;
+            return false;
+        }
         var pipe = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
         try
         {
@@ -169,9 +194,8 @@ internal sealed partial class CoreClient : IDisposable
                 pipe.Dispose();
                 return false;
             }
-            using var process = Process.GetProcessById((int)pid);
             string? expected = _expectedServerExe ?? CoreExe();
-            if (expected == null || !string.Equals(process.MainModule?.FileName, expected, StringComparison.OrdinalIgnoreCase))
+            if (!ProcessImage.Matches(pid, expected))
             {
                 _connectionLost = true;
                 ConnectionError = Loc.T("Atrium Plus is running from another location; the core in this folder was not connected.");
@@ -189,7 +213,12 @@ internal sealed partial class CoreClient : IDisposable
         catch (Exception e) when (e is TimeoutException or IOException or UnauthorizedAccessException
             or ArgumentException or InvalidOperationException or OperationCanceledException or System.ComponentModel.Win32Exception)
         {
-            if (e is not TimeoutException and not OperationCanceledException)
+            if (e is TimeoutException)
+            {
+                _connectionLost = SessionCoreExists();
+                ConnectionError = _connectionLost ? BusyMessage : null;
+            }
+            else if (e is not OperationCanceledException)
             {
                 _connectionLost = true;
                 ConnectionError = Loc.F("Could not connect to the core in this folder: {0}", e.Message);
@@ -201,6 +230,7 @@ internal sealed partial class CoreClient : IDisposable
 
     public void Disconnect(bool coreStopped = false)
     {
+        if (_pipe != null || coreStopped) _needsFileRead = true;
         _connection?.Cancel(); // also wakes every request waiting for the semaphore
         _connection?.Dispose();
         _connection = null;
@@ -260,7 +290,7 @@ internal sealed partial class CoreClient : IDisposable
     }
 
     // State from the core, or from the file when it is not running.
-    public async Task<CoreState> GetAsync()
+    public async Task<CoreState?> GetAsync()
     {
         var pipe = _pipe;
         var r = await RequestAsync(new JsonObject { ["op"] = "get" });
@@ -284,10 +314,12 @@ internal sealed partial class CoreClient : IDisposable
             _connectionLost = true;
             ConnectionError = path == null
                 ? Loc.T("The core did not respond or the connection was lost; the running state is not confirmed.")
-                : Loc.T("Atrium Plus is using a different settings folder. Open Settings from the running taskbar.");
+                : Loc.T("Atrium Plus is using a different settings folder. Close this window, then open Settings from the running taskbar.");
             Disconnect();
         }
+        if (_connectionLost || _lifetime.IsCancellationRequested) return null;
         var file = await ReadFileSerializedAsync();
+        if (file == null) return null;
         return new CoreState(file, file.Clone(), null, 0, false);
     }
 
@@ -296,21 +328,21 @@ internal sealed partial class CoreClient : IDisposable
     public async Task<CommitResult> CommitAsync(BarSettings s, string? expectedInstanceId = null, ulong expectedRevision = 0)
     {
         LastSaveWarning = null;
-        if (Connected)
-            return await SendCommitAsync(s, expectedInstanceId ?? InstanceId, expectedRevision > 0 ? expectedRevision : Revision);
-        if (_connectionLost || _lifetime.IsCancellationRequested)
+        if (!CanSave)
         {
             return new CommitResult(
                 CommitStatus.Error,
                 Error: ConnectionError ?? Loc.T("The connection to the core was lost; the save result is not confirmed. Reconnect and check the saved settings."));
         }
+        if (Connected)
+            return await SendCommitAsync(s, expectedInstanceId ?? InstanceId, expectedRevision > 0 ? expectedRevision : Revision);
         var snapshot = s.Clone();
         bool entered = false;
         try
         {
             await _io.WaitAsync(_lifetime.Token);
             entered = true;
-            if (_connectionLost || _lifetime.IsCancellationRequested)
+            if (!CanSave)
             {
                 return new CommitResult(
                     CommitStatus.Error,
@@ -322,10 +354,9 @@ internal sealed partial class CoreClient : IDisposable
                 entered = false;
                 return await SendCommitAsync(snapshot, expectedInstanceId ?? InstanceId, expectedRevision > 0 ? expectedRevision : Revision);
             }
-            LastSaveWarning = await Task.Run(() => _writeFileOverride != null
-                ? _writeFileOverride(snapshot)
-                : WriteFile(_settingsPath, snapshot));
-            return new CommitResult(CommitStatus.Saved, Warning: LastSaveWarning);
+            var result = await Task.Run(() => CommitOffline(snapshot));
+            LastSaveWarning = result.Warning;
+            return result;
         }
         catch (OperationCanceledException)
         {
@@ -341,6 +372,26 @@ internal sealed partial class CoreClient : IDisposable
         {
             if (entered) _io.Release();
         }
+    }
+
+    private CommitResult CommitOffline(BarSettings snapshot)
+    {
+        // 核心启动后会等离线写入结束再读取设置。两个主题窗口也使用同一把互斥锁。
+        using var gate = new Mutex(true, @"Local\Atrium.Settings.File", out bool ownsGate);
+        if (!ownsGate) return new(CommitStatus.Error, Error: Loc.T("Another window is saving settings. Try saving again."));
+        try
+        {
+            if (!CanSave || _fileSnapshot == null || Connected || SessionCoreExists()) return new(CommitStatus.Error, Error: BusyMessage);
+            var (disk, conflict, startupChanged) = SettingsPersistence.CommitSnapshot(_settingsPath, snapshot, _fileSnapshot, FormatPersistenceError);
+            _fileSnapshot = disk;
+            if (conflict)
+            {
+                disk.Settings.Pins ??= ImportTaskbarPins();
+                return new(CommitStatus.Conflict, disk.Settings);
+            }
+            return new(CommitStatus.Saved, Warning: startupChanged ? ApplyWindowsStartup(snapshot) : null);
+        }
+        finally { gate.ReleaseMutex(); }
     }
 
     public Task<string?> CancelAsync() => Send("cancel", null);
@@ -406,18 +457,23 @@ internal sealed partial class CoreClient : IDisposable
         return r["op"]?.GetValue<string>() == "ok" ? null : r["message"]?.GetValue<string>() ?? "error";
     }
 
-    private async Task<BarSettings> ReadFileSerializedAsync()
+    private async Task<BarSettings?> ReadFileSerializedAsync()
     {
         bool entered = false;
         try
         {
             await _io.WaitAsync(_lifetime.Token);
             entered = true;
-            return await Task.Run(() => ReadFile(_settingsPath));
+            var disk = await Task.Run(() => ReadFile(_settingsPath));
+            if (_lifetime.IsCancellationRequested || _connectionLost || _pipe != null) return null;
+            _fileSnapshot = disk;
+            _needsFileRead = disk == null;
+            ConnectionError = disk == null ? ReadError : null;
+            return disk?.Settings;
         }
         catch (OperationCanceledException)
         {
-            return new BarSettings();
+            return null;
         }
         finally
         {
@@ -435,12 +491,13 @@ internal sealed partial class CoreClient : IDisposable
         return v.TryGetValue(out double d) && double.IsFinite(d) && d >= 0 ? (ulong)d : 0;
     }
 
-    private static BarSettings ReadFile(string path)
+    private static SettingsFileSnapshot? ReadFile(string path)
     {
-        var s = SettingsPersistence.ReadSettings(path);
+        var disk = SettingsPersistence.ReadSnapshot(path);
+        if (disk == null) return null;
         // First run (no "pins" key yet): show what the core would import.
-        s.Pins ??= ImportTaskbarPins();
-        return s;
+        disk.Settings.Pins ??= ImportTaskbarPins();
+        return disk;
     }
 
     // The pins of the Windows taskbar, as the core imports them on first run.
@@ -463,6 +520,7 @@ internal sealed partial class CoreClient : IDisposable
 
     private static string FormatPersistenceError(string key, object?[] args) => key switch
     {
+        "The settings file could not be read. Saving is disabled until the file can be loaded." => ReadError,
         "Could not save {0}: settings file uses a newer format version (v{1} > v{2}). Update Atrium Plus before saving." =>
             Loc.F("Could not save {0}: settings file uses a newer format version (v{1} > v{2}). Update Atrium Plus before saving.", args),
         "Could not back up corrupt settings file {0} before saving; original file was kept." =>
@@ -470,10 +528,9 @@ internal sealed partial class CoreClient : IDisposable
         _ => string.Format(System.Globalization.CultureInfo.InvariantCulture, key, args),
     };
 
-    private static string? WriteFile(string settingsPath, BarSettings s)
+    private static string? ApplyWindowsStartup(BarSettings s)
     {
-        bool startupChanged = SettingsPersistence.WriteSettings(settingsPath, s, FormatPersistenceError);
-        if (!startupChanged || Development || !OperatingSystem.IsWindows()) return null;
+        if (Development || !OperatingSystem.IsWindows()) return null;
         try
         {
             using var run = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");

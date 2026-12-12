@@ -403,27 +403,12 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private async Task LoadFromCoreAsync()
     {
-        long draftBefore = _session.DraftVersion;
         await _client.ConnectAsync(800);
         if (_updatesClosed || _session.Closed) return;
-        var state = await _client.GetAsync();
+        await SyncConnectedStateAsync();
         if (_updatesClosed || _session.Closed) return;
-        var pending = App.TakePendingState();
-        if (pending.Current != null && pending.Saved != null)
-            _session.ApplyInitialState(state.Saved, state.Current, state.InstanceId, state.Revision, pending.Saved, pending.Current);
-        else if (draftBefore != _session.DraftVersion)
-            _session.ApplyReconnectSnapshot(state.Saved, state.Current, state.InstanceId, state.Revision, draftBefore);
-        else
-            _session.ApplyInitialState(state.Saved, state.Current, state.InstanceId, state.Revision);
-        _coreChanging = false;
         WatchCore();
         WatchSettingsFile();
-        ShowStatus(_client.Connected);
-        LoadIntoControls();
-        _settingsLoaded = true;
-        CenterScroll.IsEnabled = InspectorScroll.IsEnabled = true;
-        UpdateButtons();
-        if (_session.HasUnsavedChanges && !_session.HasPinOverflow) SchedulePreview();
         if (Content is FrameworkElement { IsLoaded: true }) App.SignalStartupReady(_client.Connected && _client.StateConfirmed);
         else if (Content is FrameworkElement root) root.Loaded += (_, _) => App.SignalStartupReady(_client.Connected && _client.StateConfirmed);
         if (_reconnectTimer == null && !_updatesClosed)
@@ -438,9 +423,20 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         long draftBefore = _session.DraftVersion;
         var state = await _client.GetAsync();
-        if (_updatesClosed || _session.Closed || !state.FromCore) return;
-        bool preview = _session.ApplyReconnectSnapshot(state.Saved, state.Current, state.InstanceId, state.Revision, draftBefore);
+        if (_updatesClosed || _session.Closed || state == null) return;
+        bool preview;
+        if (_settingsLoaded)
+        {
+            preview = _session.ApplyReconnectSnapshot(state.Saved, state.Current, state.InstanceId, state.Revision, draftBefore);
+        }
+        else
+        {
+            var pending = App.TakePendingState();
+            preview = _session.ApplyInitialState(state.Saved, state.Current, state.InstanceId, state.Revision, pending.Saved, pending.Current);
+        }
         LoadIntoControls();
+        _settingsLoaded = true;
+        CenterScroll.IsEnabled = InspectorScroll.IsEnabled = true;
         UpdateButtons();
         if (preview && !_session.HasPinOverflow) SchedulePreview();
     }
@@ -461,21 +457,22 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private async Task ReconnectAsync()
     {
-        if (_reconnecting || _coreChanging || _updatesClosed || _client.Connected || _saveTask != null || _closePending) return;
+        if (_reconnecting || _coreChanging || _updatesClosed || _saveTask != null || _closePending || !_client.ShouldReconnect) return;
         _reconnecting = true;
+        CoreSwitch.IsEnabled = SaveButton.IsEnabled = false;
         try
         {
-            if (!await _client.ConnectAsync(300) || _updatesClosed)
-            {
-                if (!_updatesClosed && !_coreChanging) ShowStatus(_client.Connected);
-                return;
-            }
+            await _client.ConnectAsync(300);
+            if (_updatesClosed) return;
             await SyncConnectedStateAsync();
             if (_updatesClosed) return;
             WatchCore();
-            ShowStatus(_client.Connected);
         }
-        finally { _reconnecting = false; }
+        finally
+        {
+            _reconnecting = false;
+            if (!_updatesClosed) ShowStatus(_client.Connected);
+        }
     }
 
     private static readonly SolidColorBrush RunningBrush = new(Color.FromArgb(255, 76, 194, 106));
@@ -487,7 +484,9 @@ public sealed partial class MainWindow : Window, IDisposable
         _updatingCoreSwitch = true;
         CoreSwitch.IsOn = connected || (_coreProcess != null && !_coreProcess.HasExited);
         _updatingCoreSwitch = false;
-        CoreSwitch.IsEnabled = !_coreChanging && CoreClient.CoreExe() != null;
+        UpdateSaveAvailability();
+        CoreSwitch.IsEnabled = !_coreChanging && !_reconnecting && _saveTask == null &&
+            _client.ConnectionError == null && CoreClient.CoreExe() != null;
         if (!_coreChanging)
         {
             StatusMessage.Text = connected ? Loc.T("Running") : _client.ConnectionError ??
@@ -560,10 +559,10 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private async void OnCoreToggled(object sender, RoutedEventArgs e)
     {
-        if (_updatingCoreSwitch || _coreChanging) return;
+        if (_updatingCoreSwitch || _coreChanging || _reconnecting || _saveTask != null) return;
         bool start = CoreSwitch.IsOn;
         _coreChanging = true;
-        CoreSwitch.IsEnabled = false;
+        CoreSwitch.IsEnabled = SaveButton.IsEnabled = false;
         StatusMessage.Text = start ? Loc.T("Starting…") : Loc.T("Closing…");
         Status.IsOpen = false;
         try
@@ -572,7 +571,7 @@ public sealed partial class MainWindow : Window, IDisposable
             if (start)
             {
                 using var launched = Process.Start(CoreClient.CoreStartInfo(exe));
-                if (!await _client.ConnectAsync(8000)) throw new TimeoutException(Loc.T("Could not connect to Atrium Plus. Try again later."));
+                if (!await _client.ConnectAsync(8000, waitForStartup: true)) throw new TimeoutException(Loc.T("Could not connect to Atrium Plus. Try again later."));
                 await SyncConnectedStateAsync();
             }
             else
@@ -586,6 +585,7 @@ public sealed partial class MainWindow : Window, IDisposable
                 catch (OperationCanceledException) { throw new TimeoutException(Loc.T("Atrium Plus has not quit yet. Try again later.")); }
                 if (quit.ExitCode != 0) throw new InvalidOperationException(Loc.T("Atrium Plus has not quit yet. Try again later."));
                 _client.Disconnect(coreStopped: true);
+                await SyncConnectedStateAsync();
             }
         }
         catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException or TimeoutException or IOException)
@@ -623,7 +623,7 @@ public sealed partial class MainWindow : Window, IDisposable
         await Task.Delay(120); // one reload for a burst of writes
         if (id != _settingsReload || _updatesClosed || _session.Closed || !_client.Connected) return;
         var state = await _client.GetAsync();
-        if (id != _settingsReload || _updatesClosed || _session.Closed || !state.FromCore) return;
+        if (id != _settingsReload || _updatesClosed || _session.Closed || state is not { FromCore: true }) return;
         if (!_session.ApplyExternalChange(state.Saved, state.Revision)) return;
         LoadIntoControls();
         UpdateButtons();
@@ -1146,11 +1146,19 @@ public sealed partial class MainWindow : Window, IDisposable
     }
 
     // Title-bar actions appear while there is something to save, and briefly after a save.
+    private bool CanSaveSettings => _settingsLoaded && !_coreChanging && !_reconnecting && _client.CanSave;
+
+    private void UpdateSaveAvailability()
+    {
+        bool canEdit = _settingsLoaded && _session.HasUnsavedChanges && _saveTask == null;
+        RevertButton.IsEnabled = canEdit;
+        SaveButton.IsEnabled = canEdit && CanSaveSettings && !_session.HasPinOverflow;
+    }
+
     private void UpdateButtons()
     {
         bool dirty = _session.HasUnsavedChanges;
-        bool canEdit = _settingsLoaded && dirty && _saveTask == null;
-        RevertButton.IsEnabled = canEdit; SaveButton.IsEnabled = canEdit && !_session.HasPinOverflow;
+        UpdateSaveAvailability();
         _flashId++;
         DirtyText.Text = Loc.T("Unsaved");
         DirtyDot.Fill = new SolidColorBrush(Color.FromArgb(255, 0xFF, 0x9F, 0x0A));
@@ -1200,6 +1208,8 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         if (!_settingsLoaded || _session.Closed || _updatesClosed) return false;
         if (_saveTask != null) return await _saveTask;
+        if (!CanSaveSettings) { ShowStatus(_client.Connected); return false; }
+        CoreSwitch.IsEnabled = false;
         var task = SaveCoreAsync();
         _saveTask = task;
         UpdateButtons();
@@ -1207,11 +1217,7 @@ public sealed partial class MainWindow : Window, IDisposable
         finally
         {
             if (ReferenceEquals(_saveTask, task)) _saveTask = null;
-            if (!_updatesClosed && !_session.Closed)
-            {
-                RevertButton.IsEnabled = _session.HasUnsavedChanges;
-                SaveButton.IsEnabled = _session.HasUnsavedChanges && !_session.HasPinOverflow;
-            }
+            if (!_updatesClosed && !_session.Closed) ShowStatus(_client.Connected);
         }
     }
 
@@ -1223,8 +1229,7 @@ public sealed partial class MainWindow : Window, IDisposable
         string? instanceId = _session.InstanceId;
         ulong revision = _session.Revision;
         bool languageChanged = sent.Language != _session.Saved.Language;
-        if (!sent.Finder && _session.Saved.Finder && !await RunFinderAssociationAsync(false)) return false;
-        if (_updatesClosed || _session.Closed) return false;
+        bool restoreFinder = !sent.Finder && _session.Saved.Finder;
         var result = await _client.CommitAsync(sent, instanceId, revision);
         if (_updatesClosed || _session.Closed) return false;
         if (result.IsConflict && result.ServerSaved != null)
@@ -1244,6 +1249,13 @@ public sealed partial class MainWindow : Window, IDisposable
         }
         else if (!result.Succeeded) { ShowMessage(InfoBarSeverity.Error, Loc.T("Could not save"), result.Error ?? "error"); return false; }
         else { _session.ApplyCommitSuccess(sent, result.InstanceId, result.Revision); }
+        if (restoreFinder && !_session.Saved.Finder && !await RunFinderAssociationAsync(false))
+        {
+            RefreshFinder();
+            UpdateButtons();
+            return false;
+        }
+        if (_updatesClosed || _session.Closed) return false;
         RefreshFinder();
         // The settings window's XAML is Chinese source text: re-create it in
         // the new language, carrying edits made while the save was in flight.
