@@ -1,4 +1,4 @@
-﻿// Arquivos — gerenciador de arquivos no estilo do Finder (shell próprio, fase 4).
+// Arquivos — gerenciador de arquivos no estilo do Finder (shell próprio, fase 4).
 // Primeira entrega: visão de ícones, barra lateral translúcida, menu de contexto próprio,
 // arrastar e soltar, renomear no lugar. Roda ao lado do Explorer; não registra nada.
 //
@@ -62,7 +62,8 @@ void AnalyzeFiles(HWND owner, unsigned mode, const std::wstring& path, const std
 #include "../comum/simbolos.h"
 #include "../comum/leopard.h"  // tema Mac OS X Leopard: barra metálica unificada
 
-#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' " \
+                        "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 static FILE* g_log;
 
@@ -100,8 +101,14 @@ static float CellMinW() { return std::max(96.f, g_icon + 38); }
 static float CellH() { return g_icon + 56.5f; }
 static float LabelW() { return std::max(98.f, g_icon + 34); }
 
-enum : UINT { WM_APP_THUMB = WM_APP + 1, WM_APP_CHANGE = WM_APP + 2, WM_APP_SEARCH = WM_APP + 3, WM_APP_MEDIA = WM_APP + 4, WM_APP_WARMUP = WM_APP + 5, WM_APP_INFO = WM_APP + 6 };
-enum : UINT_PTR { T_SCROLL = 1, T_RELOAD = 2, T_CARET = 3, T_AUTOSCROLL = 4, T_SCROLLBAR = 5, T_SEARCH = 7, T_MEDIA = 8, T_WARMUP = 9, T_SLOWRENAME = 10, T_TAHOE = 11, T_FRENTE = 12 };
+enum : UINT {
+    WM_APP_THUMB = WM_APP + 1, WM_APP_CHANGE = WM_APP + 2, WM_APP_SEARCH = WM_APP + 3,
+    WM_APP_MEDIA = WM_APP + 4, WM_APP_WARMUP = WM_APP + 5, WM_APP_INFO = WM_APP + 6
+};
+enum : UINT_PTR {
+    T_SCROLL = 1, T_RELOAD = 2, T_CARET = 3, T_AUTOSCROLL = 4, T_SCROLLBAR = 5,
+    T_SEARCH = 7, T_MEDIA = 8, T_WARMUP = 9, T_SLOWRENAME = 10, T_TAHOE = 11, T_FRENTE = 12
+};
 // Logo depois de abrir, quem pediu às vezes toma a frente de volta (o painel de downloads do Chrome se fecha e
 // reativa a janela dele): por 3 s, se o usuário não clicou nem apertou tecla, o Finder volta para a frente.
 static DWORD g_frenteAte, g_frenteInput;
@@ -304,8 +311,6 @@ static std::wstring CurrentTitle() {
     return g_tagView >= 0 ? VirtualName(g_tagView) : DisplayName(g_folder);
 }
 
-
-
 static bool IsDarkMode() {
     if (tahoe::Leopard()) return false;  // Leopard: o 10.5 não tinha modo escuro; o metal e a barra lateral são sempre claros
     DWORD v = 1, sz = sizeof(v);
@@ -400,15 +405,15 @@ static bool g_colSize = true, g_colKind = true, g_colDate = true, g_colCreated =
 static bool g_relDates = true;    // "Hoje às…", "Ontem às…"
 static bool g_showThumbs = true;  // prévia no ícone (miniaturas de fotos, vídeos...)
 static bool g_colIcons = true, g_colPreview = true;  // visão em colunas
-static float g_labelSize = 12, g_rowTextSize = 13;
+static float g_labelSize = 12, g_rowTextSize = 13;  // tamanho do texto: ícones / lista e colunas
 static void SaveOptions();
 static void ToggleFileDetails();
 static RECT g_savedWin{};  // última posição/tamanho da janela (px), guardada em opcoes.txt
 static RECT g_pickWin{};   // o mesmo para a janela de Abrir/Salvar
 static int g_pickView = -1;  // visão usada na janela de Abrir/Salvar (-1: lista)
-static bool g_sideWidthSet;
-static bool g_pathBarUser;  // a barra de caminho das janelas normais (o Abrir/Salvar liga a dele sem mexer nesta)  // largura da barra lateral escolhida (arrastando); senão cabe o nome mais longo
-static bool g_pathBar = false;  // barra de caminho embaixo: desligada, como no Finder (Ctrl+Alt+P liga)   // tamanho do texto: ícones / lista e colunas
+static bool g_sideWidthSet;  // largura da barra lateral escolhida (arrastando); senão cabe o nome mais longo
+static bool g_pathBarUser;  // a barra de caminho das janelas normais (o Abrir/Salvar liga a dele sem mexer nesta)
+static bool g_pathBar = false;  // barra de caminho embaixo: desligada, como no Finder (Ctrl+Alt+P liga)
 // Leopard: a lista do 10.5 tem linhas de 19 com o ícone de 16 (sem o tamanho grande do Finder novo)
 static float ListRowH() { return tahoe::Leopard() ? 19.f : g_listLarge ? 36.f : 24.f; }
 static float ListIcon() { return tahoe::Leopard() ? 16.f : g_listLarge ? 32.f : 16.f; }
@@ -550,7 +555,10 @@ static ListCols Cols() {
     ListCols k{};
     k.size = g_colSize; k.kind = g_colKind; k.date = g_colDate; k.created = g_colCreated;
     float avail = (c.right - c.left) - 300;  // o nome fica com pelo menos isso
-    auto need = [&] { return (k.size ? ListLay::SIZE_W + 12 : 0) + (k.kind ? ListLay::KIND_W : 0) + (k.date ? ListLay::DATE_W : 0) + (k.created ? ListLay::DATE_W : 0); };
+    auto need = [&] {
+        return (k.size ? ListLay::SIZE_W + 12 : 0) + (k.kind ? ListLay::KIND_W : 0) +
+               (k.date ? ListLay::DATE_W : 0) + (k.created ? ListLay::DATE_W : 0);
+    };
     for (bool* f : { &k.created, &k.kind, &k.date, &k.size }) if (need() > avail) *f = false;
     float x = c.right - 16;
     k.crR = x; k.crL = k.created ? x - ListLay::DATE_W : x; x = k.crL;
@@ -841,7 +849,10 @@ static bool SearchExpanded() { return g_searchFocus || !g_search.text.empty() ||
 // Tahoe: um botão só para a visão (ícone da atual + ⌃⌄), como no macOS 26
 static bool Golden();
 // macOS 27 Golden Gate: os quatro modos de visualização voltam a ficar abertos numa cápsula (se couber)
-static bool WideToolbar() { return Golden() ? ClientDip().width - Lay::SIDEBAR_W >= 560 : !g_tahoe && ClientDip().width - Lay::SIDEBAR_W >= 650; }  // estreita: seletor de visão vira um botão (650 = botões da direita + voltar/avançar + um pedaço do título)
+// estreita: seletor de visão vira um botão (650 = botões da direita + voltar/avançar + um pedaço do título)
+static bool WideToolbar() {
+    return Golden() ? ClientDip().width - Lay::SIDEBAR_W >= 560 : !g_tahoe && ClientDip().width - Lay::SIDEBAR_W >= 650;
+}
 
 static D2D1_RECT_F ToolRect(int k) {
     auto s = ClientDip();
@@ -1441,7 +1452,8 @@ static void ExecuteSearch(const SearchRequest& request) {
         return onPath(p);
     };
     int n = search::Spotlight(q, folder, SEARCH_MAX, once, cancelled);
-    if (!cancelled() && (int)seen.size() < SEARCH_MAX) n = std::max(n, 0) + std::max(search::Index(q, folder, SEARCH_MAX - (int)seen.size(), once, cancelled), 0);
+    if (!cancelled() && (int)seen.size() < SEARCH_MAX)
+        n = std::max(n, 0) + std::max(search::Index(q, folder, SEARCH_MAX - (int)seen.size(), once, cancelled), 0);
     if (n <= 0 && !folder.empty() && !cancelled()) search::Walk(q, folder, SEARCH_MAX, once, cancelled);
     b->done = true;
     publish();
@@ -1695,7 +1707,8 @@ static std::wstring LowerPath(std::wstring s) { for (auto& c : s) c = towlower(c
 // do Windows neles: voltam para a pasta de onde saíram, com o nome de antes.
 static int RestoreFromBin(const std::vector<std::wstring>& originals) {
     PROPERTYKEY kFrom{}, kDate{};
-    if (FAILED(PSGetPropertyKeyFromName(L"System.Recycle.DeletedFrom", &kFrom)) || FAILED(PSGetPropertyKeyFromName(L"System.Recycle.DateDeleted", &kDate))) return 0;
+    if (FAILED(PSGetPropertyKeyFromName(L"System.Recycle.DeletedFrom", &kFrom)) ||
+        FAILED(PSGetPropertyKeyFromName(L"System.Recycle.DateDeleted", &kDate))) return 0;
     std::unordered_map<std::wstring, std::pair<ULONGLONG, PIDLIST_ABSOLUTE>> best;
     std::unordered_set<std::wstring> want;
     for (auto& o : originals) want.insert(LowerPath(o));
@@ -1787,7 +1800,10 @@ static void NewFolder() {
     if (g_folder.empty()) { Flash(L"请先打开文件夹"); return; }
     std::wstring base = Tr(L"Nova pasta"), name = base;
     for (int k = 2; GetFileAttributesW(Join(g_folder, name).c_str()) != INVALID_FILE_ATTRIBUTES; k++) name = base + L" " + std::to_wstring(k);
-    if (!CreateDirectoryW(Join(g_folder, name).c_str(), nullptr)) { Flash(Tr(L"Não foi possível criar a pasta (erro ") + std::to_wstring(GetLastError()) + L")"); return; }
+    if (!CreateDirectoryW(Join(g_folder, name).c_str(), nullptr)) {
+        Flash(Tr(L"Não foi possível criar a pasta (erro ") + std::to_wstring(GetLastError()) + L")");
+        return;
+    }
     g_search.SetText(L"", false);
     g_selectAfterReload = name;
     g_renameAfterReload = true;
@@ -1907,7 +1923,8 @@ struct Palette {
 static Palette ColorsBase();
 static Palette Colors() {  // Tahoe: o fundo da janela leva 10 % da cor do papel de parede (tahoe::Tint)
     Palette p = ColorsBase();
-    if (g_tahoe && tahoe::Golden()) p.content = g_dark ? D2D1::ColorF(30 / 255.f, 30 / 255.f, 30 / 255.f, 1) : D2D1::ColorF(1, 1, 1, 1);  // Golden Gate: branco puro (medido)
+    if (g_tahoe && tahoe::Golden())  // Golden Gate: branco puro (medido)
+        p.content = g_dark ? D2D1::ColorF(30 / 255.f, 30 / 255.f, 30 / 255.f, 1) : D2D1::ColorF(1, 1, 1, 1);
     else if (g_tahoe) p.content = tahoe::Tint(p.content);
     p.accent = tahoe::Accent(false);  // Ajustes > Aparência > Cor de destaque (seleção, ícones da barra lateral...)
     if (!g_tahoe && tahoe::Leopard()) p.side = leopard::Sidebar(g_winActive, g_dark);  // Leopard: barra lateral azul-acinzentada, opaca
@@ -2162,7 +2179,6 @@ static bool PngPixels(const std::wstring& file, std::vector<BYTE>& out, UINT& w,
     return ok;
 }
 
-
 // Tahoe: as pastas são os PNG do tema MacTahoe em icones\tahoe (tools\icones-mactahoe.ps1), um por pasta
 // especial (o mesmo símbolo que o desenho do Sequoia grava na pasta). Sem o arquivo, segue o desenho.
 // Leopard: desenha icones\leopard\<nome>.png (tools\icones-leopard.py) em `box`. Os PNGs têm 10 % de margem de cada
@@ -2364,9 +2380,16 @@ static void DrawDocument(ID2D1DeviceContext* dc, D2D1_RECT_F box, const std::wst
     }
     wchar_t glyph = 0;
     D2D1_COLOR_F gc = D2D1::ColorF(0.45f, 0.45f, 0.48f);
-    if (is({ L"wav", L"mp3", L"flac", L"aac", L"m4a", L"ogg", L"aif", L"aiff", L"wma", L"mid", L"midi" })) { glyph = 0xE8D6; gc = D2D1::ColorF(0.93f, 0.27f, 0.45f); }
-    else if (is({ L"mp4", L"mov", L"mkv", L"avi", L"webm", L"wmv", L"m4v" })) { glyph = 0xE714; gc = D2D1::ColorF(0.35f, 0.45f, 0.95f); }
-    else if (is({ L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"heic", L"tif", L"tiff", L"svg", L"ico" })) { glyph = 0xE91B; gc = D2D1::ColorF(0.25f, 0.62f, 0.95f); }
+    if (is({ L"wav", L"mp3", L"flac", L"aac", L"m4a", L"ogg", L"aif", L"aiff", L"wma", L"mid", L"midi" })) {
+        glyph = 0xE8D6;
+        gc = D2D1::ColorF(0.93f, 0.27f, 0.45f);
+    } else if (is({ L"mp4", L"mov", L"mkv", L"avi", L"webm", L"wmv", L"m4v" })) {
+        glyph = 0xE714;
+        gc = D2D1::ColorF(0.35f, 0.45f, 0.95f);
+    } else if (is({ L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"heic", L"tif", L"tiff", L"svg", L"ico" })) {
+        glyph = 0xE91B;
+        gc = D2D1::ColorF(0.25f, 0.62f, 0.95f);
+    }
     // extensão escrita (até 4 letras), como o Finder faz com tipos sem ícone próprio
     std::wstring label = ext.empty() ? L"" : ext.substr(0, 4);
     for (auto& ch : label) ch = (wchar_t)towupper(ch);
@@ -2374,7 +2397,8 @@ static void DrawDocument(ID2D1DeviceContext* dc, D2D1_RECT_F box, const std::wst
     float size = std::round(std::max(6.f, 0.15f * S));
     if (!g_tfDocExt || g_tfDocExtSize != size) {
         if (g_tfDocExt) g_tfDocExt->Release();
-        gfx::dw->CreateTextFormat(g_uiFamily.c_str(), nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &g_tfDocExt);
+        gfx::dw->CreateTextFormat(g_uiFamily.c_str(), nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                                  DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &g_tfDocExt);
         g_tfDocExt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         g_tfDocExt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         g_tfDocExtSize = size;
@@ -2385,7 +2409,8 @@ static void DrawDocument(ID2D1DeviceContext* dc, D2D1_RECT_F box, const std::wst
         float gs = std::round(0.34f * S);
         if (!tfGlyph || tfGlyphSize != gs) {
             if (tfGlyph) tfGlyph->Release();
-            gfx::dw->CreateTextFormat(g_iconFamily.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, gs, L"pt-br", &tfGlyph);
+            gfx::dw->CreateTextFormat(g_iconFamily.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                      DWRITE_FONT_STRETCH_NORMAL, gs, L"pt-br", &tfGlyph);
             tfGlyph->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             tfGlyph->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             tfGlyphSize = gs;
@@ -2403,9 +2428,18 @@ static void DrawDocument(ID2D1DeviceContext* dc, D2D1_RECT_F box, const std::wst
 
 static void DrawLights(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br) {
     // cores do macOS medidas na referência: preenchimento e aro de 0,5 pt um tom abaixo
-    static const D2D1_COLOR_F fill_c[3] = { D2D1::ColorF(1.0f, 0.373f, 0.345f), D2D1::ColorF(0.996f, 0.737f, 0.180f), D2D1::ColorF(0.157f, 0.784f, 0.251f) }; const D2D1_COLOR_F* fill = semaforo::Pick(fill_c, semaforo::FILL);
-    static const D2D1_COLOR_F ring_c[3] = { D2D1::ColorF(0.886f, 0.275f, 0.247f), D2D1::ColorF(0.882f, 0.631f, 0.086f), D2D1::ColorF(0.071f, 0.675f, 0.157f) }; const D2D1_COLOR_F* ring = semaforo::Pick(ring_c, semaforo::RING);
-    static const D2D1_COLOR_F glyph_c[3] = { D2D1::ColorF(0.302f, 0.0f, 0.0f), D2D1::ColorF(0.600f, 0.341f, 0.0f), D2D1::ColorF(0.0f, 0.396f, 0.0f) }; const D2D1_COLOR_F* glyph = semaforo::Pick(glyph_c, semaforo::GLYPH);
+    static const D2D1_COLOR_F fill_c[3] = {
+        D2D1::ColorF(1.0f, 0.373f, 0.345f), D2D1::ColorF(0.996f, 0.737f, 0.180f), D2D1::ColorF(0.157f, 0.784f, 0.251f)
+    };
+    const D2D1_COLOR_F* fill = semaforo::Pick(fill_c, semaforo::FILL);
+    static const D2D1_COLOR_F ring_c[3] = {
+        D2D1::ColorF(0.886f, 0.275f, 0.247f), D2D1::ColorF(0.882f, 0.631f, 0.086f), D2D1::ColorF(0.071f, 0.675f, 0.157f)
+    };
+    const D2D1_COLOR_F* ring = semaforo::Pick(ring_c, semaforo::RING);
+    static const D2D1_COLOR_F glyph_c[3] = {
+        D2D1::ColorF(0.302f, 0.0f, 0.0f), D2D1::ColorF(0.600f, 0.341f, 0.0f), D2D1::ColorF(0.0f, 0.396f, 0.0f)
+    };
+    const D2D1_COLOR_F* glyph = semaforo::Pick(glyph_c, semaforo::GLYPH);
     bool lit = g_winActive || g_hoverLights;
     ID2D1Factory* f = nullptr; dc->GetFactory(&f);
     for (int k = 0; k < 3; k++) {
@@ -2486,15 +2520,23 @@ static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
                 std::wstring up = s.label;
                 for (auto& ch : up) ch = towupper(ch);
                 br->SetColor(D2D1::ColorF(96 / 255.f, 110 / 255.f, 128 / 255.f, 1));
-                dc->DrawTextW(up.c_str(), (UINT32)up.size(), g_tfSideHdr, D2D1::RectF(21 + dx, y + 8 + SideHeaderGap(k), Lay::SIDEBAR_W - 30, y + SideRowH(k)), br);
+                dc->DrawTextW(up.c_str(), (UINT32)up.size(), g_tfSideHdr,
+                              D2D1::RectF(21 + dx, y + 8 + SideHeaderGap(k), Lay::SIDEBAR_W - 30, y + SideRowH(k)), br);
                 float tcx = 13 + dx, tcy = y + 14 + SideHeaderGap(k);
                 ID2D1Factory* fac = nullptr; dc->GetFactory(&fac);
                 ID2D1PathGeometry* tri = nullptr;
                 if (fac && SUCCEEDED(fac->CreatePathGeometry(&tri))) {
                     ID2D1GeometrySink* sk = nullptr;
                     if (SUCCEEDED(tri->Open(&sk))) {
-                        if (s.collapsed) { sk->BeginFigure({ tcx - 2, tcy - 4 }, D2D1_FIGURE_BEGIN_FILLED); sk->AddLine({ tcx + 3, tcy }); sk->AddLine({ tcx - 2, tcy + 4 }); }
-                        else { sk->BeginFigure({ tcx - 4, tcy - 2 }, D2D1_FIGURE_BEGIN_FILLED); sk->AddLine({ tcx + 4, tcy - 2 }); sk->AddLine({ tcx, tcy + 3 }); }
+                        if (s.collapsed) {
+                            sk->BeginFigure({ tcx - 2, tcy - 4 }, D2D1_FIGURE_BEGIN_FILLED);
+                            sk->AddLine({ tcx + 3, tcy });
+                            sk->AddLine({ tcx - 2, tcy + 4 });
+                        } else {
+                            sk->BeginFigure({ tcx - 4, tcy - 2 }, D2D1_FIGURE_BEGIN_FILLED);
+                            sk->AddLine({ tcx + 4, tcy - 2 });
+                            sk->AddLine({ tcx, tcy + 3 });
+                        }
                         sk->EndFigure(D2D1_FIGURE_END_CLOSED); sk->Close(); sk->Release();
                         br->SetColor(D2D1::ColorF(0.42f, 0.45f, 0.50f, 1));
                         dc->FillGeometry(tri, br);
@@ -2504,7 +2546,8 @@ static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
                 if (fac) fac->Release();
                 continue;  // Leopard: sem a seta da direita (o triângulo é este)
             } else
-            dc->DrawTextW(s.label.c_str(), (UINT32)s.label.size(), g_tfSideHdr, D2D1::RectF(16 + dx, y + 8 + SideHeaderGap(k), Lay::SIDEBAR_W - 30, y + SideRowH(k)), br);
+            dc->DrawTextW(s.label.c_str(), (UINT32)s.label.size(), g_tfSideHdr,
+                          D2D1::RectF(16 + dx, y + 8 + SideHeaderGap(k), Lay::SIDEBAR_W - 30, y + SideRowH(k)), br);
             if (k == g_hoverSide) {  // seta para recolher/expandir, só ao passar o mouse
                 float cx = Lay::SIDEBAR_W - 20, cy = y + 14 + SideHeaderGap(k);
                 if (s.collapsed) { Line(dc, br, cx - 1.5f, cy - 3.5f, cx + 2, cy, 1.4f); Line(dc, br, cx + 2, cy, cx - 1.5f, cy + 3.5f, 1.4f); }
@@ -2658,11 +2701,16 @@ static void DrawToolbar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
         bool enabled = k == TB_BACK ? (g_searching || !g_back.empty()) : k == TB_FWD ? !g_fwd.empty()
                      : (k == TB_SHARE || k == TB_TRASH || k == TB_TAG) ? selCount > 0 : true;  // pedem seleção
         bool current = WideToolbar() && ((k == TB_V_ICONS && g_view == View::Icons) || (k == TB_V_LIST && g_view == View::List) ||
-                                         (k == TB_V_COLS && g_view == View::Columns) || (k == TB_V_GALLERY && g_view == View::Gallery));  // visão atual destacada
+                                         (k == TB_V_COLS && g_view == View::Columns) ||
+                                         (k == TB_V_GALLERY && g_view == View::Gallery));  // visão atual destacada
         if (leo) current = WideToolbar() && ((k == TB_V_ICONS && g_view == View::Icons) || (k == TB_V_LIST && g_view == View::List && !g_coverFlow) ||
                                              (k == TB_V_COLS && g_view == View::Columns) || (k == TB_V_GALLERY && (g_view == View::Gallery || g_coverFlow)));
         if (leo) {  // Leopard: a moldura já foi desenhada; o ícone escuro (branco no modo atual), apertado escurece
-            if (enabled && g_pressTool == k) { br->SetColor(D2D1::ColorF(0, 0, 0, 0.18f)); dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 1, Lay::TOOL_CY - 10, r.right - 1, Lay::TOOL_CY + 10), 3, 3), br); }
+            if (enabled && g_pressTool == k) {
+                br->SetColor(D2D1::ColorF(0, 0, 0, 0.18f));
+                dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(r.left + 1, Lay::TOOL_CY - 10, r.right - 1, Lay::TOOL_CY + 10), 3, 3), br);
+            }
             br->SetColor(current ? D2D1::ColorF(1, 1, 1, 0.95f) : enabled ? D2D1::ColorF(0.05f, 0.05f, 0.05f, 0.95f) : D2D1::ColorF(0, 0, 0, 0.30f));
             DrawToolIcon(dc, k, r, br);
             continue;
@@ -2702,7 +2750,11 @@ static void DrawToolbar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
         dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfTitle, D2D1::RectF(x0 + 20, 0, x0 + 20 + tw + 4, 22), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         {   // a pílula oval de mostrar/ocultar a barra de ferramentas no canto direito do título (captura do 10.5)
             D2D1_RECT_F pr = D2D1::RectF(s.width - 31, 6, s.width - 9, 16);
-            D2D1_GRADIENT_STOP st[3] = { { 0, D2D1::ColorF(0.99f, 0.99f, 0.99f) }, { 0.5f, D2D1::ColorF(0.86f, 0.86f, 0.86f) }, { 1, D2D1::ColorF(0.97f, 0.97f, 0.97f) } };
+            D2D1_GRADIENT_STOP st[3] = {
+                { 0, D2D1::ColorF(0.99f, 0.99f, 0.99f) },
+                { 0.5f, D2D1::ColorF(0.86f, 0.86f, 0.86f) },
+                { 1, D2D1::ColorF(0.97f, 0.97f, 0.97f) }
+            };
             ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
             if (SUCCEEDED(dc->CreateGradientStopCollection(st, 3, &gs)) &&
                 SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, pr.top }, { 0, pr.bottom }), gs, &lb)))
@@ -2719,7 +2771,9 @@ static void DrawToolbar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
     std::wstring title = CurrentTitle();
     float titleRight = ToolRect(TB_V_ICONS).left - 12;
     br->SetColor(pal.text);
-    dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfTitle, D2D1::RectF(tx + (g_hoverTitle ? 25 : 0), Lay::TOOL_CY - 13, titleRight, Lay::TOOL_CY + 13), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfTitle,
+                  D2D1::RectF(tx + (g_hoverTitle ? 25 : 0), Lay::TOOL_CY - 13, titleRight, Lay::TOOL_CY + 13),
+                  br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
     if (!SearchExpanded()) return;
@@ -2782,7 +2836,11 @@ static void DrawDrive(ID2D1DeviceContext* dc, D2D1_RECT_F box, ID2D1SolidColorBr
     br->SetColor(D2D1::ColorF(0, 0, 0, 0.18f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left, r.top + w * 0.02f, r.right, r.bottom + w * 0.02f), rad, rad), br);
     ID2D1GradientStopCollection* stops = nullptr;
-    D2D1_GRADIENT_STOP gs[3] = { { 0, D2D1::ColorF(0.93f, 0.93f, 0.94f) }, { 0.62f, D2D1::ColorF(0.80f, 0.80f, 0.82f) }, { 1, D2D1::ColorF(0.62f, 0.62f, 0.65f) } };
+    D2D1_GRADIENT_STOP gs[3] = {
+        { 0, D2D1::ColorF(0.93f, 0.93f, 0.94f) },
+        { 0.62f, D2D1::ColorF(0.80f, 0.80f, 0.82f) },
+        { 1, D2D1::ColorF(0.62f, 0.62f, 0.65f) }
+    };
     dc->CreateGradientStopCollection(gs, 3, &stops);
     ID2D1LinearGradientBrush* lg = nullptr;
     dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ cx, r.top }, { cx, r.bottom }), stops, &lg);
@@ -2955,7 +3013,8 @@ static void DrawListHeader(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Soli
         dc->DrawLine({ Lay::SIDEBAR_W, bottom - 0.5f }, { s.width, bottom - 0.5f }, br, 1);
         static IDWriteTextFormat* tfH = [] {
             IDWriteTextFormat* f = nullptr;
-            gfx::dw->CreateTextFormat(g_uiFamily.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11, L"zh-CN", &f);
+            gfx::dw->CreateTextFormat(g_uiFamily.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                      DWRITE_FONT_STRETCH_NORMAL, 11, L"zh-CN", &f);
             if (f) { f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
             return f;
         }();
@@ -2975,8 +3034,15 @@ static void DrawListHeader(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Soli
                 if (f && SUCCEEDED(f->CreatePathGeometry(&g))) {
                     ID2D1GeometrySink* sk = nullptr;
                     if (SUCCEEDED(g->Open(&sk))) {
-                        if (g_sortAsc) { sk->BeginFigure({ ax - 3.5f, cy + 2 }, D2D1_FIGURE_BEGIN_FILLED); sk->AddLine({ ax + 3.5f, cy + 2 }); sk->AddLine({ ax, cy - 2.5f }); }
-                        else { sk->BeginFigure({ ax - 3.5f, cy - 2 }, D2D1_FIGURE_BEGIN_FILLED); sk->AddLine({ ax + 3.5f, cy - 2 }); sk->AddLine({ ax, cy + 2.5f }); }
+                        if (g_sortAsc) {
+                            sk->BeginFigure({ ax - 3.5f, cy + 2 }, D2D1_FIGURE_BEGIN_FILLED);
+                            sk->AddLine({ ax + 3.5f, cy + 2 });
+                            sk->AddLine({ ax, cy - 2.5f });
+                        } else {
+                            sk->BeginFigure({ ax - 3.5f, cy - 2 }, D2D1_FIGURE_BEGIN_FILLED);
+                            sk->AddLine({ ax + 3.5f, cy - 2 });
+                            sk->AddLine({ ax, cy + 2.5f });
+                        }
                         sk->EndFigure(D2D1_FIGURE_END_CLOSED); sk->Close(); sk->Release();
                         br->SetColor(D2D1::ColorF(0.25f, 0.25f, 0.25f));
                         dc->FillGeometry(g, br);
@@ -3011,7 +3077,8 @@ static void DrawListHeader(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Soli
         br->SetColor(c.id == SORT_NAME ? pal.text : pal.text2);  // como no Finder: só o título da primeira coluna em destaque
         D2D1_RECT_F r{ c.l, top, c.r, bottom };
         if (c.right) r.right -= 14;  // espaço da seta
-        dc->DrawTextW(c.title, (UINT32)wcslen(c.title), c.right ? g_tfHeaderR : c.id == SORT_NAME ? g_tfHeader : g_tfHeaderL, r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(c.title, (UINT32)wcslen(c.title), c.right ? g_tfHeaderR : c.id == SORT_NAME ? g_tfHeader : g_tfHeaderL,
+                      r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (active) {  // seta ˄/˅ do lado direito da coluna
             float ax = c.right ? c.r - 6 : c.r - 12, cy = (top + bottom) / 2;
             br->SetColor(pal.text2);
@@ -3045,7 +3112,8 @@ static void DrawListRows(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
         float top = row.y + dy, bottom = top + row.h;
         if (row.item < 0) {  // título do grupo
             br->SetColor(pal.text2);
-            dc->DrawTextW(row.title.c_str(), (UINT32)row.title.size(), g_tfGroup, D2D1::RectF(k.nameL + 4, top + 14, k.nameR, bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->DrawTextW(row.title.c_str(), (UINT32)row.title.size(), g_tfGroup,
+                          D2D1::RectF(k.nameL + 4, top + 14, k.nameR, bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             n = 0;
             continue;
         }
@@ -3070,7 +3138,8 @@ static void DrawListRows(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
         n++;
         DrawItemIcon(dc, i, ToView(IconDoc(i)), br);
         D2D1_COLOR_F main = selActive ? D2D1::ColorF(1, 1, 1, 1) : pal.text;
-        D2D1_COLOR_F second = selActive ? D2D1::ColorF(1, 1, 1, 0.85f) : leo ? D2D1::ColorF(0, 0, 0, 0.85f) : pal.text2;  // Leopard: todas as colunas em preto (captura do 10.5)
+        // Leopard: todas as colunas em preto (captura do 10.5)
+        D2D1_COLOR_F second = selActive ? D2D1::ColorF(1, 1, 1, 0.85f) : leo ? D2D1::ColorF(0, 0, 0, 0.85f) : pal.text2;
         if (i != g_renameIdx) {
             auto lr = ToView(LabelDoc(i));
             float dots = TagDotsWidth(e.tags);
@@ -3141,7 +3210,9 @@ static void DrawColumn(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
         float dots = TagDotsWidth(e.tags);
         if ((int)j != skipLabel) {
             br->SetColor(blue ? D2D1::ColorF(1, 1, 1, 1) : pal.text);
-            dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfRow, D2D1::RectF(x + (g_colIcons ? 35 : 14), top, x + ColLay::COL_W - 22 - (dots ? dots + 6 : 0), top + ColLay::ROW_H), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfRow,
+                          D2D1::RectF(x + (g_colIcons ? 35 : 14), top, x + ColLay::COL_W - 22 - (dots ? dots + 6 : 0), top + ColLay::ROW_H),
+                          br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         if (dots) DrawTagDots(dc, br, x + ColLay::COL_W - 24 - dots, cy, e.tags, sel ? (blue ? pal.accent : pal.inactiveSel) : pal.content);
         if (e.dir) {
@@ -3160,12 +3231,15 @@ static void DrawPreview(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
     DrawBigIcon(dc, e, D2D1::RectF(cx - size / 2, top, cx + size / 2, top + size), br);
     float y = top + size + 16;
     br->SetColor(pal.text);
-    dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfPreviewName, D2D1::RectF(area.left + 16, y, area.right - 16, y + 40), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfPreviewName,
+                  D2D1::RectF(area.left + 16, y, area.right - 16, y + 40), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     std::wstring info = e.dir ? KindName(e) : KindName(e) + L" · " + SizeText(e);  // pasta: sem o "--"
     std::wstring date = Tr(L"Modificado: ") + DateText(e.mtime);
     br->SetColor(pal.text2);
-    dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo, D2D1::RectF(area.left + 12, y + 42, area.right - 12, y + 60), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    dc->DrawTextW(date.c_str(), (UINT32)date.size(), g_tfPreviewInfo, D2D1::RectF(area.left + 12, y + 60, area.right - 12, y + 78), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo,
+                  D2D1::RectF(area.left + 12, y + 42, area.right - 12, y + 60), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawTextW(date.c_str(), (UINT32)date.size(), g_tfPreviewInfo,
+                  D2D1::RectF(area.left + 12, y + 60, area.right - 12, y + 78), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 static void DrawColumnsView(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br) {
@@ -3191,7 +3265,8 @@ static void DrawColumnsView(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Sol
 // ---- Cover Flow (Leopard): fundo preto, a capa escolhida de frente no meio, as outras giradas ~70° para os lados
 // (perspectiva de verdade: efeito 3D do Direct2D sobre o desenho do ícone/miniatura), reflexo no chão que some,
 // o nome e o tipo em branco embaixo e a barra de rolagem escura. Clicar numa capa escolhe o item.
-static IDWriteTextFormat* Format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT para, bool wrap);  // mais abaixo
+static IDWriteTextFormat* Format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight,
+                                DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT para, bool wrap);  // mais abaixo
 static float CoverFlowH() {
     if (!g_coverFlow || g_view != View::List || g_tahoe || !tahoe::Leopard()) return 0;
     auto s = ClientDip();
@@ -3237,7 +3312,8 @@ static void DrawCoverFlow(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br) {
     {   // preto com um véu cinza bem leve embaixo
         D2D1_GRADIENT_STOP st[2] = { { 0, D2D1::ColorF(0, 0, 0, 1) }, { 1, D2D1::ColorF(0.10f, 0.10f, 0.11f, 1) } };
         ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
-        if (SUCCEEDED(dc->CreateGradientStopCollection(st, 2, &gs)) && SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, pr.top }, { 0, pr.bottom }), gs, &lb)))
+        if (SUCCEEDED(dc->CreateGradientStopCollection(st, 2, &gs)) &&
+            SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, pr.top }, { 0, pr.bottom }), gs, &lb)))
             dc->FillRectangle(pr, lb);
         if (lb) lb->Release();
         if (gs) gs->Release();
@@ -3264,7 +3340,8 @@ static void DrawCoverFlow(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br) {
             ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
             if (SUCCEEDED(dc->CreateGradientStopCollection(st, 2, &gs)) &&
                 SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, floorY }, { 0, floorY + S * 0.45f }), gs, &lb))) {
-                dc->PushLayer(D2D1::LayerParameters(D2D1::RectF(pr.left, floorY, pr.right, pr.bottom), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 1, lb), nullptr);
+                dc->PushLayer(D2D1::LayerParameters(D2D1::RectF(pr.left, floorY, pr.right, pr.bottom), nullptr,
+                                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 1, lb), nullptr);
                 dc->SetTransform(D2D1::Matrix3x2F::Scale(1, -1, { 0, floorY }) * oldT);
                 dc->DrawImage(img, at, D2D1_INTERPOLATION_MODE_LINEAR);
                 dc->SetTransform(oldT);
@@ -3281,8 +3358,10 @@ static void DrawCoverFlow(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br) {
     if (fx) fx->Release();
     if (f >= 0) {  // nome e tipo da capa do meio
         const Entry& e = g_items[f];
-        static IDWriteTextFormat* tfN = Format(g_uiFamily.c_str(), 12, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-        static IDWriteTextFormat* tfK = Format(g_uiFamily.c_str(), 11, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        static IDWriteTextFormat* tfN = Format(g_uiFamily.c_str(), 12, DWRITE_FONT_WEIGHT_BOLD,
+                                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        static IDWriteTextFormat* tfK = Format(g_uiFamily.c_str(), 11, DWRITE_FONT_WEIGHT_NORMAL,
+                                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         float ty = pr.bottom - 52;
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.95f));
         dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), tfN, D2D1::RectF(pr.left + 20, ty, pr.right - 20, ty + 16), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -3328,7 +3407,8 @@ static void DrawGalleryView(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Sol
         }
         std::wstring info = (e.dir ? KindName(e) : KindName(e) + L" · " + SizeText(e)) + L" · " + DateText(e.mtime);
         br->SetColor(pal.text2);
-        dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo, D2D1::RectF(lr.left, lr.bottom + 2, lr.right, lr.bottom + 20), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo,
+                      D2D1::RectF(lr.left, lr.bottom + 2, lr.right, lr.bottom + 20), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
     // faixa de miniaturas
     int first = std::max(0, (int)(g_galleryX / GalLay::STEP) - 1);
@@ -3448,7 +3528,9 @@ static void DrawScrollbar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
             if (gs) gs->Release();
         };
         D2D1_RECT_F tr = D2D1::RectF(track.right - 15, track.top, track.right, track.bottom);
-        lin(tr, { { 0, D2D1::ColorF(0.80f, 0.80f, 0.80f, 1) }, { 0.35f, D2D1::ColorF(0.95f, 0.95f, 0.95f, 1) }, { 1, D2D1::ColorF(0.99f, 0.99f, 0.99f, 1) } }, 0);
+        lin(tr, { { 0, D2D1::ColorF(0.80f, 0.80f, 0.80f, 1) },
+                  { 0.35f, D2D1::ColorF(0.95f, 0.95f, 0.95f, 1) },
+                  { 1, D2D1::ColorF(0.99f, 0.99f, 0.99f, 1) } }, 0);
         br->SetColor(D2D1::ColorF(0, 0, 0, 0.18f));
         dc->FillRectangle(D2D1::RectF(tr.left, tr.top, tr.left + 1, tr.bottom), br);
         D2D1_RECT_F th = D2D1::RectF(tr.left + 1.5f, thumb.top + 1, tr.right - 1.5f, thumb.bottom - 1);
@@ -3585,7 +3667,8 @@ static void DrawPathBar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
         }
         float tx = ir.right + gap;
         br->SetColor(i + 1 == segs.size() ? pal.text : pal.text2);
-        dc->DrawTextW(seg.label.c_str(), (UINT32)seg.label.size(), g_tfPath, D2D1::RectF(tx, top, tx + seg.w + 2, top + Lay::PATH_H), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(seg.label.c_str(), (UINT32)seg.label.size(), g_tfPath,
+                      D2D1::RectF(tx, top, tx + seg.w + 2, top + Lay::PATH_H), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         seg.rect = { x - 2, top, tx + seg.w + 2, top + Lay::PATH_H };
         x = tx + seg.w;
         if (i + 1 < segs.size()) {
@@ -3684,7 +3767,6 @@ static ID2D1Bitmap* QlImage(const Entry& e) {  // miniatura grande, se já chego
     }
     return nullptr;
 }
-
 
 // Áudio e vídeo: tocam no próprio painel (media.cpp), com a barra de controles do Mac.
 static bool IsMediaFile(const Entry& e, bool* video = nullptr) {
@@ -3875,24 +3957,30 @@ static void QlToggle() {
     Invalidate();
 }
 
-static IDWriteTextFormat* Format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT para, bool wrap);
+static IDWriteTextFormat* Format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight,
+                                DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT para, bool wrap);
 // Mac OS X Leopard: o Quick Look do 10.5 — um HUD preto translúcido de cantos redondos com o fio claro, o título branco
 // no meio da faixa de cima, o X branco num círculo cinza à esquerda, a prévia no corpo e, nos vídeos, a barra escura com
 // ⏵ e a linha do tempo brancos. Desenho próprio (nada do Quick Look dos outros temas).
 static void DrawQuickLookLeopard(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Entry& e, D2D1_RECT_F r) {
     for (int k = 1; k <= 8; k++) {  // sombra
         br->SetColor(D2D1::ColorF(0, 0, 0, 0.035f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 2.f, r.top - k + 8, r.right + k * 2.f, r.bottom + k * 2.5f + 8), 10 + k * 2.f, 10 + k * 2.f), br);
+        dc->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(r.left - k * 2.f, r.top - k + 8, r.right + k * 2.f, r.bottom + k * 2.5f + 8),
+                              10 + k * 2.f, 10 + k * 2.f), br);
     }
     const float RR = 10;
     br->SetColor(D2D1::ColorF(0.07f, 0.07f, 0.08f, 0.88f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(r, RR, RR), br);
     br->SetColor(D2D1::ColorF(1, 1, 1, 0.30f));
     dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), RR - 0.5f, RR - 0.5f), br, 1);
-    static IDWriteTextFormat* tfT = Format(g_uiFamily.c_str(), 12, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    static IDWriteTextFormat* tfI = Format(g_uiFamily.c_str(), 11, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    static IDWriteTextFormat* tfT = Format(g_uiFamily.c_str(), 12, DWRITE_FONT_WEIGHT_NORMAL,
+                                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    static IDWriteTextFormat* tfI = Format(g_uiFamily.c_str(), 11, DWRITE_FONT_WEIGHT_NORMAL,
+                                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
     br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f));
-    dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), tfT, D2D1::RectF(r.left + 30, r.top, r.right - 30, r.top + QL_TITLE_H), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), tfT,
+                  D2D1::RectF(r.left + 30, r.top, r.right - 30, r.top + QL_TITLE_H), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     auto cr = QlCloseRect();
     float ccx = (cr.left + cr.right) / 2, ccy = (cr.top + cr.bottom) / 2;
     br->SetColor(D2D1::ColorF(0.42f, 0.42f, 0.44f, 1));
@@ -3985,7 +4073,9 @@ static void DrawQuickLookLeopard(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* b
         auto mr = QlMuteRect();
         float mcx = (mr.left + mr.right) / 2, mcy = (mr.top + mr.bottom) / 2;  // alto-falante
         dc->FillRectangle(D2D1::RectF(mcx - 6, mcy - 2.5f, mcx - 3, mcy + 2.5f), br);
-        Line(dc, br, mcx - 3, mcy - 2.5f, mcx + 1, mcy - 6, 1.6f); Line(dc, br, mcx + 1, mcy - 6, mcx + 1, mcy + 6, 1.6f); Line(dc, br, mcx + 1, mcy + 6, mcx - 3, mcy + 2.5f, 1.6f);
+        Line(dc, br, mcx - 3, mcy - 2.5f, mcx + 1, mcy - 6, 1.6f);
+        Line(dc, br, mcx + 1, mcy - 6, mcx + 1, mcy + 6, 1.6f);
+        Line(dc, br, mcx + 1, mcy + 6, mcx - 3, mcy + 2.5f, 1.6f);
         if (!media::Muted()) dc->DrawEllipse(D2D1::Ellipse({ mcx + 2, mcy }, 4.5f, 4.5f), br, 1.2f);
         double d = media::Duration(), t = media::Ended() ? d : media::Time();
         auto tr = QlTrackRect();
@@ -4046,7 +4136,9 @@ static void DrawQuickLook(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
     }
     for (int k = 1; k <= 10; k++) {  // sombra grande e suave, como as janelas do Mac
         br->SetColor(D2D1::ColorF(0, 0, 0, 0.03f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 2.5f, r.top - k * 1.5f + 10, r.right + k * 2.5f, r.bottom + k * 3.f + 10), 12 + k * 2.f, 12 + k * 2.f), br);
+        dc->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(r.left - k * 2.5f, r.top - k * 1.5f + 10, r.right + k * 2.5f, r.bottom + k * 3.f + 10),
+                              12 + k * 2.f, 12 + k * 2.f), br);
     }
     const bool gg = semaforo::Aqua();
     D2D1_COLOR_F bg = g_dark ? D2D1::ColorF(0.11f, 0.11f, 0.12f, 1) : D2D1::ColorF(0.97f, 0.97f, 0.975f, 1);
@@ -4057,7 +4149,8 @@ static void DrawQuickLook(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
         D2D1_COLOR_F f1 = g_dark ? D2D1::ColorF(0.13f, 0.13f, 0.14f, 1) : D2D1::ColorF(0.80f, 0.78f, 0.76f, 1);
         D2D1_GRADIENT_STOP st[3] = { { 0, bg }, { 0.45f, f1 }, { 1, bg } };
         ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
-        if (SUCCEEDED(dc->CreateGradientStopCollection(st, 3, &gs)) && SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, r.top }, { 0, r.top + QL_TITLE_H }), gs, &lb)))
+        if (SUCCEEDED(dc->CreateGradientStopCollection(st, 3, &gs)) &&
+            SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, r.top }, { 0, r.top + QL_TITLE_H }), gs, &lb)))
             dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left, r.top, r.right, r.top + QL_TITLE_H + 16), 16, 16), lb);
         if (lb) lb->Release();
         if (gs) gs->Release();
@@ -4104,10 +4197,12 @@ static void DrawQuickLook(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
         std::wstring title = g_qlMediaTitle.empty() ? e.label : g_qlMediaTitle;
         float y = art.bottom + 18;
         br->SetColor(pal.text);
-        dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfQlTitle, D2D1::RectF(body.left + 24, y, body.right - 24, y + 20), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfQlTitle,
+                      D2D1::RectF(body.left + 24, y, body.right - 24, y + 20), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (!g_qlMediaArtist.empty()) {
             br->SetColor(pal.text2);
-            dc->DrawTextW(g_qlMediaArtist.c_str(), (UINT32)g_qlMediaArtist.size(), g_tfQlArtist, D2D1::RectF(body.left + 24, y + 22, body.right - 24, y + 42), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->DrawTextW(g_qlMediaArtist.c_str(), (UINT32)g_qlMediaArtist.size(), g_tfQlArtist,
+                          D2D1::RectF(body.left + 24, y + 22, body.right - 24, y + 42), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         DrawQlControls(dc, pal, br, false);
     } else if (bmp) {  // foto: ocupa o corpo todo
@@ -4142,7 +4237,8 @@ static void DrawQuickLook(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
         DrawBigIcon(dc, e, D2D1::RectF(cx - size / 2, top, cx + size / 2, top + size), br);
         float y = top + size + 16;
         br->SetColor(pal.text);
-        dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfPreviewName, D2D1::RectF(body.left + 20, y, body.right - 20, y + 40), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfPreviewName,
+                      D2D1::RectF(body.left + 20, y, body.right - 20, y + 40), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         std::wstring info = KindName(e);
         if (e.dir) { size_t n = ChildItems(e.path).size(); info += L" · " + std::to_wstring(n) + (n == 1 ? Tr(L" item") : Tr(L" itens")); }
         else info += L" · " + SizeText(e);
@@ -4183,10 +4279,13 @@ static void DrawQuickLook(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
     auto orr = QlOpenRect(), sr = QlShareRect();
     br->SetColor(pal.text);
     if (gg) {  // macOS 27: título em negrito de 15 à esquerda, logo depois do fechar
-        static IDWriteTextFormat* tfT = Format(g_uiFamily.c_str(), 15, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-        dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), tfT, D2D1::RectF(cr.right + 9, bar.top, sr.left - 8, bar.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        static IDWriteTextFormat* tfT = Format(g_uiFamily.c_str(), 15, DWRITE_FONT_WEIGHT_BOLD,
+                                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), tfT,
+                      D2D1::RectF(cr.right + 9, bar.top, sr.left - 8, bar.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     } else
-    dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfQlTitle, D2D1::RectF(cr.right + 12, bar.top, sr.left - 8, bar.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfQlTitle,
+                  D2D1::RectF(cr.right + 12, bar.top, sr.left - 8, bar.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.07f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(orr, gg ? 13.f : 6.f, gg ? 13.f : 6.f), br);
     std::wstring app = DefaultAppName(e);
@@ -4371,7 +4470,12 @@ static void DrawGoTo(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColor
         std::vector<std::wstring> parts;
         std::wstring p = g_goSugg[i];
         size_t st = 0;
-        while (st < p.size()) { size_t e = p.find(L'\\', st); if (e == std::wstring::npos) e = p.size(); if (e > st) parts.push_back(p.substr(st, e - st)); st = e + 1; }
+        while (st < p.size()) {
+            size_t e = p.find(L'\\', st);
+            if (e == std::wstring::npos) e = p.size();
+            if (e > st) parts.push_back(p.substr(st, e - st));
+            st = e + 1;
+        }
         if (parts.size() > 3) parts.erase(parts.begin(), parts.end() - 3);
         float x = r.left + 18;
         D2D1_COLOR_F col = on ? D2D1::ColorF(1, 1, 1, 1) : pal.text;
@@ -4432,7 +4536,8 @@ static void Render() {
     if (!g_round) {
         ID2D1Factory* f = nullptr;
         dc->GetFactory(&f);
-        f->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND), nullptr, 0, &g_round);
+        f->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                                                        D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND), nullptr, 0, &g_round);
         f->Release();
     }
     Palette pal = Colors();
@@ -4493,7 +4598,8 @@ static void Render() {
         g_itemsScene = false;
         tahoe::SceneEnd(0);
         { static int n; if (n++ < 2) Log(L"cena: conteúdo %.2f %.2f %.2f %.2f", pal.content.r, pal.content.g, pal.content.b, pal.content.a); }
-        tahoe::SceneDraw(dc, 0, D2D1::RectF(Lay::SIDEBAR_W, 0, s.width, s.height - Lay::FOOTER_H), Lay::TOOLBAR_H + 10, D2D1::ColorF(pal.content.r, pal.content.g, pal.content.b, 0.9f));
+        tahoe::SceneDraw(dc, 0, D2D1::RectF(Lay::SIDEBAR_W, 0, s.width, s.height - Lay::FOOTER_H),
+                         Lay::TOOLBAR_H + 10, D2D1::ColorF(pal.content.r, pal.content.g, pal.content.b, 0.9f));
         if (g_view == View::List) DrawListHeader(dc, pal, br);
     } else {
     DrawItems(dc, pal, br);
@@ -4824,7 +4930,8 @@ static void DuplicateItems(const std::vector<std::wstring>& paths) {
         std::wstring folder = Parent(p), ext, stem = StemOf(p.substr(p.find_last_of(L'\\') + 1), &ext);
         if (GetFileAttributesW(p.c_str()) & FILE_ATTRIBUTE_DIRECTORY) { stem += ext; ext.clear(); }
         last = FreeName(folder, stem + Tr(L" cópia"), ext);
-        if (SUCCEEDED(SHCreateItemFromParsingName(p.c_str(), nullptr, IID_PPV_ARGS(&it))) && SUCCEEDED(SHCreateItemFromParsingName(folder.c_str(), nullptr, IID_PPV_ARGS(&dir))))
+        if (SUCCEEDED(SHCreateItemFromParsingName(p.c_str(), nullptr, IID_PPV_ARGS(&it))) &&
+            SUCCEEDED(SHCreateItemFromParsingName(folder.c_str(), nullptr, IID_PPV_ARGS(&dir))))
             op->CopyItem(it, dir, last.c_str(), nullptr);
         if (it) it->Release(); if (dir) dir->Release();
     }
@@ -4870,7 +4977,12 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
         std::wstring one = paths.size() == 1 ? paths[0].substr(paths[0].find_last_of(L'\\') + 1) : L"";
         items.push_back(I(Tr(L"Abrir"), M_OPEN, L"", 0xE8E5));
         // scripts e programas: as opções do Windows que fazem falta (instaladores pedem administrador)
-        auto extOf = [](const std::wstring& p) { size_t d = p.find_last_of(L'.'), s = p.find_last_of(L'\\'); std::wstring e = d != std::wstring::npos && (s == std::wstring::npos || d > s) ? p.substr(d) : L""; for (auto& c : e) c = towlower(c); return e; };
+        auto extOf = [](const std::wstring& p) {
+            size_t d = p.find_last_of(L'.'), s = p.find_last_of(L'\\');
+            std::wstring e = d != std::wstring::npos && (s == std::wstring::npos || d > s) ? p.substr(d) : L"";
+            for (auto& c : e) c = towlower(c);
+            return e;
+        };
         bool allPs = true, allRunnable = true;
         for (auto& p : paths) {
             std::wstring e = extOf(p);
@@ -4885,7 +4997,13 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
             pastacor::Info cur; bool has = pastacor::Get(paths[0], cur);
             Item pers = I(Tr(L"Personalizar Pasta"), 0, L"", 0xE790);
             Item row; row.label = L" ";
-            for (int c = 0; c < pastacor::COUNT; c++) { ctxmenu::Dot d; d.id = M_PCOLOR0 + c; d.rgb = pastacor::colors[c]; d.on = has && cur.color == c; row.dots.push_back(d); }
+            for (int c = 0; c < pastacor::COUNT; c++) {
+                ctxmenu::Dot d;
+                d.id = M_PCOLOR0 + c;
+                d.rgb = pastacor::colors[c];
+                d.on = has && cur.color == c;
+                row.dots.push_back(d);
+            }
             pers.sub.push_back(row);
             pers.sub.push_back(sep);
             const auto& em = pastacor::Emojis();
@@ -4905,7 +5023,11 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
                     IAssocHandler* h = nullptr; ULONG got = 0;
                     while (handlers.size() < 12 && en->Next(1, &h, &got) == S_OK && got) {
                         PWSTR name = nullptr;
-                        if (SUCCEEDED(h->GetUIName(&name))) { choices.push_back(I(name, M_WITH0 + (int)handlers.size())); handlers.push_back(h); CoTaskMemFree(name); }
+                        if (SUCCEEDED(h->GetUIName(&name))) {
+                            choices.push_back(I(name, M_WITH0 + (int)handlers.size()));
+                            handlers.push_back(h);
+                            CoTaskMemFree(name);
+                        }
                         else h->Release();
                     }
                     en->Release();
@@ -4922,7 +5044,9 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
         items.push_back(I(Tr(L"Obter Informações"), M_INFO, L"", 0xE946));
         if (paths.size() == 1) items.push_back(I(Tr(L"Renomear"), M_RENAME, L"", 0xE8AC));
         else items.push_back(I(L"批量重命名…", M_BATCH_RENAME, L"", 0xE8AC));
-        items.push_back(I(paths.size() == 1 ? Tr(L"Comprimir “") + one + L"”" : Tr(L"Comprimir ") + std::to_wstring(paths.size()) + Tr(L" Itens"), M_ZIP, L"", 0xF012));
+        items.push_back(I(paths.size() == 1 ? Tr(L"Comprimir “") + one + L"”"
+                                            : Tr(L"Comprimir ") + std::to_wstring(paths.size()) + Tr(L" Itens"),
+                          M_ZIP, L"", 0xF012));
         items.push_back(I(Tr(L"Duplicar"), M_DUP, L"", 0xF413));
         items.push_back(I(Tr(L"Criar Atalho"), M_ALIAS, L"", 0xE71B));
         if (paths.size() == 1) items.push_back(I(Tr(L"Visualização Rápida de “") + one + L"”", M_QL, L"", 0xE890));
@@ -4998,7 +5122,11 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
             pastacor::Info cur; pastacor::Get(p, cur);
             if (id == M_PRESET) { cur.color = -1; cur.emoji.clear(); }
             else if (id < M_PEMOJI0) { int c = id - M_PCOLOR0; cur.color = cur.color == c ? -1 : c; }
-            else { const auto& e = pastacor::Emojis()[id - M_PEMOJI0]; cur.emoji = cur.emoji == e ? L"" : e; if (cur.color < 0) cur.color = 5; }  // símbolo sem cor: azul
+            else {
+                const auto& e = pastacor::Emojis()[id - M_PEMOJI0];
+                cur.emoji = cur.emoji == e ? L"" : e;
+                if (cur.color < 0) cur.color = 5;  // símbolo sem cor: azul
+            }
             pastacor::Set(p, cur.color, cur.emoji, g_tahoe);
         }
         Invalidate();
@@ -5053,7 +5181,8 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
     case M_TERMINAL: {  // o nosso Terminal (PowerShell) nesta pasta; sem ele, o PowerShell do Windows
         wchar_t exe[MAX_PATH]; ExePath(exe, MAX_PATH); PathRemoveFileSpecW(exe);
         std::wstring term = std::wstring(exe) + L"\\WacOSTerminal.exe";
-        if (GetFileAttributesW(term.c_str()) != INVALID_FILE_ATTRIBUTES) ShellExecuteW(nullptr, L"open", term.c_str(), (L"--pasta \"" + folder + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+        if (GetFileAttributesW(term.c_str()) != INVALID_FILE_ATTRIBUTES)
+            ShellExecuteW(nullptr, L"open", term.c_str(), (L"--pasta \"" + folder + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
         else ShellExecuteW(nullptr, L"open", L"powershell.exe", L"-NoExit", folder.c_str(), SW_SHOWNORMAL);
         break;
     }
@@ -5099,7 +5228,8 @@ static void ShowContextMenu(POINT screen, bool keyboard, bool keepPoint = false)
         Item sep; sep.separator = true;
         std::vector<Item> items;
         if (paths.empty()) items = { I(Tr(L"Esvaziar Lixeira…"), 10, g_all.empty()), sep, I(Tr(L"Ordenar Por Data de Remoção"), 11) };
-        else items = { I(Tr(L"Devolver"), 1), I(Tr(L"Apagar Imediatamente…"), 2), sep, I(Tr(L"Obter Informações"), 3), I(Tr(L"Visualização Rápida"), 4), sep, I(Tr(L"Copiar"), 5) };
+        else items = { I(Tr(L"Devolver"), 1), I(Tr(L"Apagar Imediatamente…"), 2), sep,
+                       I(Tr(L"Obter Informações"), 3), I(Tr(L"Visualização Rápida"), 4), sep, I(Tr(L"Copiar"), 5) };
         int id = ctxmenu::ShowItems(g_hwnd, screen, items);
         if (id == 1) TrashVerb(paths, L"undelete");
         else if (id == 2) TrashVerb(paths, L"delete");
@@ -5270,7 +5400,9 @@ static void ShowFinderActionMenu() {
     ctxmenu::Item openTabs; openTabs.id = 10; openTabs.label = L"打开组合…";
     presets.sub = { storeTabs, openTabs };
     ctxmenu::Item details; details.label = L"显示文件详情"; details.id = 12; details.checked = g_detailsPane;
-    int id = ctxmenu::ShowItems(g_hwnd, BelowTool(TB_ACTION), { newFolder, sep, info, sep, groups, groupBy, viewOpts, hidden, dual, details, duplicates, presets, shelf::Menu({}, g_folder) });
+    int id = ctxmenu::ShowItems(g_hwnd, BelowTool(TB_ACTION),
+                                { newFolder, sep, info, sep, groups, groupBy, viewOpts, hidden, dual,
+                                  details, duplicates, presets, shelf::Menu({}, g_folder) });
     if (shelf::Handle(g_hwnd, id, {}, g_folder)) return;
     if (id == 1) NewFolder();
     else if (id == 2) GetInfo({ g_folder });
@@ -5351,7 +5483,8 @@ static void SaveOptions() {
     FILE* f = nullptr;
     if (_wfopen_s(&f, OptionsFile().c_str(), L"w, ccs=UTF-8") || !f) return;
     fwprintf(f, L"visao=%d\nordem=%d\nascendente=%d\ngrupo=%d\nicone=%g\ntextoIcones=%g\ntextoLista=%g\nprevia=%d\n"
-                L"listaGrande=%d\ncolTamanho=%d\ncolTipo=%d\ncolData=%d\ncolCriacao=%d\ndatasRelativas=%d\ncolunasIcones=%d\ncolunasPrevia=%d\nbarraCaminho=%d\n",
+                L"listaGrande=%d\ncolTamanho=%d\ncolTipo=%d\ncolData=%d\ncolCriacao=%d\n"
+                L"datasRelativas=%d\ncolunasIcones=%d\ncolunasPrevia=%d\nbarraCaminho=%d\n",
              (int)g_defaultView, (int)g_sortCol, g_sortAsc, (int)g_groupBy, g_icon, g_labelSize, g_rowTextSize, g_showThumbs,
              g_listLarge, g_colSize, g_colKind, g_colDate, g_colCreated, g_relDates, g_colIcons, g_colPreview, g_pick.on ? g_pathBarUser : g_pathBar);
     fwprintf(f, L"showHidden=%d\n", g_showHidden);
@@ -5446,7 +5579,9 @@ static void DrawViewOptions(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Sol
     g_optCtls.clear();
     for (int k = 1; k <= 8; k++) {  // sombra
         br->SetColor(D2D1::ColorF(0, 0, 0, 0.03f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 2.f, r.top - k * 1.f + 6, r.right + k * 2.f, r.bottom + k * 2.5f + 6), 10 + k * 2.f, 10 + k * 2.f), br);
+        dc->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(r.left - k * 2.f, r.top - k * 1.f + 6, r.right + k * 2.f, r.bottom + k * 2.5f + 6),
+                              10 + k * 2.f, 10 + k * 2.f), br);
     }
     br->SetColor(g_dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f, 0.98f) : D2D1::ColorF(0.97f, 0.97f, 0.975f, 0.98f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(r, 10, 10), br);
@@ -5507,7 +5642,9 @@ static void DrawViewOptions(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Sol
     Line(dc, br, ccx - 3.5f, ccy + 3.5f, ccx + 3.5f, ccy - 3.5f, 1.4f);
     g_optCtls.push_back({ Inflate(close, 4), OPT_CLOSE });
     y += rowH;
-    std::wstring viewName = g_view == View::Icons ? Tr(L"Ícones") : g_view == View::List ? Tr(L"Lista") : g_view == View::Columns ? Tr(L"Colunas") : Tr(L"Galeria");
+    std::wstring viewName = g_view == View::Icons ? Tr(L"Ícones")
+                          : g_view == View::List ? Tr(L"Lista")
+                          : g_view == View::Columns ? Tr(L"Colunas") : Tr(L"Galeria");
     br->SetColor(pal.text2);
     dc->DrawTextW(viewName.c_str(), (UINT32)viewName.size(), g_tfStatus, D2D1::RectF(r.left, y - 8, r.right, y + 8), br);
     y += 6;
@@ -5589,7 +5726,13 @@ static bool ViewOptsClick(D2D1_POINT_2F p) {
     }
     case OPT_SORT: {
         std::vector<ctxmenu::Item> items;
-        for (int c = SORT_NAME; c <= SORT_CREATED; c++) { ctxmenu::Item it; it.label = SortName((SortCol)c); it.id = 100 + c; it.checked = g_sortCol == c; items.push_back(it); }
+        for (int c = SORT_NAME; c <= SORT_CREATED; c++) {
+            ctxmenu::Item it;
+            it.label = SortName((SortCol)c);
+            it.id = 100 + c;
+            it.checked = g_sortCol == c;
+            items.push_back(it);
+        }
         int r = ctxmenu::ShowItems(g_hwnd, below(), items);
         if (r >= 100) { g_sortCol = (SortCol)(r - 100); g_sortAsc = g_sortCol == SORT_NAME || g_sortCol == SORT_KIND; Resort(); }
         break;
@@ -5618,7 +5761,6 @@ static bool ViewOptsClick(D2D1_POINT_2F p) {
     OptionsChanged();
     return true;
 }
-
 
 // ---------------------------------------------------------------------------
 // Abas
@@ -5736,7 +5878,8 @@ static void DrawTabBar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
         }
         std::wstring title = TabTitle(i);
         br->SetColor(cur ? pal.text : pal.text2);
-        dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfQlButton, D2D1::RectF(r.left + 28, r.top, r.right - 28, r.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfQlButton,
+                      D2D1::RectF(r.left + 28, r.top, r.right - 28, r.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (i == g_hoverTab) {  // ✕ ao passar o mouse
             auto c = TabCloseRect(i);
             float cx = (c.left + c.right) / 2, cy = (c.top + c.bottom) / 2;
@@ -5765,7 +5908,6 @@ static bool TabClick(D2D1_POINT_2F p, bool middle) {
     return true;
 }
 
-
 // Barra "Buscar: Este Computador | “Pasta”" logo abaixo da barra de ferramentas (e das abas).
 static D2D1_RECT_F ScopeBtnRect(int k) {
     float y = Lay::TOOLBAR_H + TabBarH();
@@ -5792,7 +5934,8 @@ static void DrawTrashBar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
     br->SetColor(g_dark ? D2D1::ColorF(0, 0, 0, 0.6f) : D2D1::ColorF(0, 0, 0, 0.12f));
     dc->DrawLine({ Lay::SIDEBAR_W, y + TRASH_BAR_H - 0.5f }, { s.width, y + TRASH_BAR_H - 0.5f }, br, 1);
     br->SetColor(pal.text);
-    dc->DrawTextW(Tr(L"Lixeira"), (UINT32)wcslen(Tr(L"Lixeira")), g_tfSide, D2D1::RectF(Lay::SIDEBAR_W + 16, y, Lay::SIDEBAR_W + 200, y + TRASH_BAR_H), br);  // à esquerda, como no Mac
+    dc->DrawTextW(Tr(L"Lixeira"), (UINT32)wcslen(Tr(L"Lixeira")), g_tfSide,
+                  D2D1::RectF(Lay::SIDEBAR_W + 16, y, Lay::SIDEBAR_W + 200, y + TRASH_BAR_H), br);  // à esquerda, como no Mac
     auto r = TrashEmptyRect();
     bool any = !g_all.empty();
     br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, g_trashPress ? 0.26f : 0.16f) : D2D1::ColorF(0, 0, 0, g_trashPress ? 0.14f : 0.07f));
@@ -5819,7 +5962,8 @@ static void DrawScopeBar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
             dc->FillRoundedRectangle(D2D1::RoundedRect(r, 5, 5), br);
         }
         br->SetColor(on ? pal.text : pal.text2);
-        dc->DrawTextW(labels[k].c_str(), (UINT32)labels[k].size(), g_tfQlButton, D2D1::RectF(r.left + 10, r.top, r.right - 8, r.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(labels[k].c_str(), (UINT32)labels[k].size(), g_tfQlButton,
+                      D2D1::RectF(r.left + 10, r.top, r.right - 8, r.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
     br->SetColor(g_dark ? D2D1::ColorF(0, 0, 0, 0.6f) : D2D1::ColorF(0, 0, 0, 0.12f));
     dc->DrawLine({ Lay::SIDEBAR_W, bar.bottom - 0.5f }, { s.width, bar.bottom - 0.5f }, br, 1);
@@ -5833,7 +5977,6 @@ static bool ScopeClick(D2D1_POINT_2F p) {
         if (In(ScopeBtnRect(k), p) && k != g_searchScope && (k == 0 || !g_searchHome.empty())) { g_searchScope = k; RunSearch(); }
     return true;
 }
-
 
 // ---------------------------------------------------------------------------
 // Modo escolher (Abrir/Salvar)
@@ -5849,7 +5992,11 @@ static D2D1_RECT_F PickTypeRect() {
     float left = Lay::SIDEBAR_W + 16 + (g_pick.mode == 1 ? 330 : 0);
     return { left, y - 13, std::min(left + 260, PickCancelRect().left - 16), y + 13 };
 }
-static D2D1_RECT_F PickNameRect() { auto s = ClientDip(); float y = s.height - Lay::STATUS_H / 2; return { Lay::SIDEBAR_W + 98, y - 13, Lay::SIDEBAR_W + 330, y + 13 }; }
+static D2D1_RECT_F PickNameRect() {
+    auto s = ClientDip();
+    float y = s.height - Lay::STATUS_H / 2;
+    return { Lay::SIDEBAR_W + 98, y - 13, Lay::SIDEBAR_W + 330, y + 13 };
+}
 
 // Tahoe: botão em cápsula. O principal é a cor de destaque com um brilho no alto; o outro é vidro (tahoe::Capsule)
 static void PickButtonTahoe(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Palette& pal, D2D1_RECT_F r, const std::wstring& label, bool primary) {
@@ -5870,7 +6017,9 @@ static void PickButtonTahoe(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, co
             gs->Release();
         }
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.28f));
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), rad - 0.5f, rad - 0.5f), br, 0.7f);
+        dc->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f),
+                              rad - 0.5f, rad - 0.5f), br, 0.7f);
     } else {
         tahoe::Capsule(dc, br, r, -1, g_dark, 0.7f);
         if (g_dark) {  // no escuro o botão secundário é um cinza um pouco mais claro que o vidro
@@ -5894,7 +6043,8 @@ static void DrawPicker(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
     if (g_pick.mode == 1) {  // Salvar como: [nome]
         auto s = ClientDip(); float y = s.height - Lay::STATUS_H / 2;
         br->SetColor(pal.text2);
-        dc->DrawTextW(Tr(L"Salvar como:"), (UINT32)wcslen(Tr(L"Salvar como:")), g_tfStatus, D2D1::RectF(Lay::SIDEBAR_W + 12, y - 13, Lay::SIDEBAR_W + 96, y + 13), br);
+        dc->DrawTextW(Tr(L"Salvar como:"), (UINT32)wcslen(Tr(L"Salvar como:")), g_tfStatus,
+                      D2D1::RectF(Lay::SIDEBAR_W + 12, y - 13, Lay::SIDEBAR_W + 96, y + 13), br);
         auto nr = PickNameRect();
         float fr = tahoe::On() ? (nr.bottom - nr.top) / 2 : 6;  // Tahoe: campo em cápsula
         br->SetColor(pal.field);
@@ -5917,11 +6067,16 @@ static void DrawPicker(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
         if (tahoe::On()) {
             tr.top -= 2; tr.bottom += 2;  // mesma altura dos botões
             tahoe::Capsule(dc, br, tr, -1, g_dark, 0.7f);
-            if (g_dark) { br->SetColor(D2D1::ColorF(1, 1, 1, 0.07f)); float rr = (tr.bottom - tr.top) / 2; dc->FillRoundedRectangle(D2D1::RoundedRect(tr, rr, rr), br); }
+            if (g_dark) {
+                br->SetColor(D2D1::ColorF(1, 1, 1, 0.07f));
+                float rr = (tr.bottom - tr.top) / 2;
+                dc->FillRoundedRectangle(D2D1::RoundedRect(tr, rr, rr), br);
+            }
             br->SetColor(pal.text);
             auto al = g_tfStatus->GetTextAlignment();
             g_tfStatus->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            dc->DrawTextW(t.c_str(), (UINT32)t.size(), g_tfStatus, D2D1::RectF(tr.left + 14, tr.top, tr.right - 28, tr.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->DrawTextW(t.c_str(), (UINT32)t.size(), g_tfStatus,
+                          D2D1::RectF(tr.left + 14, tr.top, tr.right - 28, tr.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             g_tfStatus->SetTextAlignment(al);
             Line(dc, br, cx - 3, cy - 2, cx, cy - 5, 1.3f);  // ⌃
             Line(dc, br, cx, cy - 5, cx + 3, cy - 2, 1.3f);
@@ -5931,7 +6086,8 @@ static void DrawPicker(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
             br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.10f) : D2D1::ColorF(0, 0, 0, 0.06f));
             dc->FillRoundedRectangle(D2D1::RoundedRect(tr, 6, 6), br);
             br->SetColor(pal.text);
-            dc->DrawTextW(t.c_str(), (UINT32)t.size(), g_tfStatus, D2D1::RectF(tr.left + 10, tr.top, tr.right - 22, tr.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->DrawTextW(t.c_str(), (UINT32)t.size(), g_tfStatus,
+                          D2D1::RectF(tr.left + 10, tr.top, tr.right - 22, tr.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             cx = tr.right - 12;
             Line(dc, br, cx - 3.5f, cy - 1.5f, cx, cy + 2, 1.3f);
             Line(dc, br, cx, cy + 2, cx + 3.5f, cy - 1.5f, 1.3f);
@@ -6118,7 +6274,14 @@ static bool HandleKey(UINT vk) {
     if (g_pick.on && !g_searchFocus && vk == VK_ESCAPE && !g_ql && !g_viewOpts) { PickerCancel(); return true; }
     if (vk == VK_F5) { Reload(); return true; }
     if (g_searchFocus) {
-        if (vk == VK_ESCAPE) { if (!g_search.text.empty()) { g_search.SetText(L"", false); OnSearchChanged(); } else FocusSearch(false); Invalidate(); return true; }
+        if (vk == VK_ESCAPE) {
+            if (!g_search.text.empty()) {
+                g_search.SetText(L"", false);
+                OnSearchChanged();
+            } else FocusSearch(false);
+            Invalidate();
+            return true;
+        }
         if (vk == VK_RETURN) RunSearch();  // Enter busca na hora
         if (vk == VK_RETURN || vk == VK_DOWN || vk == VK_TAB) { FocusSearch(false); if (!g_items.empty()) SelectOnly(0); Invalidate(); return true; }
         const auto previous = g_search.text;
@@ -6172,7 +6335,11 @@ static bool HandleKey(UINT vk) {
     }
     if (ctrl && vk == 'C') { RunVerb("copy"); return true; }
     if (ctrl && vk == 'X') { RunVerb("cut"); return true; }
-    if (ctrl && vk == 'V') { if (g_folder.empty()) Flash(Tr(L"Abra uma pasta para colar")); else if (FAILED(PasteInto(g_hwnd, g_folder))) Flash(Tr(L"Nada para colar")); return true; }
+    if (ctrl && vk == 'V') {
+        if (g_folder.empty()) Flash(Tr(L"Abra uma pasta para colar"));
+        else if (FAILED(PasteInto(g_hwnd, g_folder))) Flash(Tr(L"Nada para colar"));
+        return true;
+    }
     if (ctrl && shift && vk == 'N') { NewFolder(); return true; }
     if (ctrl && !shift && vk == 'N') {
         if (g_finderNativo) { NewTab(g_folder); return true; }
@@ -6575,7 +6742,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             Resort();
             return 0;
         }
-        if (g_view == View::Icons && !g_pick.on && In(Inflate(SliderRect(), 6), p)) { g_sliderDrag = true; SetCapture(h); SetIconSizeFromSlider(p.x); return 0; }
+        if (g_view == View::Icons && !g_pick.on && In(Inflate(SliderRect(), 6), p)) {
+            g_sliderDrag = true;
+            SetCapture(h);
+            SetIconSizeFromSlider(p.x);
+            return 0;
+        }
         for (auto& seg : g_pathSegs)  // barra de caminho: um clique abre o trecho
             if (In(seg.rect, p)) { if (!SamePath(seg.path, g_folder)) Navigate(seg.path); return 0; }
         if (!g_ql) {  // barra de rolagem: arrasta o polegar (ou pula para o ponto clicado no trilho)
@@ -6671,7 +6843,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (g_sliderDrag) { g_sliderDrag = false; ReleaseCapture(); SaveOptions(); return 0; }
         if (g_sideResize) { g_sideResize = false; ReleaseCapture(); g_sideWidthSet = true; SaveOptions(); return 0; }
-        if (g_scrollDrag) { g_scrollDrag = false; ReleaseCapture(); g_scrollShownAt = GetTickCount(); SetTimer(h, T_SCROLLBAR, 50, nullptr); Invalidate(); return 0; }
+        if (g_scrollDrag) {
+            g_scrollDrag = false;
+            ReleaseCapture();
+            g_scrollShownAt = GetTickCount();
+            SetTimer(h, T_SCROLLBAR, 50, nullptr);
+            Invalidate();
+            return 0;
+        }
         if (g_optSliderDrag) { g_optSliderDrag = false; ReleaseCapture(); return 0; }
         if (g_qlSeekDrag) { g_qlSeekDrag = false; ReleaseCapture(); return 0; }
         if (g_sidePress >= 0) {
@@ -7226,7 +7405,6 @@ static void CreateFormats() {
     Log(L"fonte: %ls, ícones: %ls", ui.c_str(), icons.c_str());
 }
 
-
 // ---------------------------------------------------------------------------
 // Inicialização: ler o pedido, posicionar a janela, aplicar. A mesma lógica serve para um Finder
 // novo e para a reserva (um Finder já pronto e escondido, mantido pelo Shell) que recebe o pedido
@@ -7309,7 +7487,8 @@ static bool ResolveStart(Launch& L) {
     std::wstring& start = L.start;
     // "D:\" vem como D:" (a barra final escapa a aspa na linha de comando)
     while (!start.empty() && start.back() == L'"') start.pop_back();
-    for (auto pc : { L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", L"shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", L"shell:MyComputerFolder", L"shell:ThisPCDesktopFolder" })
+    for (auto pc : { L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", L"shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+                     L"shell:MyComputerFolder", L"shell:ThisPCDesktopFolder" })
         if (!_wcsicmp(start.c_str(), pc)) { L.startTag = VIEW_COMPUTER; start.clear(); }
     for (auto tr : { L"shell:RecycleBinFolder", L"::{645FF040-5081-101B-9F08-00AA002F954E}", L"shell:::{645FF040-5081-101B-9F08-00AA002F954E}", L"--lixeira" })
         if (!_wcsicmp(start.c_str(), tr)) { L.startTag = VIEW_TRASH; start.clear(); }
