@@ -101,7 +101,6 @@ internal sealed partial class CoreClient : IDisposable
             {
                 dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Atrium");
             }
-            Directory.CreateDirectory(dir);
             return dir;
         }
     }
@@ -332,7 +331,8 @@ internal sealed partial class CoreClient : IDisposable
         {
             return new CommitResult(
                 CommitStatus.Error,
-                Error: ConnectionError ?? Loc.T("The connection to the core was lost; the save result is not confirmed. Reconnect and check the saved settings."));
+                Error: ConnectionError ??
+                    Loc.T("The connection to the core was lost; the save result is not confirmed. Reconnect and check the saved settings."));
         }
         if (Connected)
             return await SendCommitAsync(s, expectedInstanceId ?? InstanceId, expectedRevision > 0 ? expectedRevision : Revision);
@@ -395,6 +395,17 @@ internal sealed partial class CoreClient : IDisposable
     }
 
     public Task<string?> CancelAsync() => Send("cancel", null);
+
+    // 注册表在预检与提交之间仍可能发生变化。基于最新设置恢复访达，避免覆盖其他字段。
+    public async Task<CoreState?> KeepAssociatedFinderEnabledAsync()
+    {
+        var state = await GetAsync();
+        if (state == null || state.Saved.Finder) return state;
+        var saved = state.Saved.Clone();
+        saved.Finder = true;
+        var result = await CommitAsync(saved, state.InstanceId, state.Revision);
+        return result.Succeeded ? new CoreState(saved, saved.Clone(), result.InstanceId, result.Revision, state.FromCore) : null;
+    }
 
     // Puts a desktop widget in the first free place ("clock", "medium"); null on success.
     public async Task<string?> AddWidgetAsync(string kind, string size)

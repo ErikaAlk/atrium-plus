@@ -20,8 +20,8 @@ bool CheckComparison(D3D_DRIVER_TYPE driver)
 {
     com_ptr<ID3D11Device> device;
     com_ptr<ID3D11DeviceContext> context;
-    check_hresult(D3D11CreateDevice(nullptr, driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, device.put(),
-                                   nullptr, context.put()));
+    check_hresult(
+        D3D11CreateDevice(nullptr, driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, device.put(), nullptr, context.put()));
     com_ptr<ID3D11ComputeShader> shader;
     check_hresult(device->CreateComputeShader(g_CompareCS, sizeof(g_CompareCS), nullptr, shader.put()));
     context->CSSetShader(shader.get(), nullptr, 0);

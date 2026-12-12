@@ -45,9 +45,7 @@ bool CheckAverage()
 bool CheckCorners()
 {
     const auto picture = PlaceholderPicture({}, 47, 21, false);
-    const auto alpha = [&](int x, int y) {
-        return picture.image.bgra.at((size_t(y + kPicturePad) * picture.image.width + x + kPicturePad) * 4 + 3);
-    };
+    const auto alpha = [&](int x, int y) { return picture.image.bgra.at((size_t(y + kPicturePad) * picture.image.width + x + kPicturePad) * 4 + 3); };
     if (alpha(0, 0) != 0 || alpha(23, 0) != 255 || alpha(0, 10) != 255 || alpha(23, 10) != 255)
         return false;
     for (int y = 0; y < picture.height; ++y)

@@ -1379,7 +1379,7 @@ Console.WriteLine("Hardening regression checks passed.");
 
 internal partial class Program
 {
-    private static readonly string[] BuildConfigs = ["win-x64", "tests", "development", "tidy"];
+    private static readonly string[] BuildConfigs = ["win-x64", "win-x64-ninja", "tests", "development", "development-ninja", "tidy"];
     private static readonly string[] TintSamples = ["#000000", "#abcdef", "#123456", "# 12345", "#GGGGGG", "123456"];
     private static readonly string[] LangSamples = ["auto", "zh", "zh-Hans", "en", "fr-CA", "-en", "en--US", "bad tag", "中文"];
     [GeneratedRegex(@"^\|\s*`(\w+)`\s*\|", RegexOptions.Multiline)]

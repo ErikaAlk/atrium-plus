@@ -28,6 +28,17 @@ $developmentFlag = if ($Development) { 'ON' } else { 'OFF' }
 $testsFlag = if ($Tests) { 'ON' } else { 'OFF' }
 $staging = $null
 $complete = $false
+$digest = [Security.Cryptography.SHA256]::Create()
+try {
+    $rootBytes = [Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($root).ToUpperInvariant())
+    $buildId = [BitConverter]::ToString($digest.ComputeHash($rootBytes)).Replace('-', '')
+} finally { $digest.Dispose() }
+$owner = $false
+$buildMutex = [Threading.Mutex]::new($true, "Local\Atrium.Build.$buildId", [ref]$owner)
+if (!$owner) {
+    $buildMutex.Dispose()
+    throw '当前目录的构建仍在运行，请等待构建完成。'
+}
 
 Push-Location $root
 try {
@@ -147,6 +158,8 @@ try {
     Write-Host "已生成 $published"
 }
 finally {
+    $buildMutex.ReleaseMutex()
+    $buildMutex.Dispose()
     if ($staging -and [IO.Directory]::Exists($staging) -and ($complete -or ![IO.Directory]::Exists($previous))) {
         $actual = (Resolve-Path -LiteralPath $staging).Path
         if ([IO.Path]::GetDirectoryName($actual) -eq $outputRoot -and [IO.Path]::GetFileName($actual) -match '^\.build-[a-f0-9]{32}$') {

@@ -450,7 +450,8 @@ struct BarRender {
         drawAnim.music = anim.music || wasMusic || owedMusic;
         const std::wstring contentKey = std::to_wstring(snap.generation) + L"|" + textKey + (dark ? L"d" : L"l") + (darkIcons ? L"d" : L"l");
         const bool ok = renderer.Present(
-            params, [&](ID2D1DeviceContext2* d2d) { painter.Draw(d2d, snap.scene, inks, clockTime, clockDate, contentKey, drawAnim, forceBody); }, backdropDirty);
+            params, [&](ID2D1DeviceContext2* d2d) { painter.Draw(d2d, snap.scene, inks, clockTime, clockDate, contentKey, drawAnim, forceBody); },
+            backdropDirty);
         if (!ok) {
             Log(L"render: device lost");
             return false;

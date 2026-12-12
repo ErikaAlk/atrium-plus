@@ -107,8 +107,7 @@ public partial class App : Application
         old?.Close();
     }
 
-    // The new window takes the pending snapshots after reading the core's
-    // saved settings; they were still unsaved when the old window closed.
+    // 新窗口在发起连接前接收旧窗口的草稿。
     internal static (BarSettings? Current, BarSettings? Saved) TakePendingState()
     {
         var state = (_pendingCurrent, _pendingSaved);
@@ -157,8 +156,11 @@ public partial class App : Application
         return found;
     }
 
+    private static bool _readySignaled;
+
     internal static void SignalStartupReady(bool coreReady)
     {
+        if (_readySignaled) return;
         string[] command = Environment.GetCommandLineArgs();
         if (command.Contains("--require-core-ready") && !coreReady) return;
         int index = Array.IndexOf(command, "--ready-event");
@@ -166,7 +168,7 @@ public partial class App : Application
         try
         {
             using var ready = EventWaitHandle.OpenExisting(command[index + 1]);
-            ready.Set();
+            _readySignaled = ready.Set();
         }
         catch (WaitHandleCannotBeOpenedException) { }
     }

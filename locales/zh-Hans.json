@@ -443,6 +443,7 @@
   "Another window is saving settings. Try saving again.": "其他窗口正在保存设置，请稍后重试。",
   "The settings file could not be read. Saving is disabled until the file can be loaded.": "暂时无法读取设置文件，成功载入后即可保存。",
   "Could not read the settings file. The original file was kept. Please try again.": "无法读取设置文件，已保留原文件。请稍后重试。",
+  "Finder could not be re-enabled. Restore the Windows folder associations before opening folders.": "未能重新启用访达。请在打开文件夹前恢复 Windows 默认的文件夹打开方式。",
   "Could not read the widget layout. The original file was kept. Check the file, then turn Desktop Widgets off and on again.": "无法读取小组件布局，已保留原文件。请检查文件后重新开关桌面小组件。",
   "The core's reply was too large": "核心回复过大",
   "The core did not respond or the connection was lost; the running state is not confirmed.": "核心未响应或连接已中断，尚未确认运行状态。",

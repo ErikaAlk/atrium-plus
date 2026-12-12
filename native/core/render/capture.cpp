@@ -61,7 +61,8 @@ void ClearCaptureExclusion(HWND hwnd)
 {
     BOOL excluded = FALSE;
     CompositionData data{kExcludedFromDda, &excluded, sizeof(excluded)};
-    if (SetComposition()) SetComposition()(hwnd, &data);
+    if (const auto apply = SetComposition())
+        apply(hwnd, &data);
     SetWindowDisplayAffinity(hwnd, WDA_NONE);
 }
 bool RemoteVisible() { return g_remoteVisible; }
@@ -84,7 +85,13 @@ void SetCaptureExclusion(HWND hwnd, bool visible)
 // ---- Windows.Graphics.Capture -------------------------------------------------
 
 MonitorCapture::MonitorCapture(Gpu gpu, HMONITOR monitor, HANDLE frameEvent, HWND excludedWindow)
-    : gpu_(std::move(gpu)), monitor_(monitor), excludedWindow_(excludedWindow), frameEvent_(frameEvent) { Start(true); }
+    : gpu_(std::move(gpu)),
+      monitor_(monitor),
+      excludedWindow_(excludedWindow),
+      frameEvent_(frameEvent)
+{
+    Start(true);
+}
 
 MonitorCapture::~MonitorCapture() { Stop(); }
 

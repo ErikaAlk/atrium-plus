@@ -39,6 +39,18 @@ internal static class OfflineSettingsChecks
         session.ApplyConflict(conflict.ServerSaved!, 0, null);
         Check(session.Draft.Height == 88 && session.Draft.ShowClock == edit.ShowClock &&
               (await second.CommitAsync(session.Draft)).Succeeded, "合并两边的修改后重新保存");
+        var enabled = await first.KeepAssociatedFinderEnabledAsync();
+        Check(enabled is { Saved.Finder: true, Saved.Height: 88 } && enabled.Saved.ShowClock == edit.ShowClock,
+            "恢复访达时保留其他窗口写入的字段");
+        File.WriteAllText(path, """{"version":2,"height":70}""", new System.Text.UTF8Encoding(true));
+        Check((await second.GetAsync())?.Saved is { HideTaskbar: false, Height: 70 }, "旧配置保留系统任务栏且允许 UTF-8 前导码");
+        File.WriteAllBytes(path, [123, 34, 255, 34, 58, 49, 125]);
+        Check(await second.GetAsync() == null && !second.CanSave, "拒绝非法 UTF-8");
+        File.WriteAllText(path, "{}", System.Text.Encoding.Unicode);
+        Check(await second.GetAsync() == null && !second.CanSave, "拒绝 UTF-16");
+        using var blocked = new CoreClient("Atrium.Test." + Guid.NewGuid().ToString("N"), Path.Combine(path, "settings.json"));
+        Check(await blocked.GetAsync() == null && !blocked.CanSave, "无效配置目录不得作为首次启动");
+        SettingsPersistence.WriteAtomicText(path, session.Draft.ToJson().ToJsonString());
         first.Dispose();
         Check(await first.GetAsync() == null, "已关闭的客户端不得读取离线文件");
     }

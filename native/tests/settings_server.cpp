@@ -242,7 +242,8 @@ void CheckSettingsServerLifecycle()
         saved.height = 50;
         current.height = 51;
         return false;
-    }), "declined edit");
+    }),
+          "declined edit");
     Check(Transact(client.handle, getReq, state) && state.GetNamedNumber(L"revision", 0) == 4 &&
               state.GetNamedObject(L"saved").GetNamedNumber(L"height", 0) == 64 && server.Current().height == 88 && ReadBytes(cfgPath) == before,
           "declined edit preserves file, revision and preview");
@@ -258,15 +259,31 @@ void CheckSettingsServerLifecycle()
     }
     Check(ReadBytes(cfgPath) == before, "opening an unavailable file leaves the original intact");
     {
+        const fs::path malformed = temp.path / L"invalid-encoding.json";
+        const std::string bad = "{\"name\":\"\xFF\"}";
+        std::ofstream(malformed, std::ios::binary) << bad;
+        atrium::SettingsFileState fileState{};
+        atrium::LoadSettingsFrom(malformed.wstring(), &fileState);
+        Check(fileState == atrium::SettingsFileState::Unreadable && !atrium::SaveSettingsTo(malformed.wstring(), initial) && ReadBytes(malformed) == bad,
+              "invalid UTF-8 cannot cause automatic replacement");
+        atrium::LoadSettingsFrom((malformed / L"settings.json").wstring(), &fileState);
+        Check(fileState == atrium::SettingsFileState::Unreadable, "invalid parent path is distinct from first launch");
+    }
+    {
         HandleCloser held;
         held.handle = CreateFileW(cfgPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
         Check(held.handle != INVALID_HANDLE_VALUE, "hold settings file against replacement");
         int calls = 0;
-        Check(!server.Modify([&](atrium::Settings& s) { ++calls; s.margin = 12; }) && calls == 1, "failed save skips preview callback");
+        Check(!server.Modify([&](atrium::Settings& s) {
+            ++calls;
+            s.margin = 12;
+        }) && calls == 1,
+              "failed save skips preview callback");
         Check(!server.TryModify([](atrium::Settings& saved, atrium::Settings& current) {
             saved.margin = current.margin = 12;
             return true;
-        }), "failed conditional save");
+        }),
+              "failed conditional save");
     }
     Check(Transact(client.handle, getReq, state) && state.GetNamedNumber(L"revision", 0) == 4 &&
               state.GetNamedObject(L"saved").GetNamedNumber(L"margin", 0) == 24 && server.Current().margin == 24 && ReadBytes(cfgPath) == before,
@@ -274,10 +291,12 @@ void CheckSettingsServerLifecycle()
     Check(server.TryModify([](atrium::Settings& saved, atrium::Settings& current) {
         saved.margin = current.margin = 12;
         return true;
-    }), "accept edit");
+    }),
+          "accept edit");
     Check(Transact(client.handle, getReq, state) && state.GetNamedNumber(L"revision", 0) == 5 && server.Current().height == 88 &&
               server.Current().margin == 12 && atrium::LoadSettingsFrom(cfgPath.wstring()).height == 64 &&
-              atrium::LoadSettingsFrom(cfgPath.wstring()).margin == 12, "accepted edit keeps unsaved preview distinct");
+              atrium::LoadSettingsFrom(cfgPath.wstring()).margin == 12,
+          "accepted edit keeps unsaved preview distinct");
 }
 
 struct ReadyTestState {

@@ -328,8 +328,8 @@ void Bar::EndDrag(bool commit)
             from = i;
     if (from >= 0 && items_[size_t(from)].pinned)
         dragInsert_ = std::min(dragInsert_, int(std::ranges::count(items_, true, &TaskItem::pinned)) - 1);
-    const bool moved = commit && from >= 0 && dragInsert_ >= 0 && dragInsert_ != from && dragInsert_ < int(items_.size()) &&
-                       onReorder && onReorder(key, dragInsert_);
+    const bool moved =
+        commit && from >= 0 && dragInsert_ >= 0 && dragInsert_ != from && dragInsert_ < int(items_.size()) && onReorder && onReorder(key, dragInsert_);
     if (moved) {
         // Show the new order right away; the model confirms it a moment later
         // with the same order, which then needs no relayout.

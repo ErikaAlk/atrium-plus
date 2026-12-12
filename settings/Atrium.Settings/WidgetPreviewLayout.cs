@@ -17,14 +17,13 @@ internal sealed record WidgetPreviewLayout(WidgetCell[] Cells, bool Available = 
 
     internal static WidgetPreviewLayout Read(string path)
     {
-        JsonElement root = default;
-        try { root = JsonElement.Parse(File.ReadAllText(path)); }
-        catch (IOException error)
+        JsonElement root;
+        try { root = JsonElement.Parse(SettingsPersistence.ReadUtf8(path)); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or System.Text.DecoderFallbackException)
         {
             if (error is FileNotFoundException) return Initial;
+            return Unavailable;
         }
-        catch (UnauthorizedAccessException) { }
-        catch (JsonException) { }
         return Parse(root);
     }
 

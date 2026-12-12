@@ -393,88 +393,6 @@ public sealed partial class MainWindow : Window, IDisposable
         foreach (var (rgb, _, ring) in _tintButtons) ring.Opacity = rgb == CurrentSettings.Tint ? 1 : 0;
     }
 
-    // ---- Connection ----
-
-    private async Task ConnectAndLoadAsync()
-    {
-        try { await LoadFromCoreAsync(); }
-        finally { FinishCoreChange(); }
-    }
-
-    private async Task LoadFromCoreAsync()
-    {
-        await _client.ConnectAsync(800);
-        if (_updatesClosed || _session.Closed) return;
-        await SyncConnectedStateAsync();
-        if (_updatesClosed || _session.Closed) return;
-        WatchCore();
-        WatchSettingsFile();
-        if (Content is FrameworkElement { IsLoaded: true }) App.SignalStartupReady(_client.Connected && _client.StateConfirmed);
-        else if (Content is FrameworkElement root) root.Loaded += (_, _) => App.SignalStartupReady(_client.Connected && _client.StateConfirmed);
-        if (_reconnectTimer == null && !_updatesClosed)
-        {
-            _reconnectTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-            _reconnectTimer.Tick += async (_, _) => await ReconnectAsync();
-            _reconnectTimer.Start();
-        }
-    }
-
-    private async Task SyncConnectedStateAsync()
-    {
-        long draftBefore = _session.DraftVersion;
-        var state = await _client.GetAsync();
-        if (_updatesClosed || _session.Closed || state == null) return;
-        bool preview;
-        if (_settingsLoaded)
-        {
-            preview = _session.ApplyReconnectSnapshot(state.Saved, state.Current, state.InstanceId, state.Revision, draftBefore);
-        }
-        else
-        {
-            var pending = App.TakePendingState();
-            preview = _session.ApplyInitialState(state.Saved, state.Current, state.InstanceId, state.Revision, pending.Saved, pending.Current);
-        }
-        LoadIntoControls();
-        _settingsLoaded = true;
-        CenterScroll.IsEnabled = InspectorScroll.IsEnabled = true;
-        UpdateButtons();
-        if (preview && !_session.HasPinOverflow) SchedulePreview();
-    }
-
-    private void FinishCoreChange(bool watch = false)
-    {
-        _coreChanging = false;
-        if (_updatesClosed) return;
-        if (watch) WatchCore();
-        ShowStatus(_client.Connected);
-        if (_closeAfterCore) { _closeAfterCore = false; _ = CloseRequestedAsync(); }
-    }
-
-    // The core started again on its own (an update, the guard after a crash, a launch from
-    // elsewhere): this window connects to it by itself. Edits made meanwhile stay and are previewed.
-    private DispatcherTimer? _reconnectTimer;
-    private bool _reconnecting;
-
-    private async Task ReconnectAsync()
-    {
-        if (_reconnecting || _coreChanging || _updatesClosed || _saveTask != null || _closePending || !_client.ShouldReconnect) return;
-        _reconnecting = true;
-        CoreSwitch.IsEnabled = SaveButton.IsEnabled = false;
-        try
-        {
-            await _client.ConnectAsync(300);
-            if (_updatesClosed) return;
-            await SyncConnectedStateAsync();
-            if (_updatesClosed) return;
-            WatchCore();
-        }
-        finally
-        {
-            _reconnecting = false;
-            if (!_updatesClosed) ShowStatus(_client.Connected);
-        }
-    }
-
     private static readonly SolidColorBrush RunningBrush = new(Color.FromArgb(255, 76, 194, 106));
     private static readonly SolidColorBrush IdleBrush = new(Color.FromArgb(255, 150, 150, 156));
 
@@ -571,7 +489,10 @@ public sealed partial class MainWindow : Window, IDisposable
             if (start)
             {
                 using var launched = Process.Start(CoreClient.CoreStartInfo(exe));
-                if (!await _client.ConnectAsync(8000, waitForStartup: true)) throw new TimeoutException(Loc.T("Could not connect to Atrium Plus. Try again later."));
+                if (!await _client.ConnectAsync(8000, waitForStartup: true))
+                {
+                    throw new TimeoutException(Loc.T("Could not connect to Atrium Plus. Try again later."));
+                }
                 await SyncConnectedStateAsync();
             }
             else
@@ -1230,6 +1151,8 @@ public sealed partial class MainWindow : Window, IDisposable
         ulong revision = _session.Revision;
         bool languageChanged = sent.Language != _session.Saved.Language;
         bool restoreFinder = !sent.Finder && _session.Saved.Finder;
+        if (restoreFinder && !await RunFinderAssociationAsync(false, verifyOnly: true)) return false;
+        if (_updatesClosed || _session.Closed || !CanSaveSettings) return false;
         var result = await _client.CommitAsync(sent, instanceId, revision);
         if (_updatesClosed || _session.Closed) return false;
         if (result.IsConflict && result.ServerSaved != null)
@@ -1251,6 +1174,18 @@ public sealed partial class MainWindow : Window, IDisposable
         else { _session.ApplyCommitSuccess(sent, result.InstanceId, result.Revision); }
         if (restoreFinder && !_session.Saved.Finder && !await RunFinderAssociationAsync(false))
         {
+            var recovery = await _client.KeepAssociatedFinderEnabledAsync();
+            if (_updatesClosed || _session.Closed) return false;
+            if (recovery != null)
+            {
+                _session.ApplyReconnectSnapshot(recovery.Saved, recovery.Current, recovery.InstanceId, recovery.Revision, _session.DraftVersion);
+                LoadIntoControls();
+            }
+            else
+            {
+                ShowMessage(InfoBarSeverity.Error, Loc.T("Could not change folder associations"),
+                    Loc.T("Finder could not be re-enabled. Restore the Windows folder associations before opening folders."));
+            }
             RefreshFinder();
             UpdateButtons();
             return false;

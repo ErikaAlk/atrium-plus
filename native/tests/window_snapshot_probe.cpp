@@ -76,8 +76,8 @@ int main()
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const int x = (GetSystemMetrics(SM_CXSCREEN) - 960) / 2;
     const int y = (GetSystemMetrics(SM_CYSCREEN) - 540) / 2;
-    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP | SS_GRAYRECT,
-                                x, y, 960, 540, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP | SS_GRAYRECT, x, y, 960, 540, nullptr, nullptr,
+                                GetModuleHandleW(nullptr), nullptr);
     if (!hwnd)
         return 1;
     SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);

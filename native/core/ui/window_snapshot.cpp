@@ -40,8 +40,7 @@ float RoundedCoverage(int x, int y, int w, int h, float r)
 // 每个目标像素取对应的源像素平均值。stride 的单位为字节。
 enum class SnapshotAlpha { Opaque, Premultiplied };
 
-std::vector<uint8_t> Shrink(const uint8_t* src, int sw, int sh, int stride, int tw, int th,
-                            SnapshotAlpha alpha = SnapshotAlpha::Opaque)
+std::vector<uint8_t> Shrink(const uint8_t* src, int sw, int sh, int stride, int tw, int th, SnapshotAlpha alpha = SnapshotAlpha::Opaque)
 {
     std::vector<uint8_t> out(size_t(tw) * th * 4);
     if (tw == sw && th == sh) {
@@ -217,8 +216,8 @@ WindowPicture CaptureComposed(HWND window, int largeMax, Gpu& gpu)
         return {};
     winrt::com_ptr<IInspectable> inspectable;
     winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(gpu.device.as<IDXGIDevice>().get(), inspectable.put()));
-    SnapshotCapture source{capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
-        inspectable.as<dx::Direct3D11::IDirect3DDevice>(), dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size)};
+    SnapshotCapture source{capture::Direct3D11CaptureFramePool::CreateFreeThreaded(inspectable.as<dx::Direct3D11::IDirect3DDevice>(),
+                                                                                   dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size)};
     auto& [pool, session, frame] = source;
     auto ready = std::make_shared<winrt::handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     winrt::check_bool(bool(*ready));
@@ -227,8 +226,7 @@ WindowPicture CaptureComposed(HWND window, int largeMax, Gpu& gpu)
     auto cursor = session.try_as<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession2>();
     auto border = session.try_as<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession3>();
     auto start = session.as<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession>();
-    if (!cursor || !border || FAILED(cursor->put_IsCursorCaptureEnabled(false)) || FAILED(border->put_IsBorderRequired(false)) ||
-        FAILED(start->StartCapture()))
+    if (!cursor || !border || FAILED(cursor->put_IsCursorCaptureEnabled(false)) || FAILED(border->put_IsBorderRequired(false)) || FAILED(start->StartCapture()))
         return {};
     const bool arrived = WaitForSingleObject(ready->get(), 300) == WAIT_OBJECT_0;
     auto frames = pool.as<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool>();
@@ -252,8 +250,7 @@ WindowPicture CaptureComposed(HWND window, int largeMax, Gpu& gpu)
     winrt::check_hresult(gpu.context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped));
     const float scale = std::min(1.f, float(largeMax) / float(std::max(size.Width, size.Height)));
     const int w = std::max(1, int(std::lround(size.Width * scale))), h = std::max(1, int(std::lround(size.Height * scale)));
-    auto pixels = Shrink(static_cast<const uint8_t*>(mapped.pData), size.Width, size.Height, int(mapped.RowPitch), w, h,
-                         SnapshotAlpha::Premultiplied);
+    auto pixels = Shrink(static_cast<const uint8_t*>(mapped.pData), size.Width, size.Height, int(mapped.RowPitch), w, h, SnapshotAlpha::Premultiplied);
     gpu.context->Unmap(staging.get(), 0);
     wchar_t windowClass[64]{};
     GetClassNameW(window, windowClass, int(std::size(windowClass)));
@@ -261,7 +258,8 @@ WindowPicture CaptureComposed(HWND window, int largeMax, Gpu& gpu)
         // 访达的玻璃透明度属于静止窗口。动画使用实色图像，外轮廓沿用访达的圆角。
         for (size_t i = 0; i < pixels.size(); i += 4) {
             const unsigned alpha = pixels[i + 3];
-            if (!alpha) continue;
+            if (!alpha)
+                continue;
             for (int c = 0; c < 3; ++c)
                 pixels[i + c] = uint8_t(std::min(255u, (pixels[i + c] * 255u + alpha / 2) / alpha));
             pixels[i + 3] = 255;
@@ -388,8 +386,8 @@ bool CopyVisibleFinderColors(HWND window, RECT frame, WindowPicture& picture)
         return false;
     MONITORINFO monitor{sizeof(monitor)};
     RECT overlap{};
-    if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONULL), &monitor) ||
-        !IntersectRect(&overlap, &monitor.rcMonitor, &frame) || !EqualRect(&overlap, &frame))
+    if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONULL), &monitor) || !IntersectRect(&overlap, &monitor.rcMonitor, &frame) ||
+        !EqualRect(&overlap, &frame))
         return false;
     for (HWND above = GetWindow(window, GW_HWNDPREV); above; above = GetWindow(above, GW_HWNDPREV)) {
         RECT bounds{};
@@ -417,8 +415,7 @@ bool CopyVisibleFinderColors(HWND window, RECT frame, WindowPicture& picture)
     if (original) {
         SetStretchBltMode(copy, HALFTONE);
         SetBrushOrgEx(copy, 0, 0, nullptr);
-        copied = StretchBlt(copy, 0, 0, picture.width, picture.height, screen, frame.left, frame.top,
-                            width, height, SRCCOPY | CAPTUREBLT) && GdiFlush();
+        copied = StretchBlt(copy, 0, 0, picture.width, picture.height, screen, frame.left, frame.top, width, height, SRCCOPY | CAPTUREBLT) && GdiFlush();
         if (copied) {
             auto* rgb = static_cast<const uint8_t*>(bits);
             for (int y = 0; y < picture.height; ++y) {
@@ -430,8 +427,10 @@ bool CopyVisibleFinderColors(HWND window, RECT frame, WindowPicture& picture)
         }
         SelectObject(copy, original);
     }
-    if (bitmap) DeleteObject(bitmap);
-    if (copy) DeleteDC(copy);
+    if (bitmap)
+        DeleteObject(bitmap);
+    if (copy)
+        DeleteDC(copy);
     ReleaseDC(nullptr, screen);
     return copied;
 }
@@ -462,7 +461,9 @@ WindowPicture PlaceholderPicture(const IconImage& icon, int width, int height, b
     return Finish(std::move(px), width, height, float(std::max(6, width / 24)));
 }
 
-WindowSnapshots::WindowSnapshots(HWND notify, UINT message, Source source) : notify_(notify), message_(message), source_(source), worker_([this] { Worker(); }) {}
+WindowSnapshots::WindowSnapshots(HWND notify, UINT message, Source source) : notify_(notify), message_(message), source_(source), worker_([this] { Worker(); })
+{
+}
 
 WindowSnapshots::~WindowSnapshots()
 {

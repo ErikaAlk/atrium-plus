@@ -30,6 +30,7 @@ atrium_shader(compare.hlsl cs_5_0 CSChanged g_CompareCS compare_cs.h)
 atrium_shader(backdrop_edge.hlsl ps_5_0 PS g_BackdropEdgePS backdrop_edge_ps.h)
 atrium_shader(backdrop_reduce.hlsl ps_5_0 PS g_BackdropReducePS backdrop_reduce_ps.h)
 add_custom_target(atrium_shaders DEPENDS ${shader_headers})
+add_compile_options("${atrium_strict_options}")
 set_property(SOURCE render/glass_renderer.cpp APPEND PROPERTY OBJECT_DEPENDS "${shader_headers}")
 
 add_library(atrium_core_lib STATIC

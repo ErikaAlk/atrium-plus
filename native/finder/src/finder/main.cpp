@@ -7684,6 +7684,7 @@ static int ForwardToReserve() {
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR arguments, int show) {
     g_inst = hi;
+    if (!_wcsicmp(arguments, L"--check-restore-default")) return FinderAssociation(false, true);
     if (!_wcsicmp(arguments, L"--restore-default")) return FinderAssociation(false);
     if (!finder_material::Enabled()) return ERROR_SERVICE_DISABLED;
     if (!_wcsicmp(arguments, L"--set-default")) return FinderAssociation(true);

@@ -73,7 +73,7 @@ LSTATUS Change(HANDLE tx, const wchar_t* kind, bool enable, const std::wstring& 
     return RegDeleteKeyTransactedW(shell.value, verb, 0, 0, tx, nullptr);
 }
 }
-int FinderAssociation(bool enable) {
+int FinderAssociation(bool enable, bool verifyOnly) {
     wchar_t exe[32768]{};
     if (!GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe))) return GetLastError();
     const std::wstring command = L"\"" + std::wstring(exe) + L"\" \"%1\"";
@@ -83,6 +83,8 @@ int FinderAssociation(bool enable) {
         auto result = Change(tx.get(), kind, enable, command);
         if (result) return result;
     }
+    // 保存设置前使用同一套注册表操作核实能否恢复原关联，不提交预检事务。
+    if (verifyOnly) return RollbackTransaction(tx.get()) ? ERROR_SUCCESS : GetLastError();
     if (!CommitTransaction(tx.get())) return GetLastError();
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return 0;

@@ -197,16 +197,15 @@ std::wstring SettingsServer::EffectiveSettingsPath() const { return settingsPath
 
 bool SettingsServer::Modify(const std::function<void(Settings&)>& change)
 {
-    return CommitModification([&](Settings& saved, Settings&) {
-        change(saved);
-        return true;
-    }, change);
+    return CommitModification(
+        [&](Settings& saved, Settings&) {
+            change(saved);
+            return true;
+        },
+        change);
 }
 
-bool SettingsServer::TryModify(const std::function<bool(Settings&, Settings&)>& change)
-{
-    return CommitModification(change, {});
-}
+bool SettingsServer::TryModify(const std::function<bool(Settings&, Settings&)>& change) { return CommitModification(change, {}); }
 
 bool SettingsServer::CommitModification(const std::function<bool(Settings&, Settings&)>& prepare, const std::function<void(Settings&)>& afterSave)
 {

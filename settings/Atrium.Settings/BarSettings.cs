@@ -593,6 +593,13 @@ internal sealed record SettingsFileSnapshot(BarSettings Settings, string? Conten
 internal static class SettingsPersistence
 {
     private static readonly SemaphoreSlim WriteGate = new(1, 1);
+    private static readonly UTF8Encoding Utf8 = new(true, true);
+
+    internal static string ReadUtf8(string path)
+    {
+        using var reader = new StreamReader(path, Utf8, detectEncodingFromByteOrderMarks: false);
+        return reader.ReadToEnd();
+    }
 
     public static void WriteAtomicText(string path, string text)
     {
@@ -658,12 +665,13 @@ internal static class SettingsPersistence
         string text;
         try
         {
-            text = File.ReadAllText(path, new UTF8Encoding(false, true));
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+            text = ReadUtf8(path);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or DecoderFallbackException)
         {
             // 缺失表示首次启动。读取失败时禁止把默认值作为已有设置提交。
-            return e is FileNotFoundException or DirectoryNotFoundException ? new(new(), null) : null;
+            return e is FileNotFoundException ? new(new(), null) : null;
         }
         if (text.Length == 0) return new(new(), text);
         try
@@ -671,7 +679,9 @@ internal static class SettingsPersistence
             if (JsonNode.Parse(text) is JsonObject obj)
             {
                 double version = obj["version"] is JsonValue key && key.TryGetValue(out double v) && double.IsFinite(v) ? v : 0;
-                return new(BarSettings.FromJson(obj, new()), text, version);
+                var parsed = BarSettings.FromJson(obj, new());
+                if (!obj.ContainsKey("hideTaskbar")) parsed.HideTaskbar = false;
+                return new(parsed, text, version);
             }
         }
         catch (JsonException)
@@ -703,8 +713,6 @@ internal static class SettingsPersistence
             }
             if (disk.Corrupt && !(backupCorrupt != null ? backupCorrupt(path) : TryBackupCorrupt(path)))
                 throw new IOException(Format(formatError, "Could not back up corrupt settings file {0} before saving; original file was kept.", path));
-            string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             string json = s.ToJson().ToJsonString();
             WriteAtomicText(path, json);
             return (new(s, json, BarSettings.CurrentVersion), false, disk.Settings.StartOnLogin != s.StartOnLogin);

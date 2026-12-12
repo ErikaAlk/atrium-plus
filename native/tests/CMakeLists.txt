@@ -1,3 +1,5 @@
+add_compile_options("${atrium_strict_options}")
+
 add_executable(display_settings_tests display_settings.cpp)
 target_link_libraries(display_settings_tests PRIVATE atrium_core_lib)
 add_test(NAME display_settings COMMAND display_settings_tests --development)

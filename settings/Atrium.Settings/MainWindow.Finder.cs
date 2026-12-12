@@ -143,10 +143,16 @@ public sealed partial class MainWindow
     }
     private void OnOpenFinder(object sender, RoutedEventArgs e) =>
         Process.Start(new ProcessStartInfo(FinderPath) { UseShellExecute = false });
-    private async Task<bool> RunFinderAssociationAsync(bool enable)
+    private async Task<bool> RunFinderAssociationAsync(bool enable, bool verifyOnly = false)
     {
         if (!enable && !OwnsFinderVerb("Directory") && !OwnsFinderVerb("Drive")) return true;
-        using var process = Process.Start(new ProcessStartInfo(FinderPath, enable ? "--set-default" : "--restore-default") { UseShellExecute = false })!;
+        if (!System.IO.File.Exists(FinderPath))
+        {
+            ShowMessage(InfoBarSeverity.Error, Loc.T("Could not change folder associations"), Loc.T("Finder is missing from the installation folder."));
+            return false;
+        }
+        string command = enable ? "--set-default" : verifyOnly ? "--check-restore-default" : "--restore-default";
+        using var process = Process.Start(new ProcessStartInfo(FinderPath, command) { UseShellExecute = false })!;
         await process.WaitForExitAsync();
         if (process.ExitCode == 0) return true;
         ShowMessage(InfoBarSeverity.Error, Loc.T("Could not change folder associations"), new System.ComponentModel.Win32Exception(process.ExitCode).Message);
