@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace Atrium.Settings;
 
@@ -83,6 +85,33 @@ internal static class ReleaseValidation
     private sealed record ManifestFile(string Path, string Sha256);
     private sealed record PackageManifest(int Schema, string Version, ManifestFile[] Files);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFile(string path, uint access, FileShare share, IntPtr security,
+        FileMode mode, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int informationClass, ref byte info, uint size);
+
+    private static FileStream OpenForRetirement(string path)
+    {
+        const uint ReadAndDelete = 0x80010000; // GENERIC_READ | DELETE
+        const uint OpenReparsePoint = 0x00200000;
+        var handle = CreateFile(path, ReadAndDelete, FileShare.Read | FileShare.Delete, IntPtr.Zero,
+            FileMode.Open, OpenReparsePoint, IntPtr.Zero);
+        if (!handle.IsInvalid) return new FileStream(handle, FileAccess.Read);
+        int error = Marshal.GetLastPInvokeError();
+        handle.Dispose();
+        throw new IOException(path, new System.ComponentModel.Win32Exception(error));
+    }
+
+    private static void DeleteVerifiedFile(FileStream stream)
+    {
+        const int FileDispositionInfo = 4;
+        byte delete = 1;
+        if (!SetFileInformationByHandle(stream.SafeFileHandle, FileDispositionInfo, ref delete, sizeof(byte)))
+            throw new IOException(stream.Name, new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
+    }
+
     internal static void RemoveSupersededPackage(string cache, string directory, string version)
     {
         string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
@@ -104,7 +133,7 @@ internal static class ReleaseValidation
         var directories = new List<string> { root };
         try
         {
-            var manifestFile = File.Open(manifestPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            var manifestFile = OpenForRetirement(manifestPath);
             guards.Add(manifestFile);
             var manifest = JsonSerializer.Deserialize<PackageManifest>(manifestFile, JsonSerializerOptions.Web);
             if (manifest is not { Schema: 1, Files.Length: > 0 } || (manifest.Version != version && manifest.Version + ".0" != version)) return;
@@ -131,17 +160,21 @@ internal static class ReleaseValidation
                     else if (!path.Equals(manifestPath, StringComparison.OrdinalIgnoreCase))
                     {
                         if (!expected.Remove(relative, out string? digest)) return;
-                        var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                        var stream = OpenForRetirement(path);
                         guards.Add(stream);
                         if (!Convert.ToHexString(SHA256.HashData(stream)).Equals(digest, StringComparison.OrdinalIgnoreCase)) return;
                     }
                 }
             }
             if (expected.Count != 0 || parents.Count != 0) return;
-            foreach (var stream in guards) File.Delete(stream.Name);
+            foreach (var stream in guards) DeleteVerifiedFile(stream);
         }
         finally { foreach (var stream in guards) stream.Dispose(); }
-        for (int i = directories.Count - 1; i >= 0; i--) Directory.Delete(directories[i]);
+        for (int i = directories.Count - 1; i >= 0; i--)
+        {
+            if (Directory.EnumerateFileSystemEntries(directories[i]).Any()) return;
+            Directory.Delete(directories[i]);
+        }
         for (int i = 1; i < segments.Length; i++)
         {
             parent = Path.GetDirectoryName(parent)!;

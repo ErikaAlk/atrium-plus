@@ -25,6 +25,7 @@ $claimDirectory = Join-Path $cache "package-$suffix"
 $expectedVersion = $env:ATRIUM_EXPECTED_UPDATE_VERSION
 $env:ATRIUM_EXPECTED_UPDATE_VERSION = $null
 $claimed = $false
+$superseded = $false
 $downloadMutex = $null
 $coreStopped = $false
 $backupStarted = $false
@@ -335,6 +336,24 @@ function Claim-PreparedUpdate([string]$StatePath, [string]$ClaimPath, [string]$C
     return $ready.Version
 }
 
+function Restore-ClaimedUpdate([string]$StatePath, [string]$ClaimPath) {
+    # 已有新任务时，只放弃本次认领。不能重写新任务的就绪状态。
+    if ([IO.File]::Exists($StatePath)) { return $false }
+    [IO.File]::Move($ClaimPath, $StatePath)
+    return $true
+}
+
+function Remove-ClaimedPackage([string]$ClaimDirectory, $NewFiles, [string]$PackageManifestHash) {
+    foreach ($rel in $NewFiles.Keys) {
+        $path = Join-Path $ClaimDirectory $rel
+        if ([IO.File]::Exists($path)) { Remove-VerifiedFile $path ($NewFiles[$rel] | Select-Object -First 1) }
+        Remove-EmptyParents $ClaimDirectory $rel
+    }
+    $manifest = Join-Path $ClaimDirectory 'package-manifest.json'
+    if ([IO.File]::Exists($manifest)) { Remove-VerifiedFile $manifest $PackageManifestHash }
+    Remove-EmptyDirectoryIfEmpty $ClaimDirectory
+}
+
 try {
     if (!$parent -or !$name -or $install -eq [IO.Path]::GetPathRoot($install).TrimEnd('\') -or
         !$package.StartsWith($cache + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '更新目录无效。' }
@@ -533,7 +552,6 @@ try {
         Remove-EmptyParents $backup $rel
     }
     Remove-EmptyDirectoryIfEmpty $backup
-    [IO.File]::Delete($claimPath)
     Write-Result ''
 } catch {
     $failure = $_.Exception.Message
@@ -612,7 +630,7 @@ try {
             [IO.File]::Delete($claimPath)
         } elseif (Enter-UpdateMutex $downloadMutex 30000) {
             try {
-                if (![IO.File]::Exists($StatePath)) { [IO.File]::Move($claimPath, $StatePath) }
+                $superseded = !(Restore-ClaimedUpdate $StatePath $claimPath)
             } finally { $downloadMutex.ReleaseMutex() }
         }
     }
@@ -635,15 +653,10 @@ try {
             catch { Write-Warning $_.Exception.Message }
         }
     }
-    if ($confirmed -and $claimed) {
+    if ($claimed -and ($confirmed -or $superseded)) {
         try {
-            foreach ($rel in $newFiles.Keys) {
-                $path = Join-Path $claimDirectory $rel
-                Remove-VerifiedFile $path ($newFiles[$rel] | Select-Object -First 1)
-                Remove-EmptyParents $claimDirectory $rel
-            }
-            Remove-VerifiedFile (Join-Path $claimDirectory 'package-manifest.json') $packageManifestHash
-            Remove-EmptyDirectoryIfEmpty $claimDirectory
+            [IO.File]::Delete($claimPath)
+            Remove-ClaimedPackage $claimDirectory $newFiles $packageManifestHash
         } catch { Write-Warning $_.Exception.Message }
     }
     foreach ($process in $started) { $process.Dispose() }

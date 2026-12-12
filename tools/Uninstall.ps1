@@ -185,6 +185,16 @@ function Restore-StagedFiles($Staged, $Preserved) {
     }
 }
 
+function Restore-FinderPath([string]$Finder, [string]$ExpectedHash, $Guards, $Staged) {
+    # 访达使用 GetModuleFileNameW 核对关联命令。全部文件暂存成功后，仅访达需要恢复原名运行。
+    if (!$Staged.ContainsKey($Finder)) { throw "访达文件已改变，请检查 $Finder 后重试。" }
+    [IO.File]::Move($Staged[$Finder], $Finder)
+    $Staged.Remove($Finder)
+    $Guards[$Finder].Dispose()
+    Protect-PackageFiles @($Finder) $Guards
+    if ((Get-FileSha256 $Finder) -cne $ExpectedHash) { throw "访达文件已经改变，已保留在 $Finder。" }
+}
+
 $installMutex = $null
 $installMutexAcquired = $false
 $failure = $null
@@ -303,12 +313,15 @@ try {
 
     Assert-FinderClosed $finder
     Protect-PackageFiles $filesToDelete $guards
-    if ($verifiedHashes.ContainsKey($finder)) {
-        if ((Get-FileSha256 $finder) -cne $verifiedHashes[$finder]) { throw "访达文件已经改变，已保留在 $finder。" }
-        $restore = Start-Process -FilePath $finder -ArgumentList '--restore-default' -WindowStyle Hidden -Wait -PassThru
-        if ($restore.ExitCode) { throw "无法还原访达的文件夹关联（$($restore.ExitCode)）。" }
-    }
     Stage-PackageFiles $filesToDelete $verifiedHashes $guards $staged $preserved
+    if ($verifiedHashes.ContainsKey($finder)) {
+        Restore-FinderPath $finder $verifiedHashes[$finder] $guards $staged
+        $restore = Start-Process -FilePath $finder -ArgumentList '--restore-default' -WindowStyle Hidden -Wait -PassThru
+        try {
+            if ($restore.ExitCode) { throw "无法还原访达的文件夹关联（$($restore.ExitCode)）。" }
+        } finally { $restore.Dispose() }
+        Stage-PackageFiles @($finder) $verifiedHashes $guards $staged $preserved
+    }
     $shell = New-Object -ComObject WScript.Shell
     $programs = [Environment]::GetFolderPath('Programs')
     foreach ($name in @('Atrium Plus.lnk', 'Atrium.lnk', 'Atrium.Core.lnk')) {
