@@ -330,6 +330,7 @@ void DuplicationCapture::SetPaused(bool paused)
     ResetEvent(resume_);
     paused_ = true;
     std::lock_guard g(mu_);
+    requireFullFrame_ = true;
     if (ready_) {
         texture_ = nullptr;
         held_ = nullptr;
@@ -374,6 +375,7 @@ void DuplicationCapture::Pump()
                 dup_->ReleaseFrame();
                 continue;
             }
+            metadataBytes_ = std::exchange(requireFullFrame_, false) ? 0 : info.TotalMetadataBufferSize;
             held_ = res;
             ready_ = true;
         }
@@ -395,12 +397,51 @@ ID3D11Texture2D* DuplicationCapture::Acquire()
         return nullptr;
     texture_ = held_.try_as<ID3D11Texture2D>();
     if (!texture_) {
+        requireFullFrame_ = true;
         held_ = nullptr;
         ready_ = false;
         dup_->ReleaseFrame();
         SetEvent(released_);
     }
     return texture_.get();
+}
+
+bool DuplicationCapture::Unchanged(const RECT& area)
+{
+    // Pump 在 Release 之前不会再取得画面。移动区域和重绘区域必须完整，才可以复用上次的像素。
+    constexpr UINT kMaxBytes = 4 * 1024 * 1024;
+    if (!texture_ || !metadataBytes_ || metadataBytes_ > kMaxBytes || IsRectEmpty(&area))
+        return false;
+    if (moves_.size() * sizeof(DXGI_OUTDUPL_MOVE_RECT) < metadataBytes_)
+        moves_.resize(metadataBytes_ / sizeof(DXGI_OUTDUPL_MOVE_RECT) + 1);
+    UINT moveBytes = 0;
+    if (FAILED(dup_->GetFrameMoveRects(metadataBytes_, moves_.data(), &moveBytes)) || moveBytes > metadataBytes_ ||
+        moveBytes % sizeof(DXGI_OUTDUPL_MOVE_RECT) != 0)
+        return false;
+    RECT overlap{};
+    for (size_t i = 0; i < moveBytes / sizeof(DXGI_OUTDUPL_MOVE_RECT); ++i) {
+        const auto& move = moves_[i];
+        RECT from = move.DestinationRect;
+        if (IsRectEmpty(&from) || IntersectRect(&overlap, &area, &from))
+            return false;
+        OffsetRect(&from, move.SourcePoint.x - from.left, move.SourcePoint.y - from.top);
+        if (IntersectRect(&overlap, &area, &from))
+            return false;
+    }
+    const UINT remaining = metadataBytes_ - moveBytes;
+    if (remaining == 0)
+        return true;
+    if (remaining % sizeof(RECT) != 0)
+        return false;
+    if (dirty_.size() * sizeof(RECT) < remaining)
+        dirty_.resize(remaining / sizeof(RECT));
+    UINT dirtyBytes = 0;
+    if (FAILED(dup_->GetFrameDirtyRects(remaining, dirty_.data(), &dirtyBytes)) || dirtyBytes != remaining)
+        return false;
+    for (size_t i = 0; i < dirtyBytes / sizeof(RECT); ++i)
+        if (IsRectEmpty(&dirty_[i]) || IntersectRect(&overlap, &area, &dirty_[i]))
+            return false;
+    return true;
 }
 
 void DuplicationCapture::Release()

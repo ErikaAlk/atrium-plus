@@ -300,6 +300,8 @@ PanelGlassHost::StepResult PanelGlassHost::AcquirePanelCaptures()
                 winrt::check_hresult(gpu_.device->CreateTexture2D(&desc, nullptr, extra.texture.put()));
             }
             gpu_.context->CopyResource(extra.texture.get(), frame);
+            // 交回副屏画面前提交复制命令，防止下一次捕获等待尚未提交的命令并占用设备。
+            gpu_.context->Flush();
         }
         extra.source->Release();
     }

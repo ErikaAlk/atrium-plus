@@ -27,6 +27,7 @@ constexpr DWORD kStaleMs = 2000; // present at least this often (echo filter cap
 
 struct RenderMinuteStats {
     unsigned frames = 0;
+    unsigned outside = 0;
     unsigned presents = 0;
     unsigned skipped = 0;
     unsigned glassDraws = 0;
@@ -108,18 +109,19 @@ void FreezeBackdrop(const Gpu& gpu, winrt::com_ptr<ID3D11Texture2D>& frozen, win
 
 void LogRenderMinuteStats(RenderMinuteStats& stats, unsigned keepFrameCopies)
 {
-    auto pct = [](std::vector<double>& v, double q) {
-        std::ranges::sort(v);
-        return v.empty() ? 0.0 : v[std::min(v.size() - 1, size_t(q * double(v.size())))];
-    };
+    std::ranges::sort(stats.workMs);
+    std::ranges::sort(stats.presentMs);
+    std::ranges::sort(stats.panelsMs);
+    auto pct = [](const std::vector<double>& v, double q) { return v.empty() ? 0.0 : v[std::min(v.size() - 1, size_t(q * double(v.size())))]; };
     const double w50 = pct(stats.workMs, 0.5), w95 = pct(stats.workMs, 0.95), p95 = pct(stats.presentMs, 0.95), pan95 = pct(stats.panelsMs, 0.95);
     PROCESS_MEMORY_COUNTERS_EX mem{sizeof(mem)};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem), sizeof(mem));
     Log(L"render: last minute %u frames, %u presents, %u echoes skipped; work p50 %.2f ms, p95 %.2f ms, max %.2f ms; "
-        L"presenting p95 %.2f ms; popups and widgets p95 %.2f ms, max %.2f ms; private %zu MB; glass %u, snap %u, keepFrame %u",
+        L"presenting p95 %.2f ms; popups and widgets p95 %.2f ms, max %.2f ms; private %zu MB; glass %u, snap %u, keepFrame %u, outside %u",
         stats.frames, stats.presents, stats.skipped, w50, w95, stats.workMs.empty() ? 0.0 : stats.workMs.back(), p95, pan95,
-        stats.panelsMs.empty() ? 0.0 : stats.panelsMs.back(), size_t(mem.PrivateUsage >> 20), stats.glassDraws, stats.snapCopies, keepFrameCopies);
-    stats.frames = stats.presents = stats.skipped = stats.glassDraws = stats.snapCopies = 0;
+        stats.panelsMs.empty() ? 0.0 : stats.panelsMs.back(), size_t(mem.PrivateUsage >> 20), stats.glassDraws, stats.snapCopies, keepFrameCopies,
+        stats.outside);
+    stats.frames = stats.outside = stats.presents = stats.skipped = stats.glassDraws = stats.snapCopies = 0;
     stats.workMs.clear();
     stats.presentMs.clear();
     stats.panelsMs.clear();
@@ -318,6 +320,7 @@ struct BarRender {
         // slot keeps the idle loop waking every 3 ms until the bar is revealed.
         renderer.Poll();
         drawnGeneration = 0; // its ink and glass are measured again when revealed
+        followsCapture = false;
         missedFrame |= frame != nullptr;
         winrt::com_ptr<ID3D11Texture2D> hidden;
         hidden.copy_from(frame);
@@ -373,6 +376,28 @@ struct BarRender {
     }
 
     bool ClockVisible() const { return snap.scene.clock.right > snap.scene.clock.left; }
+
+    void UpdateBarBackdrop(GlassRenderer& renderer, BackdropSource& capture, ID3D11Texture2D* source, bool live, bool force)
+    {
+        if (!source)
+            return;
+        // 仅对位置相同、连续收到的原始桌面画面使用 DXGI 的变化范围。玻璃还会读取四周的像素。
+        const bool continuous = std::exchange(followsCapture, live) && live;
+        if (continuous && !force && renderer.HasBackdrop() && drawnGeneration == snap.generation) {
+            RECT padded = snap.window, clipped{};
+            InflateRect(&padded, GlassRenderer::kPad, GlassRenderer::kPad);
+            if (IntersectRect(&clipped, &padded, &snap.monitor)) {
+                OffsetRect(&clipped, -snap.monitor.left, -snap.monitor.top);
+                if (capture.Unchanged(clipped)) {
+                    ++stats.outside;
+                    return;
+                }
+            }
+        }
+        renderer.UpdateBackdrop(source, snap.window.left - snap.monitor.left, snap.window.top - snap.monitor.top);
+        backdropAt = snap.window;
+        missedFrame = false;
+    }
 
     void UpdateClock()
     {
@@ -516,11 +541,7 @@ struct BarRender {
         winrt::com_ptr<ID3D11Texture2D> source = AcquireBarBackdrop(gpu, renderer, capture, panelHost, frame);
         const bool hadBackdrop = source != nullptr;
         const bool forceGlass = !renderer.HasPresented() || drawnGeneration == 0 || missedFrame || !EqualRect(&backdropAt, &snap.window);
-        if (source) {
-            renderer.UpdateBackdrop(source.get(), snap.window.left - snap.monitor.left, snap.window.top - snap.monitor.top);
-            backdropAt = snap.window;
-            missedFrame = false;
-        }
+        UpdateBarBackdrop(renderer, capture, source.get(), !freeze && frame == source.get(), forceGlass);
         if (!freeze)
             panelHost.KeepFrame(frame, panelHost.HasScreenPanelOnCaptureMonitor(snap.panels));
         const double p0 = ElapsedMs(t0);
@@ -607,6 +628,7 @@ struct BarRender {
     double slowFrameLoggedMs = -1e9;
     RECT backdropAt{};
     bool missedFrame = false;
+    bool followsCapture = false;
     bool panelsMoving = false, barOwed = false, paused = false;
     bool wasGlass = false, wasBody = false, wasMusic = false;
     bool owedBody = false, owedMusic = false, pendingBackdropDirty = false;

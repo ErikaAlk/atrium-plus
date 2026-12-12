@@ -20,6 +20,8 @@ add_test(NAME capture_policy COMMAND capture_policy_tests)
 # 需要登录中的 Windows 桌面，手动运行真实窗口捕获和资源释放检查。
 add_executable(window_snapshot_probe window_snapshot_probe.cpp)
 target_link_libraries(window_snapshot_probe PRIVATE atrium_core_lib)
+add_executable(desktop_damage_probe desktop_damage_probe.cpp)
+target_link_libraries(desktop_damage_probe PRIVATE atrium_core_lib)
 
 add_executable(window_picture_tests window_picture.cpp)
 target_link_libraries(window_picture_tests PRIVATE atrium_core_lib)

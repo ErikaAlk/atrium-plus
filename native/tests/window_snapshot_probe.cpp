@@ -64,7 +64,7 @@ bool Run(HWND hwnd)
     if (!GetProcessHandleCount(GetCurrentProcess(), &after))
         return false;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
-    std::cout << count << " captures in " << elapsed.count() << " ms, handles " << before << " -> " << after << '\n';
+    std::cout << "采集 " << count << " 次，耗时 " << elapsed.count() << " 毫秒，句柄数量 " << before << " → " << after << '\n';
     // 允许系统线程池调整规模，但不能每次截图都留下一个新的捕获线程。
     return after < before + count;
 }

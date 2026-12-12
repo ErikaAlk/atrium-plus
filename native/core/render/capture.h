@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace atrium {
 
@@ -30,6 +31,8 @@ public:
     virtual ~BackdropSource() = default;
     // The newest frame since the last call, or null; valid until Release().
     virtual ID3D11Texture2D* Acquire() = 0;
+    // 连续取得两张画面时，只有系统能确认指定区域未更新才返回 true。坐标相对于显示器。
+    virtual bool Unchanged(const RECT&) { return false; }
     virtual void Release() = 0;
     // The source stopped (the display mode changed, the secure desktop came): make a new one.
     virtual bool Lost() const { return false; }
@@ -91,6 +94,7 @@ public:
     DuplicationCapture& operator=(const DuplicationCapture&) = delete;
 
     ID3D11Texture2D* Acquire() override;
+    bool Unchanged(const RECT& area) override;
     void Release() override;
     bool Lost() const override { return lost_; }
     bool KeepsOwnWindowsOut() const override { return true; }
@@ -105,6 +109,10 @@ private:
     winrt::com_ptr<IDXGIOutputDuplication> dup_;
     winrt::com_ptr<IDXGIResource> held_;     // the acquired frame (ready_ set)
     winrt::com_ptr<ID3D11Texture2D> texture_; // the same, while the render thread reads it
+    UINT metadataBytes_ = 0;
+    bool requireFullFrame_ = true;
+    std::vector<DXGI_OUTDUPL_MOVE_RECT> moves_;
+    std::vector<RECT> dirty_;
     HANDLE frameEvent_ = nullptr;
     HANDLE released_ = nullptr; // the render thread copied and released the frame
     HANDLE stop_ = nullptr;
