@@ -154,8 +154,11 @@ public sealed partial class MainWindow
         string command = enable ? "--set-default" : verifyOnly ? "--check-restore-default" : "--restore-default";
         using var process = Process.Start(new ProcessStartInfo(FinderPath, command) { UseShellExecute = false })!;
         await process.WaitForExitAsync();
-        if (process.ExitCode == 0) return true;
-        ShowMessage(InfoBarSeverity.Error, Loc.T("Could not change folder associations"), new System.ComponentModel.Win32Exception(process.ExitCode).Message);
+        if (process.ExitCode == 0 && (verifyOnly || (OwnsFinderVerb("Directory") == enable && OwnsFinderVerb("Drive") == enable))) return true;
+        string reason = process.ExitCode == 0
+            ? Loc.T("Folder associations changed. Check the current default and try again.")
+            : new System.ComponentModel.Win32Exception(process.ExitCode).Message;
+        ShowMessage(InfoBarSeverity.Error, Loc.T("Could not change folder associations"), reason);
         return false;
     }
     private async void OnFinderDefault(object sender, RoutedEventArgs e) { await RunFinderAssociationAsync(true); RefreshFinder(); }

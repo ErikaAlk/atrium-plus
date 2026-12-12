@@ -26,6 +26,7 @@
   "Only some folder associations use Finder.": "部分文件夹关联已更改，可重新设置或还原。",
   "Folders and drives use the current Windows default.": "普通文件夹和磁盘沿用 Windows 当前的默认程序。",
   "Could not change folder associations": "文件夹关联修改失败",
+  "Folder associations changed. Check the current default and try again.": "文件夹关联已变化，请检查当前默认打开方式后重试。",
   "Quit Atrium Plus": "退出 Atrium Plus",
   "Open": "打开",
   "Open New Window": "打开新窗口",
