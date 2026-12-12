@@ -32,11 +32,6 @@ public sealed partial class MainWindow
         new("Terminal", Color.FromArgb(255, 0x2C, 0x2C, 0x2E), true),
     ];
 
-    // Preview DIP: the desktop's boxes (172 x 112, 22 from the edge, turned 22 degrees) at about 0.6.
-    private const double StageBoxW = 100, StageBoxH = 64, StageSlotGap = 26, StageEdge = 16, StageMargin = 16;
-    private const double StageTilt = 22, StageHoverTilt = 7;
-    private const double StageBarH = 34, StageBarRoom = 56, StageWinGap = 30;
-
     private List<int> _stageFront = [0];
     private readonly List<List<int>> _stageStrip = [[1, 2], [3], [4]];
     private readonly Dictionary<string, Grid> _stageCards = [];
@@ -55,7 +50,6 @@ public sealed partial class MainWindow
     private int _stageHideId;
 
     private static string StageKey(List<int> set) => string.Join(",", set);
-    private double StageSide => CurrentSettings.StageOnRight ? -1 : 1; // +1: the strip on the left
 
     private void OnStagePreviewSizeChanged(object sender, SizeChangedEventArgs e)
     {
@@ -209,29 +203,6 @@ public sealed partial class MainWindow
             if (animate) StageAppear(_stageCenter, 0.98f);
         }
         StageRenderGlass(w, h);
-    }
-
-    private static GlassTile StageBarTile(double width, double height)
-    {
-        double w = Math.Min(width * 0.52, 480);
-        return new GlassTile((width - w) / 2, height - 10 - StageBarH, w, StageBarH, StageBarH / 2);
-    }
-
-    private Rect StageBox(int i, int n, double w, double h)
-    {
-        double slot = StageBoxH + StageSlotGap, used = n * slot - StageSlotGap;
-        double top = Math.Max(16, (h - StageBarRoom - used) / 2);
-        double x = CurrentSettings.StageOnRight ? w - StageEdge - StageBoxW : StageEdge;
-        return new Rect(x, top + i * slot, StageBoxW, StageBoxH);
-    }
-
-    // The room of the app in front: beside the strip, above the bar.
-    private Rect StageRoom(double w, double h)
-    {
-        double strip = StageEdge + StageBoxW + StageWinGap;
-        double left = CurrentSettings.StageOnRight ? StageWinGap : strip;
-        double right = CurrentSettings.StageOnRight ? w - strip : w - StageWinGap;
-        return new Rect(left, 22, Math.Max(40, right - left), Math.Max(40, h - StageBarRoom - 22 - 12));
     }
 
     // ---- The bar's glass (the strip has none) ----
@@ -860,16 +831,6 @@ public sealed partial class MainWindow
                     return lines;
                 }
         }
-    }
-
-    // The front window of the set in front, preview DIP.
-    private Rect StageFront(int count, double w, double h)
-    {
-        var room = StageRoom(w, h);
-        double step = 18, n = Math.Min(count, 3);
-        double fw = Math.Min(room.Width - step * (n - 1), (room.Height - step * (n - 1)) * 1.6), fh = fw / 1.6;
-        double x0 = (room.Width - fw - step * (n - 1)) / 2, y0 = (room.Height - fh - step * (n - 1)) / 2;
-        return new Rect(room.X + x0 + step * (n - 1), room.Y + y0 + step * (n - 1), fw, fh);
     }
 
     // The set in front: its windows in the room beside the strip, the most recent in front.

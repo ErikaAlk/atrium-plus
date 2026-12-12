@@ -71,7 +71,8 @@ public sealed partial class MainWindow
         using var output = new CanvasRenderTarget(device, FinderWidth, FinderHeight, 96);
         using var frost = new GaussianBlurEffect { Source = source, BlurAmount = (float)settings.Blur * 32 * FinderScale, BorderMode = EffectBorderMode.Hard };
         float radius = (float)settings.CornerRadius * FinderScale;
-        using var window = CanvasGeometry.CreateRoundedRectangle(device, FinderMargin, FinderMargin, FinderWidth - 2 * FinderMargin, FinderHeight - 2 * FinderMargin, radius, radius);
+        using var window = CanvasGeometry.CreateRoundedRectangle(device, FinderMargin, FinderMargin,
+            FinderWidth - 2 * FinderMargin, FinderHeight - 2 * FinderMargin, radius, radius);
         var tint = TintColor(settings.Tint);
         tint.A = (byte)Math.Round(255 * (1 - settings.Transparency));
         // Golden Gate 的深色文件区覆盖 80% 底色，侧栏底色随原生前景一起绘制。
@@ -128,7 +129,8 @@ public sealed partial class MainWindow
         OpenFinderButton.IsEnabled = enabled;
         DefaultFinderButton.IsEnabled = enabled && !(folders && drives);
         RestoreFinderButton.IsEnabled = installed && (folders || drives);
-        FinderState.Text = Loc.T(!installed ? "Finder is missing from the installation folder." : CurrentSettings.Finder != _session.Saved.Finder ? "Save to apply the Finder setting." :
+        FinderState.Text = Loc.T(!installed ? "Finder is missing from the installation folder." :
+            CurrentSettings.Finder != _session.Saved.Finder ? "Save to apply the Finder setting." :
             folders && drives ? "Folders and drives open in Atrium Plus Finder." :
             folders || drives ? "Only some folder associations use Finder." : "Folders and drives use the current Windows default.");
     }

@@ -10,6 +10,13 @@
          the page's main choices) scrolling on its own; the inspector (the page's other parameters) on the right,
          scrolling on its own. A narrow window folds the inspector under the workspace (OnContentSizeChanged). -->
     <Grid x:Name="RootGrid">
+        <Grid.Resources>
+            <ResourceDictionary>
+                <ResourceDictionary.MergedDictionaries>
+                    <local:SettingsListTemplates />
+                </ResourceDictionary.MergedDictionaries>
+            </ResourceDictionary>
+        </Grid.Resources>
         <Grid.RowDefinitions><RowDefinition Height="56" /><RowDefinition Height="*" /></Grid.RowDefinitions>
         <Grid.ColumnDefinitions><ColumnDefinition Width="232" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
 
@@ -112,7 +119,8 @@
                                 <Border CornerRadius="28" BorderThickness="1" BorderBrush="#1F000000" IsHitTestVisible="False" />
                             </Grid>
                         </Border>
-                        <Border x:Name="FinderFrame" CornerRadius="28" local:ContinuousCorners.ClipChildren="True" Visibility="Collapsed" HorizontalAlignment="Center">
+                        <Border x:Name="FinderFrame" CornerRadius="28" local:ContinuousCorners.ClipChildren="True"
+                                Visibility="Collapsed" HorizontalAlignment="Center">
                             <Grid>
                                 <Viewbox Stretch="Uniform" MaxHeight="580">
                                     <Grid Width="1440" Height="830">
@@ -239,53 +247,8 @@
                             <Grid>
                                 <ListView x:Name="PinsList" SelectionMode="None" CanReorderItems="True" CanDragItems="True" AllowDrop="True"
                                           ItemContainerStyle="{StaticResource PinItemStyle}" DragItemsCompleted="OnPinsDragCompleted"
-                                          AutomationProperties.Name="Pinned apps" Padding="0,4,0,4">
-                                    <ListView.ItemsPanel>
-                                        <ItemsPanelTemplate><StackPanel /></ItemsPanelTemplate>
-                                    </ListView.ItemsPanel>
-                                    <ListView.ItemTemplate>
-                                        <DataTemplate x:DataType="local:PinVm">
-                                            <Grid Padding="14,8,10,8" ColumnSpacing="14" MinHeight="60" Background="Transparent" Loaded="OnLocalizeTemplate">
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="Auto" />
-                                                    <ColumnDefinition Width="Auto" />
-                                                    <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="Auto" />
-                                                </Grid.ColumnDefinitions>
-                                                <FontIcon Glyph="&#xE76F;" FontSize="14" VerticalAlignment="Center"
-                                                          Foreground="{ThemeResource InkTertiaryBrush}" />
-                                                <Grid Grid.Column="1" Width="40" Height="40" VerticalAlignment="Center">
-                                                    <FontIcon Glyph="&#xECAA;" FontSize="20" Visibility="{x:Bind FallbackVisibility, Mode=OneWay}"
-                                                              Foreground="{ThemeResource InkSecondaryBrush}" />
-                                                    <Image Source="{x:Bind Icon, Mode=OneWay}" Width="36" Height="36" />
-                                                </Grid>
-                                                <TextBlock Grid.Column="2" VerticalAlignment="Center" Text="{x:Bind Title}"
-                                                           Style="{StaticResource RowTitleStyle}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
-                                                <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
-                                                    <ComboBox SelectedIndex="{x:Bind LaunchMode, Mode=TwoWay}" Width="146" Margin="0,0,8,0"
-                                                              AutomationProperties.Name="{x:Bind LaunchName}">
-                                                        <ComboBoxItem Content="Open existing window" Margin="0,0,0,4" />
-                                                        <ComboBoxItem Content="Allow multiple windows" />
-                                                    </ComboBox>
-                                                    <Button Style="{StaticResource IconButtonStyle}" Click="{x:Bind MoveUp}"
-                                                            IsEnabled="{x:Bind CanUp, Mode=OneWay}" AutomationProperties.Name="{x:Bind UpName}"
-                                                            ToolTipService.ToolTip="Move up">
-                                                        <FontIcon Glyph="&#xE70E;" FontSize="13" />
-                                                    </Button>
-                                                    <Button Style="{StaticResource IconButtonStyle}" Click="{x:Bind MoveDown}"
-                                                            IsEnabled="{x:Bind CanDown, Mode=OneWay}" AutomationProperties.Name="{x:Bind DownName}"
-                                                            ToolTipService.ToolTip="Move down">
-                                                        <FontIcon Glyph="&#xE70D;" FontSize="13" />
-                                                    </Button>
-                                                    <Button Style="{StaticResource IconButtonStyle}" Click="{x:Bind Remove}"
-                                                            AutomationProperties.Name="{x:Bind RemoveName}" ToolTipService.ToolTip="Remove">
-                                                        <FontIcon Glyph="&#xE711;" FontSize="12" />
-                                                    </Button>
-                                                </StackPanel>
-                                            </Grid>
-                                        </DataTemplate>
-                                    </ListView.ItemTemplate>
-                                </ListView>
+                                          AutomationProperties.Name="Pinned apps" Padding="0,4,0,4"
+                                          ItemsPanel="{StaticResource SettingsListPanel}" ItemTemplate="{StaticResource PinTemplate}" />
                                 <StackPanel x:Name="PinsEmpty" Visibility="Collapsed" Padding="24,36,24,36" Spacing="6" HorizontalAlignment="Center">
                                     <TextBlock Text="Nothing is pinned yet" Style="{StaticResource TitleStyle}" HorizontalAlignment="Center" />
                                     <TextBlock Text="Choose a program with Add app…, or import the apps pinned to the Windows taskbar."
@@ -358,35 +321,8 @@
                             <TextBlock x:Name="SourcesLimit" Style="{StaticResource FootnoteStyle}" Margin="4,0,0,10" />
                             <Border Style="{StaticResource GroupStyle}">
                                 <ListView x:Name="SourcesList" SelectionMode="None" IsItemClickEnabled="False"
-                                          ItemContainerStyle="{StaticResource PinItemStyle}" AutomationProperties.Name="Sources" Padding="0,4,0,4">
-                                    <ListView.ItemsPanel>
-                                        <ItemsPanelTemplate><StackPanel /></ItemsPanelTemplate>
-                                    </ListView.ItemsPanel>
-                                    <ListView.ItemTemplate>
-                                        <DataTemplate x:DataType="local:SourceVm">
-                                            <Grid Padding="14,8,14,8" ColumnSpacing="14" MinHeight="60" Background="Transparent"
-                                                  ToolTipService.ToolTip="{x:Bind Note}">
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
-                                                </Grid.ColumnDefinitions>
-                                                <Grid Width="40" Height="40" VerticalAlignment="Center">
-                                                    <FontIcon Glyph="{x:Bind Glyph}" FontSize="20" Visibility="{x:Bind FallbackVisibility, Mode=OneWay}"
-                                                              Foreground="{ThemeResource InkSecondaryBrush}" />
-                                                    <Image Source="{x:Bind Icon, Mode=OneWay}" Width="36" Height="36" />
-                                                </Grid>
-                                                <TextBlock Grid.Column="1" VerticalAlignment="Center" Text="{x:Bind Title, Mode=OneWay}"
-                                                           Style="{StaticResource RowTitleStyle}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
-                                                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="16" VerticalAlignment="Center">
-                                                    <CheckBox Content="{x:Bind OptionTitle}" IsChecked="{x:Bind OptionOn, Mode=TwoWay}"
-                                                              IsEnabled="{x:Bind IsOn, Mode=OneWay}" Visibility="{x:Bind OptionVisibility}"
-                                                              ToolTipService.ToolTip="{x:Bind OptionNote}" MinWidth="0" />
-                                                    <ToggleSwitch Style="{StaticResource SwitchStyle}" IsOn="{x:Bind IsOn, Mode=TwoWay}"
-                                                                  AutomationProperties.Name="{x:Bind Title, Mode=OneWay}" />
-                                                </StackPanel>
-                                            </Grid>
-                                        </DataTemplate>
-                                    </ListView.ItemTemplate>
-                                </ListView>
+                                          ItemContainerStyle="{StaticResource PinItemStyle}" AutomationProperties.Name="Sources" Padding="0,4,0,4"
+                                          ItemsPanel="{StaticResource SettingsListPanel}" ItemTemplate="{StaticResource SourceTemplate}" />
                             </Border>
                         </StackPanel>
                     </StackPanel>
@@ -507,35 +443,8 @@
                             <Border Style="{StaticResource GroupStyle}">
                                 <Grid>
                                     <ListView x:Name="ExcludedList" SelectionMode="None" ItemContainerStyle="{StaticResource PinItemStyle}"
-                                              AutomationProperties.Name="Excluded from Stage Manager" Padding="0,4,0,4">
-                                        <ListView.ItemsPanel>
-                                            <ItemsPanelTemplate><StackPanel /></ItemsPanelTemplate>
-                                        </ListView.ItemsPanel>
-                                        <ListView.ItemTemplate>
-                                            <DataTemplate x:DataType="local:ExcludedVm">
-                                                <Grid Padding="14,8,10,8" ColumnSpacing="14" MinHeight="60" Background="Transparent"
-                                                      Loaded="OnLocalizeTemplate">
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="Auto" />
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="Auto" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <Grid Width="40" Height="40" VerticalAlignment="Center">
-                                                        <FontIcon Glyph="{x:Bind Glyph}" FontSize="20" Visibility="{x:Bind FallbackVisibility, Mode=OneWay}"
-                                                                  Foreground="{ThemeResource InkSecondaryBrush}" />
-                                                        <Image Source="{x:Bind Icon, Mode=OneWay}" Width="36" Height="36" />
-                                                    </Grid>
-                                                    <TextBlock Grid.Column="1" VerticalAlignment="Center" Text="{x:Bind Title, Mode=OneWay}"
-                                                               Style="{StaticResource RowTitleStyle}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
-                                                    <Button Grid.Column="2" Style="{StaticResource IconButtonStyle}" Click="{x:Bind Remove}"
-                                                            VerticalAlignment="Center" AutomationProperties.Name="{x:Bind RemoveName}"
-                                                            ToolTipService.ToolTip="Remove">
-                                                        <FontIcon Glyph="&#xE711;" FontSize="12" />
-                                                    </Button>
-                                                </Grid>
-                                            </DataTemplate>
-                                        </ListView.ItemTemplate>
-                                    </ListView>
+                                              AutomationProperties.Name="Excluded from Stage Manager" Padding="0,4,0,4"
+                                              ItemsPanel="{StaticResource SettingsListPanel}" ItemTemplate="{StaticResource ExcludedTemplate}" />
                                     <StackPanel x:Name="ExcludedEmpty" Visibility="Collapsed" Padding="24,36,24,36" Spacing="6" HorizontalAlignment="Center">
                                         <TextBlock Text="Stage Manager takes in every app" Style="{StaticResource TitleStyle}" HorizontalAlignment="Center" />
                                     </StackPanel>
@@ -569,18 +478,7 @@
                                 <Button Content="Windows display settings" Click="OnSystemDisplays" />
                             </StackPanel>
                         </Grid>
-                        <ItemsControl x:Name="ConnectedDisplayList">
-                            <ItemsControl.ItemTemplate>
-                                <DataTemplate>
-                                    <Border Style="{StaticResource TileStyle}" Margin="0,0,0,10">
-                                        <StackPanel Spacing="6">
-                                            <TextBlock Text="{Binding Name}" Style="{StaticResource RowTitleStyle}" />
-                                            <TextBlock Text="{Binding Details}" Style="{StaticResource RowNoteStyle}" />
-                                        </StackPanel>
-                                    </Border>
-                                </DataTemplate>
-                            </ItemsControl.ItemTemplate>
-                        </ItemsControl>
+                        <ItemsControl x:Name="ConnectedDisplayList" ItemTemplate="{StaticResource ConnectedDisplayTemplate}" />
                         <Border Style="{StaticResource TileStyle}">
                             <StackPanel Spacing="16">
                                 <TextBlock Text="Taskbar display mode" Style="{StaticResource SectionStyle}" />
@@ -799,7 +697,8 @@
                         <StackPanel x:Name="SideDock" Style="{StaticResource InspectorPageStyle}" Visibility="Collapsed">
                             <StackPanel>
                                 <TextBlock Text="Modules" Style="{StaticResource SectionStyle}" />
-                                <local:ToggleTile x:Name="BarSwitch" Title="Atrium Plus taskbar" SwitchName="Atrium Plus taskbar" Toggled="OnBarToggled" Flat="True"
+                                <local:ToggleTile x:Name="BarSwitch" Title="Atrium Plus taskbar" SwitchName="Atrium Plus taskbar"
+                                                  Toggled="OnBarToggled" Flat="True"
                                                   Note="Turned off, Windows' own taskbar and notification banners come back; widgets and Stage Manager are not affected." />
                             </StackPanel>
                             <StackPanel x:Name="DockContent">

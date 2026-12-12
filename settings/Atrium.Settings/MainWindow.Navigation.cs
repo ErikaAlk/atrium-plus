@@ -163,10 +163,4 @@ public sealed partial class MainWindow
             if (!string.IsNullOrEmpty(name)) AutomationProperties.SetName(item, Loc.T(name));
         }
     }
-
-    // A template's elements are created after the window: localize each one as it loads.
-    private void OnLocalizeTemplate(object sender, RoutedEventArgs e)
-    {
-        if (sender is DependencyObject root) Loc.Localize(root);
-    }
 }

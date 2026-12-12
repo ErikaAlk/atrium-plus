@@ -479,7 +479,8 @@ public sealed partial class MainWindow
             _postedKey = key;
             _postedTiles = tiles;
             _postedLow = moving;
-            _worker.Post(new GlassJob(++_posted, W, H, r, moving, S, Photo.Capture(), key.Generation, M.CurrentSettings.Clone(), [key.Bar, .. tiles], (Bar, state)));
+            _worker.Post(new GlassJob(++_posted, W, H, r, moving, S, Photo.Capture(), key.Generation,
+                M.CurrentSettings.Clone(), [key.Bar, .. tiles], (Bar, state)));
         }
 
         private void Render(GlassJob j)
