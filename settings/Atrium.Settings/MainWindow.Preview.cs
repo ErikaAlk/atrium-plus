@@ -593,17 +593,8 @@ public sealed partial class MainWindow
         RefreshGallery();
         if (_widgetWatcher == null && Directory.Exists(Path.GetDirectoryName(WidgetsPath)))
         {
-            // The core rewrites the file when a widget is moved, resized, added or removed.
-            _widgetWatcher = new FileSystemWatcher(Path.GetDirectoryName(WidgetsPath)!, "widgets.json")
-            {
-                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
-            };
-            void OnChanged(object _1, FileSystemEventArgs _2) => DispatcherQueue.TryEnqueue(ReloadWidgetLayout);
-            _widgetWatcher.Changed += OnChanged;
-            _widgetWatcher.Created += OnChanged;
-            _widgetWatcher.Deleted += OnChanged;
-            _widgetWatcher.Renamed += OnChanged;
-            _widgetWatcher.EnableRaisingEvents = true;
+            _widgetWatcher = WidgetPreviewLayout.Watch(WidgetsPath, () => DispatcherQueue.TryEnqueue(ReloadWidgetLayout));
+            _widgetLayout = null;
         }
         if (_widgetLayout == null)
         {

@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Atrium.Settings;
 
@@ -15,55 +17,93 @@ internal sealed record WidgetPreviewLayout(WidgetCell[] Cells, bool Available = 
         new("clock", "medium", 0, 2, []),
     ]);
 
-    internal static WidgetPreviewLayout Read(string path)
+    private const string DraftSuffix = ".pending";
+    private static readonly UTF8Encoding Utf8 = new(true, true);
+    private static readonly JsonSerializerOptions LayoutJson = new()
     {
-        JsonElement root;
-        try { root = JsonElement.Parse(SettingsPersistence.ReadUtf8(path)); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or System.Text.DecoderFallbackException)
-        {
-            if (error is FileNotFoundException) return Initial;
-            return Unavailable;
-        }
-        return Parse(root);
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        RespectNullableAnnotations = true,
+        RespectRequiredConstructorParameters = true,
+    };
+
+    private sealed record Draft(string Format, string Original, string Layout);
+    private sealed record Document(Entry[] Widgets);
+    private sealed record Reminder(string Text, bool Done = false);
+    private sealed record Entry(string Kind, string Size = "small", double Col = 0, double Row = 0)
+    {
+        public string[] Cities { get; init; } = [];
+        public JsonElement Text { get; init; }
+        public JsonElement Folder { get; init; }
+        public JsonElement Items { get; init; }
     }
 
-    private static WidgetPreviewLayout Parse(JsonElement root)
+    internal static FileSystemWatcher Watch(string path, Action reload)
     {
-        if (root.ValueKind != JsonValueKind.Object || root.GetPropertyCount() != 1 ||
-            !root.TryGetProperty("widgets", out var list) || list.ValueKind != JsonValueKind.Array)
+        string name = Path.GetFileName(path);
+        var watcher = new FileSystemWatcher(Path.GetDirectoryName(path)!)
         {
+            Filters = { name, name + DraftSuffix },
+            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
+        };
+        void Changed(object sender, FileSystemEventArgs args) => reload();
+        watcher.Changed += Changed;
+        watcher.Created += Changed;
+        watcher.Deleted += Changed;
+        watcher.Renamed += Changed;
+        watcher.EnableRaisingEvents = true;
+        return watcher;
+    }
+
+    internal static WidgetPreviewLayout Read(string path)
+    {
+        var saved = ReadFile(path, out string original) ?? Initial;
+        if (!saved.Available) return Unavailable;
+        return ReadFile(path + DraftSuffix, out _, original) ?? saved;
+    }
+
+    // 只有文件不存在时返回 null。原文件不存在时，核心用空字符串标记草稿的起点。
+    private static WidgetPreviewLayout? ReadFile(string path, out string text, string? original = null)
+    {
+        text = "";
+        try
+        {
+            if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) return Unavailable;
+            // 允许核心在读取期间替换布局或移除已提交的草稿。
+            using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, Utf8, detectEncodingFromByteOrderMarks: false);
+            text = reader.ReadToEnd();
+            if (original == null) return Parse(text);
+
+            var draft = JsonSerializer.Deserialize<Draft>(text, LayoutJson);
+            if (draft is not { Format: "Atrium.WidgetDraft.1", Layout.Length: > 0 }) return Unavailable;
+            // 原文件可能已经写入成功，核心还未来得及删除草稿。
+            if (original != draft.Original && original != draft.Layout) return Unavailable;
+            return Parse(draft.Layout);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or DecoderFallbackException)
+        {
+            if (error is FileNotFoundException) return null;
             return Unavailable;
         }
-        var cells = new List<WidgetCell>();
-        foreach (var element in list.EnumerateArray())
+    }
+
+    private static WidgetPreviewLayout Parse(string text)
+    {
+        var document = JsonSerializer.Deserialize<Document>(text, LayoutJson);
+        if (document == null) return Unavailable;
+        var cells = new List<WidgetCell>(document.Widgets.Length);
+        foreach (var entry in document.Widgets)
         {
-            if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty("kind", out var type) ||
-                type.ValueKind != JsonValueKind.String || type.GetString() is not { } kind ||
-                !Coordinate(element, "col", out int col) || !Coordinate(element, "row", out int row))
-            {
+            if (entry == null || !Coordinate(entry.Col) || !Coordinate(entry.Row) || entry.Cities.Contains(null))
                 return Unavailable;
-            }
-            string size = "small";
-            string[] cities = [];
-            foreach (var field in element.EnumerateObject())
-            {
-                var value = field.Value;
-                switch (field.Name)
-                {
-                    case "kind" or "col" or "row": break;
-                    case "size" when value.ValueKind == JsonValueKind.String:
-                        size = value.GetString()!;
-                        break;
-                    case "cities" when value.ValueKind == JsonValueKind.Array:
-                        if (value.EnumerateArray().Any(c => c.ValueKind != JsonValueKind.String)) return Unavailable;
-                        cities = [.. value.EnumerateArray().Select(c => c.GetString()!)];
-                        break;
-                    case "text" when kind == "notes" && value.ValueKind == JsonValueKind.String && value.GetString()!.Length <= 8192: break;
-                    case "folder" when kind == "photos" && value.ValueKind == JsonValueKind.String: break;
-                    case "items" when kind == "reminders" && value.ValueKind == JsonValueKind.Array && value.EnumerateArray().All(ValidReminder): break;
-                    default: return Unavailable;
-                }
-            }
+            var (kind, size, col, row) = entry;
+            if (entry.Text.ValueKind != JsonValueKind.Undefined && (kind != "notes" || entry.Text.Deserialize<string>() is not { Length: <= 8192 }))
+                return Unavailable;
+            if (entry.Folder.ValueKind != JsonValueKind.Undefined && (kind != "photos" || entry.Folder.Deserialize<string>() == null))
+                return Unavailable;
+            if (entry.Items.ValueKind != JsonValueKind.Undefined && (kind != "reminders" || !ValidReminders(entry.Items)))
+                return Unavailable;
             bool supported = kind switch
             {
                 "battery" => size == "small",
@@ -72,24 +112,15 @@ internal sealed record WidgetPreviewLayout(WidgetCell[] Cells, bool Available = 
                 _ => false,
             };
             if (!supported) return Unavailable;
-            cells.Add(new WidgetCell(kind, size, col, row, cities));
+            cells.Add(new WidgetCell(kind, size, (int)col, (int)row, entry.Cities));
         }
         return new WidgetPreviewLayout([.. cells]);
     }
 
-    private static bool ValidReminder(JsonElement item) =>
-        item.ValueKind == JsonValueKind.Object && item.TryGetProperty("text", out var text) &&
-        text.ValueKind == JsonValueKind.String && text.GetString()!.Length is > 0 and <= 512 &&
-        item.EnumerateObject().All(f => f.Name == "text" || (f.Name == "done" && f.Value.ValueKind is JsonValueKind.True or JsonValueKind.False));
+    private static bool ValidReminders(JsonElement items) =>
+        items.Deserialize<Reminder[]>(LayoutJson) is { } list && list.All(item => item is { Text.Length: > 0 and <= 512 });
 
-    private static bool Coordinate(JsonElement cell, string property, out int value)
-    {
-        value = 0;
-        if (!cell.TryGetProperty(property, out var node)) return true;
-        if (node.ValueKind != JsonValueKind.Number || !node.TryGetDouble(out double n) || n is < 0 or > int.MaxValue || n != Math.Truncate(n)) return false;
-        value = (int)n;
-        return true;
-    }
+    private static bool Coordinate(double value) => value is >= 0 and <= int.MaxValue && value == Math.Truncate(value);
 }
 
 // 在所选屏幕的工作区像素内按原生 WidgetGrid 布局，完成后统一缩放到预览画布。
