@@ -4,7 +4,11 @@
 #include "ui/stage_state.h"
 
 #include <windows.h>
+#include <propkey.h>
+#include <propvarutil.h>
+#include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <tlhelp32.h>
 
 #include <filesystem>
@@ -255,14 +259,28 @@ using Window = std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWin
 
 void StageProbe(const std::wstring& name)
 {
-    const Window window(CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_APPWINDOW, L"STATIC", name.c_str(), WS_OVERLAPPEDWINDOW | WS_MINIMIZE | WS_VISIBLE,
-                                        0, 0, 400, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr), DestroyWindow);
+    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    auto create = [](const std::wstring& title) {
+        Window window(CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_APPWINDOW, L"STATIC", title.c_str(), WS_OVERLAPPEDWINDOW | WS_MINIMIZE | WS_VISIBLE,
+                                      0, 0, 400, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr), DestroyWindow);
+        Require(window && IsIconic(window.get()), "create a minimized probe window");
+        return window;
+    };
+    const auto window = create(name);
+    const auto second = create(name + L"-second");
+    winrt::com_ptr<IPropertyStore> props;
+    winrt::check_hresult(SHGetPropertyStoreForWindow(window.get(), IID_PPV_ARGS(props.put())));
+    PROPVARIANT app{};
+    winrt::check_hresult(InitPropVariantFromString(L"Atrium.Stage.Original", &app));
+    winrt::check_hresult(props->SetValue(PKEY_AppUserModel_ID, app));
+    PropVariantClear(&app);
     Handle ready(OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str()), CloseHandle);
     Require(window && IsIconic(window.get()) && ready && SetEvent(ready.get()), "create minimized stage probe");
     Require(SetTimer(window.get(), 1, 10000, nullptr) != 0, "bound stage probe lifetime");
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0 && msg.message != WM_CLOSE && msg.message != WM_TIMER)
         DispatchMessageW(&msg);
+    winrt::check_hresult(props->SetValue(PKEY_AppUserModel_ID, app));
 }
 
 void CheckStageRecovery(const wchar_t* self)
@@ -305,10 +323,46 @@ void CheckStageRecovery(const wchar_t* self)
     const auto restored = ReadStageWindow(json::JsonObject::Parse(saved), items);
     Require(restored && restored->window == h && restored->owner == owner && restored->key == key, "read back the original window identity");
     Require(ReadStageWindow(json::JsonObject::Parse(saved), model.Snapshot()).has_value(), "token identifies a window absent from the task list");
+    Require(task->key == L"atrium.stage.original", "the window has an explicit unpinned AUMID");
     model.SetPins({PinnedApp{L"Stage probe", self, {}, L"Atrium.Stage.Probe"}});
-    record = json::JsonObject::Parse(saved);
-    record.SetNamedValue(L"key", json::JsonValue::CreateStringValue(StageWindowKey(L"atrium.stage.probe", h)));
-    Require(!ReadStageWindow(record, items) && ReadStageWindow(record, model.Snapshot(true)), "restore after the pinned grouping key is applied");
+    const auto pinned = model.Snapshot(true);
+    const auto pinnedKey = StageWindowKey(L"atrium.stage.probe", h);
+    Require(!pinned.empty() && pinned.front().pinned && pinned.front().key == L"atrium.stage.probe" &&
+                std::ranges::find(pinned.front().windows, h) != pinned.front().windows.end(), "matching by executable changes the task grouping");
+    const auto pinnedRecord = WriteStageWindow(h, pinnedKey, owner, marker.get_deleter().token);
+    const auto repinned = ReadStageWindow(json::JsonObject::Parse(saved), pinned);
+    Require(repinned && repinned->key == pinnedKey, "pinning changes the task key of an authenticated window");
+    const HWND second = FindWindowW(L"STATIC", (name + L"-second").c_str());
+    Require(second && second != h && StageWindowOwner(second) == owner && IsIconic(second), "both windows belong to the same probe thread");
+    auto secondMarker = MarkStageWindow(second);
+    Require(bool(secondMarker), "mark the second probe window");
+    const auto secondPinnedKey = StageWindowKey(pinned.front().key, second);
+    const auto secondRecord = WriteStageWindow(second, secondPinnedKey, owner, secondMarker.get_deleter().token);
+    model.SetPins({});
+    const auto unpinned = model.Snapshot(true);
+    const auto migrated = ReadStageWindow(json::JsonObject::Parse(pinnedRecord.Stringify()), unpinned);
+    Require(migrated && migrated->key == key, "an authenticated window regains its original application key after unpinning");
+    const auto secondMigrated = ReadStageWindow(secondRecord, unpinned);
+    Require(secondMigrated && secondMigrated->key != secondPinnedKey, "the second window regains its executable key");
+    json::JsonObject state;
+    json::JsonArray sets;
+    json::JsonArray group;
+    group.Append(json::JsonValue::CreateStringValue(secondPinnedKey));
+    group.Append(json::JsonValue::CreateStringValue(pinnedKey));
+    sets.Append(group);
+    state.SetNamedValue(L"sets", sets);
+    const auto groups = ReadStageGroups(json::JsonObject::Parse(state.Stringify()), {*migrated, *secondMigrated});
+    Require(groups == std::vector<std::vector<std::wstring>>{{secondMigrated->key, key}}, "recent group and window order survive unpinning");
+    record = json::JsonObject::Parse(pinnedRecord.Stringify());
+    record.SetNamedValue(L"key", json::JsonValue::CreateStringValue(secondPinnedKey));
+    Require(!ReadStageWindow(record, unpinned), "the saved key must refer to its own handle");
+    record.SetNamedValue(L"hwnd", json::JsonValue::CreateNumberValue(double(reinterpret_cast<uintptr_t>(second))));
+    Require(!ReadStageWindow(record, unpinned), "another window of the same thread must not inherit a stale token");
+    record = json::JsonObject::Parse(pinnedRecord.Stringify());
+    for (const auto* field : {L"pid", L"tid", L"token"})
+        record.Remove(field);
+    Require(!ReadStageWindow(record, unpinned) && ReadStageWindow(record, pinned), "legacy records require an exact grouping key");
+    secondMarker.reset();
     for (const auto* field : {L"key", L"hwnd"}) {
         record = json::JsonObject::Parse(saved);
         record.SetNamedValue(field, json::JsonValue::CreateBooleanValue(true));

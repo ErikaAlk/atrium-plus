@@ -403,6 +403,12 @@ void StageManager::Update(const std::vector<TaskItem>& items)
         for (HWND h : t.windows) {
             TaskItem& w = items_.emplace_back();
             w.key = StageWindowKey(t.key, h);
+            // 窗口停留在其他虚拟桌面时可能缺席启动快照，首次出现时同步其分组。
+            if (auto it = parked_.find(h); it != parked_.end() && it->second.key != w.key && it->second.marker && it->second.Current(h)) {
+                for (auto& group : recent_)
+                    std::ranges::replace(group, it->second.key, w.key);
+                it->second.key = w.key;
+            }
             w.windows.push_back(h);
             // In front: the window itself, or the app's most recent one when what is in front is not one of them.
             w.active = t.active && (rootHere ? h == root : h == t.windows.front());
@@ -951,40 +957,19 @@ void StageManager::Load()
         return;
     saved_ = text;
     const auto tasks = tasks_.Snapshot(true);
+    std::vector<StageWindowRecord> records;
     if (root.HasKey(L"parked") && root.GetNamedValue(L"parked").ValueType() == json::JsonValueType::Array)
         for (const auto& v : root.GetNamedArray(L"parked")) {
             if (v.ValueType() != json::JsonValueType::Object)
                 continue;
-            const auto record = ReadStageWindow(v.GetObject(), tasks);
+            auto record = ReadStageWindow(v.GetObject(), tasks);
             if (!record || parked_.contains(record->window))
                 continue;
             parked_[record->window] = Parked{record->key, ++seq_, 0, true, {}, record->owner, MarkStageWindow(record->window, record->token)};
             disabledTransitions_[record->window] = record->owner;
+            records.push_back(std::move(*record));
         }
-    if (root.HasKey(L"sets") && root.GetNamedValue(L"sets").ValueType() == json::JsonValueType::Array)
-        for (const auto& v : root.GetNamedArray(L"sets")) {
-            if (v.ValueType() != json::JsonValueType::Array)
-                continue;
-            Set set;
-            for (const auto& k : v.GetArray()) {
-                if (k.ValueType() != json::JsonValueType::String)
-                    continue;
-                const std::wstring key(k.GetString());
-                // An app (an earlier version's set): its windows.
-                for (const auto& [h, p] : parked_)
-                    if ((p.key == key || (key.find(L'|') == std::wstring::npos && AppOf(p.key) == key)) && !Has(set, p.key))
-                        set.push_back(p.key);
-            }
-            for (const std::wstring& k : set) // each on a card of its own (an earlier version kept the stage's windows together)
-                recent_.push_back(Set{k});
-        }
-    // Apps only known from their windows: each a set of its own.
-    for (const auto& [h, p] : parked_)
-        if (std::ranges::none_of(recent_, [&](const Set& set) { return Has(set, p.key); }))
-            recent_.push_back(Set{p.key});
-    for (Set& set : recent_)
-        std::erase_if(set, [&](const std::wstring& k) { return std::ranges::none_of(parked_, [&](const auto& kv) { return kv.second.key == k; }); });
-    std::erase_if(recent_, [](const Set& set) { return set.empty(); });
+    recent_ = ReadStageGroups(root, records);
 }
 
 // ---- beside the strip --------------------------------------------------------------------------
