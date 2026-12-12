@@ -10,6 +10,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 using namespace atrium;
@@ -249,6 +250,26 @@ void CheckTaskRules()
     Require(ImagesVisuallyDifferent(empty, badge32), "empty vs valid image is safe");
 }
 
+void CheckTaskPins()
+{
+    // 只使用消息窗口接收任务模型的通知，不显示测试界面。
+    const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> host(
+        CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr), DestroyWindow);
+    Require(bool(host), "create message-only task host");
+    TaskModel model(host.get(), {});
+    PinnedApp pin;
+    pin.aumid = L"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+    model.SetPins({pin});
+    const auto items = model.Snapshot();
+    Require(!items.empty() && items.front().pinned && !items.front().name.empty() && _wcsicmp(items.front().key.c_str(), pin.aumid.c_str()) == 0,
+            "AUMID-only pin has a name before asynchronous lookup");
+    pin.multipleWindows = !items.front().multipleWindows;
+    model.SetPins({pin});
+    const auto changed = model.Snapshot();
+    Require(!changed.empty() && changed.front().pinned && changed.front().multipleWindows == *pin.multipleWindows && changed.front() != items.front(),
+            "changing the multiple-window preference changes the task snapshot");
+}
+
 void CheckPendingRestores()
 {
     const HWND a = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1001)), b = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1002)),
@@ -293,6 +314,9 @@ int wmain(int argc, wchar_t** argv)
             Sleep(INFINITE);
             return 0;
         }
+        CheckTaskPins();
+        if (argc > 1 && std::wstring(argv[1]) == L"--task-pins")
+            return 0;
         wchar_t self[32768]{};
         Require(GetModuleFileNameW(nullptr, self, ARRAYSIZE(self)) != 0, "read test executable path");
         CheckSharedFolders();

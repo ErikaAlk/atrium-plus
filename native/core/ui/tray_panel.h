@@ -62,6 +62,7 @@ private:
     void Place();
     std::wstring HitAt(POINT pt) const;
     void Activate(const std::wstring& id, bool right);
+    void EndPress();
     float Hover(Canvas& c, const std::wstring& id, bool on);
     D2D1_SIZE_F Size() const; // content, DIP
     int Cols() const;
@@ -88,6 +89,7 @@ private:
     POINT lastAt_{};
     ULONGLONG lastWhen_ = 0;
     bool tracking_ = false;
+    bool refreshPending_ = false;
     int columns_ = 0; // fixed for one open session, so additions do not reflow existing rows
     RECT anchor_{}, bar_{};
     HWND previous_ = nullptr;

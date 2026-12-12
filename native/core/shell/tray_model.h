@@ -58,6 +58,7 @@ public:
     TrayModel& operator=(const TrayModel&) = delete;
 
     void Refresh(); // asynchronous
+    void CatalogChanged(); // 应用目录已更新，重新读取托盘匹配所需的名称
     std::vector<TrayIcon> Icons() const;
     bool Loaded() const;
     bool Available() const; // the shell's tray was found in the last read
@@ -113,6 +114,7 @@ private:
     std::condition_variable cv_;
     std::deque<Job> jobs_;
     std::vector<TrayIcon> icons_;
+    uint64_t catalogGeneration_ = 1;
     bool loaded_ = false, available_ = false, stop_ = false;
     std::thread thread_;
     std::unique_ptr<TrayHost> host_;

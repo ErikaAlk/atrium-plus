@@ -25,7 +25,7 @@ void StageManager::Unpark(const Set& keys, HWND front, bool activate, const std:
 {
     std::vector<std::pair<uint64_t, HWND>> mine;
     for (const auto& [h, p] : parked_)
-        if (HasKey(keys, p.key))
+        if (HasKey(keys, p.key) && p.Current(h))
             mine.emplace_back(p.seq, h);
     std::ranges::sort(mine);
     if (!front && !mine.empty())
@@ -53,6 +53,7 @@ void StageManager::Unpark(const Set& keys, HWND front, bool activate, const std:
         if (!picture || !IsWindow(h) || !key.starts_with(L"stage|w|"))
             continue;
         Flight f{h, picture, key, {}, {}, false, *from, PlacePose(parked_[h].frame), 0, 0, false, activate && h == front};
+        f.restoreOwner = parked_.at(h).owner;
         SetLarge(f);
         flights_.push_back(std::move(f));
         flying = true;
@@ -82,23 +83,32 @@ void StageManager::Unpark(const Set& keys, HWND front, bool activate, const std:
 void StageManager::RestoreAll()
 {
     openIntent_.Cancel();
-    std::unique_lock lk(actionLock_);
-    actions_.clear();
-    lk.unlock();
+    KillTimer(surface_.Hwnd(), kRaiseTimer);
+    raise_ = nullptr;
+    std::deque<Action> pending;
+    {
+        std::lock_guard lock(actionLock_);
+        pending.swap(actions_);
+    }
     ReleaseUp();
-    // Pictures on their way back: their windows come up now.
-    for (Flight& f : flights_)
-        if (!f.toStrip && !f.restored && IsWindow(f.window)) {
-            SetTransitions(f.window, true);
+    // 飞回动画在恢复请求排队时就标记 restored。尚未执行的请求也必须恢复，且不抢占焦点。
+    for (const Flight& f : flights_) {
+        if (f.toStrip)
+            continue;
+        SetTransitions(f.window, true);
+        if (!f.restored && f.restoreOwner == WindowOwner(f.window) && IsWindowVisible(f.window) && IsIconic(f.window))
             ShowQuietly(f.window);
-        }
+    }
+    for (const Action& action : pending)
+        if (action.kind != Action::Kind::MoveBeside && action.Current() && !parked_.contains(action.window) && IsIconic(action.window))
+            ShowQuietly(action.window);
     flights_.clear();
     flight_.Hide(false);
     for (const auto& [h, p] : parked_)
         if (IsWindow(h))
             SetTransitions(h, true);
     for (HWND h : ParkedInOrder())
-        if (IsWindow(h) && IsIconic(h))
+        if (parked_.at(h).Current(h) && IsWindowVisible(h) && IsIconic(h))
             ShowQuietly(h);
     parked_.clear();
     recent_.clear();

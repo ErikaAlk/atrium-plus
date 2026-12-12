@@ -29,6 +29,7 @@ struct TaskItem {
     int badge = 0;             // > 0: unread count from window title (or injected by host)
     uint64_t iconVersion = 0;  // changes when the icon should be fetched again
     bool multipleWindows = false;
+    bool operator==(const TaskItem&) const = default;
 };
 
 bool AllowsMultipleWindows(const PinnedApp& app);

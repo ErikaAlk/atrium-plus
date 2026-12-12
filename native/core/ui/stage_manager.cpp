@@ -125,8 +125,25 @@ void CALLBACK OnWinEvent(HWINEVENTHOOK, DWORD event, HWND h, LONG object, LONG, 
 
 void StageManager::SetTransitions(HWND h, bool on)
 {
+    const uint64_t owner = WindowOwner(h);
+    if (on) {
+        auto disabled = disabledTransitions_.find(h);
+        if (disabled == disabledTransitions_.end())
+            return;
+        if (!owner || disabled->second != owner) {
+            disabledTransitions_.erase(disabled);
+            return;
+        }
+    } else if (!owner) {
+        return;
+    }
     BOOL off = on ? FALSE : TRUE;
-    DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off));
+    if (FAILED(DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off))))
+        return;
+    if (on)
+        disabledTransitions_.erase(h);
+    else
+        disabledTransitions_[h] = owner;
 }
 
 std::wstring StageManager::AppKeyOf(const std::wstring& key) { return AppOf(key); }
@@ -235,6 +252,7 @@ void StageManager::SetEnabled(bool on)
     openIntent_.Cancel();
     pressed_ = -1;
     SyncMoveHook();
+    SyncMinimizeHook();
     if (on) {
         stage_.clear();
         pending_.clear();
@@ -247,6 +265,8 @@ void StageManager::SetEnabled(bool on)
         size_t n = parked_.size();
         HWND front = GetForegroundWindow();
         RestoreAll();
+        items_.clear();
+        excludedWindows_.clear();
         // The windows coming back must not cover the one in front.
         if (n && front) {
             raise_ = front;
@@ -293,6 +313,13 @@ void StageManager::SetMinimizeToStrip(bool on)
         return;
     minimizeToStrip_ = on;
     ReleaseUp();
+    SyncMinimizeHook();
+    Log(L"stage: minimized windows %s", on ? L"go to the strip" : L"stay minimized");
+}
+
+void StageManager::SyncMinimizeHook()
+{
+    const bool on = enabled_ && minimizeToStrip_;
     // Out of context, on this thread: the picture leaves the window's place as it goes down.
     if (on && !minimizeHook_) {
         g_stage = this;
@@ -302,7 +329,6 @@ void StageManager::SetMinimizeToStrip(bool on)
         UnhookWinEvent(minimizeHook_);
         minimizeHook_ = nullptr;
     }
-    Log(L"stage: minimized windows %s", on ? L"go to the strip" : L"stay minimized");
 }
 
 void StageManager::SyncMoveHook()
@@ -360,6 +386,8 @@ void StageManager::ProcessOpenIntent()
 
 void StageManager::Update(const std::vector<TaskItem>& items)
 {
+    if (!enabled_)
+        return;
     HWND fg = GetForegroundWindow();
     HWND root = fg ? GetAncestor(fg, GA_ROOTOWNER) : nullptr;
     // Window by window: each its own item, as each has its own card. Excluded apps never
@@ -375,18 +403,14 @@ void StageManager::Update(const std::vector<TaskItem>& items)
         }
         const bool rootHere = std::ranges::find(t.windows, root) != t.windows.end();
         for (HWND h : t.windows) {
-            TaskItem w = t;
+            TaskItem& w = items_.emplace_back();
             w.key = WindowKey(t.key, h);
-            w.windows = {h};
-            w.multipleWindows = false;
+            w.windows.push_back(h);
             // In front: the window itself, or the app's most recent one when what is in front is not one of them.
             w.active = t.active && (rootHere ? h == root : h == t.windows.front());
-            items_.push_back(std::move(w));
         }
     }
     coveredAt_ = 0; // windows moved: look again
-    if (!enabled_)
-        return;
     Prune();
     ProcessOpenIntent();
     AdoptMinimized();
@@ -491,6 +515,9 @@ void StageManager::Park(HWND window, const std::wstring& key)
 {
     restoring_.erase(window);
     Parked p;
+    p.owner = WindowOwner(window);
+    if (!p.owner)
+        return;
     p.key = key;
     p.seq = ++seq_;
     p.since = GetTickCount64();
@@ -562,6 +589,8 @@ void StageManager::PutDown(HWND window, bool fly)
     if (it == parked_.end() || it->second.down)
         return;
     it->second.down = true;
+    if (!it->second.Current(window) || !IsWindowVisible(window))
+        return;
     it->second.since = GetTickCount64();
     std::wstring key;
     auto picture = fly ? PictureOf(window, it->second.key, key) : nullptr;
@@ -688,13 +717,11 @@ void StageManager::Minimized(HWND window)
 // also those just back from the strip and not looked at yet.
 void StageManager::ReleaseUp()
 {
-    for (const auto& [h, frame] : up_)
-        if (IsWindow(h) && !parked_.contains(h) && !Flying(h))
+    for (auto it = disabledTransitions_.begin(); it != disabledTransitions_.end();) {
+        HWND h = it++->first;
+        if (!parked_.contains(h) && !Flying(h))
             SetTransitions(h, true);
-    for (const TaskItem& t : items_)
-        for (HWND h : t.windows)
-            if (!up_.contains(h) && !parked_.contains(h) && !Flying(h) && IsWindow(h))
-                SetTransitions(h, true);
+    }
     up_.clear();
     restoring_.clear();
 }
@@ -767,7 +794,9 @@ bool StageManager::AdoptMinimized()
         if (anyUp || down.empty())
             continue;
         for (HWND h : down) {
-            Parked p{t.key, ++seq_, now, true, {}};
+            Parked p{t.key, ++seq_, now, true, {}, WindowOwner(h)};
+            if (!p.owner)
+                continue;
             if (auto seen = up_.find(h); seen != up_.end())
                 p.frame = seen->second;
             else if (WINDOWPLACEMENT wp{sizeof(wp)}; GetWindowPlacement(h, &wp))
@@ -839,9 +868,10 @@ void StageManager::KeepPicture()
 void StageManager::Prune()
 {
     const ULONGLONG now = GetTickCount64();
+    std::erase_if(disabledTransitions_, [](const auto& pair) { return WindowOwner(pair.first) != pair.second; });
     std::erase_if(parked_, [&](const auto& kv) {
         HWND h = kv.first;
-        if (!IsWindow(h))
+        if (!kv.second.Current(h))
             return true;
         if (!IsWindowVisible(h)) {
             SetTransitions(h, true);
@@ -928,15 +958,16 @@ void StageManager::Load()
                 o.GetNamedValue(L"key").ValueType() != json::JsonValueType::String)
                 continue;
             HWND h = reinterpret_cast<HWND>(uintptr_t(o.GetNamedNumber(L"hwnd")));
-            // A window handle is only reused once its window is gone; one still down is the same.
-            if (!IsWindow(h) || !IsWindowVisible(h) || !IsIconic(h))
-                continue;
             Parked p;
+            p.owner = WindowOwner(h);
+            if (!p.owner || !IsWindowVisible(h) || !IsIconic(h))
+                continue;
             p.key = std::wstring(o.GetNamedString(L"key"));
             if (p.key.find(L'|') == std::wstring::npos)
                 p.key = WindowKey(p.key, h); // kept by an earlier version, by app
             p.seq = ++seq_;
             parked_[h] = p;
+            disabledTransitions_[h] = p.owner;
         }
     if (root.HasKey(L"sets") && root.GetNamedValue(L"sets").ValueType() == json::JsonValueType::Array)
         for (const auto& v : root.GetNamedArray(L"sets")) {
@@ -1032,7 +1063,7 @@ std::vector<StageManager::Entry> StageManager::BuildStripEntries() const
     for (const Set& set : recent_) {
         std::vector<std::pair<uint64_t, HWND>> mine;
         for (const auto& [h, p] : parked_) {
-            if (!Has(set, p.key) || !IsWindow(h))
+            if (!Has(set, p.key) || !p.Current(h))
                 continue;
             BOOL here = TRUE; // windows put away on another virtual desktop wait there
             if (desktops_ && SUCCEEDED(desktops_->IsWindowOnCurrentVirtualDesktop(h, &here)) && !here)
@@ -1085,6 +1116,10 @@ void StageManager::Rebuild(bool keepAnchor)
         closeHot_ = -1;
     if (!sameSlot(closePressed_))
         closePressed_ = -1;
+    const bool changed = next.size() != entries_.size() ||
+                         !std::equal(next.begin(), next.end(), entries_.begin(), [](const Entry& a, const Entry& b) {
+                             return a.keys == b.keys && a.windows == b.windows;
+                         });
     const bool visible = shown_ && surface_.Visible();
     // A set keeps its card (where it is, how far it is hovered).
     for (Entry& e : next) {
@@ -1113,9 +1148,6 @@ void StageManager::Rebuild(bool keepAnchor)
     }
     if (!visible)
         leaving_.clear();
-    const bool changed = next.size() != entries_.size() ||
-                         !std::equal(next.begin(), next.end(), entries_.begin(), [](const Entry& a, const Entry& b) { return a.keys == b.keys; }) ||
-                         !leaving_.empty();
     entries_ = std::move(next);
     if (hover_ >= int(entries_.size()))
         hover_ = -1;
@@ -1130,7 +1162,7 @@ void StageManager::Rebuild(bool keepAnchor)
         surface_.Move(rect_);
         surface_.Invalidate();
     }
-    if (changed)
+    if (changed || !leaving_.empty())
         Watch();
 }
 

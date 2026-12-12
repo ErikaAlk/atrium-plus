@@ -445,12 +445,6 @@ struct IconKeyHash {
     size_t operator()(const IconKey& k) const { return std::hash<std::wstring>()(k.key) * 31 + size_t(k.size); }
 };
 
-bool Same(const TaskItem& a, const TaskItem& b)
-{
-    return a.key == b.key && a.name == b.name && a.pinned == b.pinned && a.pinIndex == b.pinIndex && a.windows == b.windows && a.active == b.active &&
-           a.attention == b.attention && a.badge == b.badge && a.iconVersion == b.iconVersion;
-}
-
 struct ScanRec {
     HWND hwnd = nullptr;
     int z = 0; // EnumWindows order, top first
@@ -644,7 +638,7 @@ struct TaskModel::Impl {
                 return true;
             }
             if (readyMsg && msg == readyMsg) {
-                OnReady();
+                ArmTimer();
                 return true;
             }
             if (restoreMsg && msg == restoreMsg) {
@@ -674,7 +668,7 @@ struct TaskModel::Impl {
         MarkDirty(); // window created/destroyed/activated/redrawn
     }
 
-    void OnReady()
+    bool CollectReady()
     {
         std::vector<std::wstring> doneIcons;
         std::vector<std::pair<std::wstring, std::wstring>> doneNames;
@@ -683,27 +677,29 @@ struct TaskModel::Impl {
             doneIcons.swap(readyIcons);
             doneNames.swap(readyNames);
         }
-        for (auto& key : doneIcons)
-            if (meta.contains(key))
+        bool updated = false;
+        for (const auto& key : doneIcons)
+            if (meta.contains(key)) {
                 ++iconVersion[key];
+                updated = true;
+            }
         for (auto& [key, name] : doneNames)
-            if (meta.contains(key))
-                names[key] = name;
-        if (Rebuild()) {
-            notify = true;
-            ArmTimer();
-        }
+            if (meta.contains(key)) {
+                names[key] = std::move(name);
+                updated = true;
+            }
+        return updated;
     }
 
     void Tick()
     {
-        bool changed = false;
+        bool rebuild = CollectReady();
         if (dirty) {
             dirty = false;
             Rescan();
-            changed = Rebuild();
+            rebuild = true;
         }
-        if (changed || notify) {
+        if ((rebuild && Rebuild()) || notify) {
             notify = false;
             if (onChanged)
                 onChanged();
@@ -799,7 +795,7 @@ struct TaskModel::Impl {
     }
 
     void FinalizeItemMetadata(std::vector<TaskItem>& result, const std::unordered_map<std::wstring, Meta>& newMeta,
-                              const std::unordered_map<std::wstring, std::wstring>& firstTitle)
+                              const std::unordered_map<std::wstring, std::wstring>& firstTitle, std::vector<Job>& nameJobs)
     {
         for (TaskItem& t : result) {
             const Meta& m = newMeta.at(t.key);
@@ -810,7 +806,12 @@ struct TaskModel::Impl {
                 if (n != names.end()) {
                     t.name = n->second;
                 } else {
-                    t.name = !m.exePath.empty() ? FileStem(m.exePath) : !m.pinPath.empty() ? FileStem(m.pinPath) : firstTitle.at(t.key);
+                    if (!m.exePath.empty())
+                        t.name = FileStem(m.exePath);
+                    else if (!m.pinPath.empty())
+                        t.name = FileStem(m.pinPath);
+                    else if (auto title = firstTitle.find(t.key); title != firstTitle.end())
+                        t.name = title->second;
                     if (t.name.empty())
                         t.name = m.aumid;
                 }
@@ -825,7 +826,7 @@ struct TaskModel::Impl {
                 j.aumid = m.aumid;
                 j.exePath = m.exePath;
                 j.pinPath = m.pinPath;
-                Enqueue(j);
+                nameJobs.push_back(std::move(j));
             }
         }
     }
@@ -881,9 +882,10 @@ struct TaskModel::Impl {
                 t.key = key;
                 it = at.emplace(key, out.size()).first;
                 out.push_back(std::move(t));
-                firstTitle[key] = r->title;
             }
             TaskItem& t = out[it->second];
+            if (t.windows.empty() && t.name.empty() && r->info.exePath.empty())
+                firstTitle.emplace(key, r->title);
             t.windows.push_back(r->hwnd);
             if (fg && (r->hwnd == fg || GetAncestor(r->hwnd, GA_ROOTOWNER) == fg))
                 t.active = true;
@@ -930,7 +932,8 @@ struct TaskModel::Impl {
         for (const auto& k : order)
             result.push_back(std::move(out[at[k]]));
 
-        FinalizeItemMetadata(result, newMeta, firstTitle);
+        std::vector<Job> nameJobs;
+        FinalizeItemMetadata(result, newMeta, firstTitle, nameJobs);
         meta = std::move(newMeta);
 
         std::vector<HWND> newIconic;
@@ -941,9 +944,7 @@ struct TaskModel::Impl {
         const bool iconicChanged = IconicSetChanged(lastIconic, newIconic);
         lastIconic = std::move(newIconic);
 
-        bool changed = iconicChanged || result.size() != items.size();
-        for (size_t i = 0; !changed && i < result.size(); ++i)
-            changed = !Same(result[i], items[i]);
+        const bool changed = iconicChanged || result != items;
         items = std::move(result);
         std::erase_if(names, [&](const auto& entry) { return !meta.contains(entry.first); });
         std::erase_if(namesRequested, [&](const auto& key) { return !meta.contains(key); });
@@ -953,9 +954,14 @@ struct TaskModel::Impl {
             liveIconKeys.clear();
             for (const auto& [key, value] : meta)
                 liveIconKeys.insert(key);
+            // 在同一把锁内发布应用列表和名称查询，避免后台线程丢弃刚出现的应用。
+            for (auto& job : nameJobs)
+                jobs.push_back(std::move(job));
             std::erase_if(latestIconSize, [&](const auto& entry) { return !liveIconKeys.contains(entry.first); });
             PruneIcons();
         }
+        if (!nameJobs.empty())
+            cv.notify_one();
         return changed;
     }
 
@@ -1050,15 +1056,6 @@ struct TaskModel::Impl {
         }
     }
 
-    void Enqueue(const Job& job)
-    {
-        {
-            std::lock_guard g(mutex);
-            jobs.push_back(job);
-        }
-        cv.notify_one();
-    }
-
     IconImage Icon(const std::wstring& key, int px)
     {
         px = std::clamp(px, 8, 512);
@@ -1069,8 +1066,11 @@ struct TaskModel::Impl {
         std::wstring sig = m.Signature();
 
         std::unique_lock g(mutex);
-        latestIconSize[key] = px;
-        PruneIcons();
+        auto& latest = latestIconSize[key];
+        if (latest != px) {
+            latest = px;
+            PruneIcons();
+        }
         IconEntry& e = icons[IconKey{key, px}];
         e.used = ++iconUse;
         bool want = !e.requested;
@@ -1129,11 +1129,18 @@ struct TaskModel::Impl {
             name = FileStem(job.exePath);
         if (name.empty())
             return;
-        {
-            std::lock_guard g(mutex);
-            readyNames.emplace_back(job.key, std::move(name));
-        }
-        PostMessageW(ui, readyMsg, 0, 0);
+        std::lock_guard g(mutex);
+        if (!liveIconKeys.contains(job.key))
+            return;
+        readyNames.emplace_back(job.key, std::move(name));
+        NotifyReady();
+    }
+
+    // 持锁调用。一次定时器刷新会同时取走两类结果。
+    void NotifyReady() const
+    {
+        if (readyIcons.size() + readyNames.size() == 1)
+            PostMessageW(ui, readyMsg, 0, 0);
     }
 
     void RunIconJob(const Job& job)
@@ -1198,12 +1205,12 @@ struct TaskModel::Impl {
             } else {
                 e.failedAt = GetTickCount64();
             }
-            if (changed)
+            if (changed) {
                 readyIcons.push_back(job.key);
+                NotifyReady();
+            }
             PruneIcons();
         }
-        if (changed)
-            PostMessageW(ui, readyMsg, 0, 0);
     }
 
     // ---- actions --------------------------------------------------------------

@@ -11,11 +11,11 @@
 #include "shell/shell_taskbar.h"
 #include "shell/system_chrome.h"
 #include "shell/tray_pointer.h"
+#include "win32_path.h"
 
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
-#include <tlhelp32.h>
 #include <uiautomation.h>
 #include <wincodec.h>
 
@@ -243,40 +243,26 @@ struct Program {
 // Running programs by path (lower case).
 std::map<std::wstring, Program> RunningPrograms()
 {
-    std::map<DWORD, std::wstring> paths;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    PROCESSENTRY32W pe{sizeof(pe)};
-    if (snap != INVALID_HANDLE_VALUE) {
-        for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
-            // Elevated/service-owned icons still have a shell window and UID,
-            // even when Windows will not expose their full process path.
-            paths[pe.th32ProcessID] = L"|" + Lower(pe.szExeFile);
-            if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID)) {
-                wchar_t buf[MAX_PATH * 2];
-                DWORD len = DWORD(std::size(buf));
-                if (QueryFullProcessImageNameW(p, 0, buf, &len))
-                    paths[pe.th32ProcessID] = Lower(buf);
-                CloseHandle(p);
-            }
-        }
-        CloseHandle(snap);
-    }
-    std::map<std::wstring, Program> out;
-    for (const auto& [pid, path] : paths)
-        out[path];
+    // 仅有顶层窗口或消息窗口的进程参与匹配。每次枚举内每个 PID 只查询一次完整路径。
     struct Ctx {
-        std::map<DWORD, std::wstring>* paths;
-        std::map<std::wstring, Program>* out;
-        bool titles;
-    } ctx{&paths, &out, true};
+        std::map<DWORD, Program*> byPid;
+        std::map<std::wstring, Program> programs;
+        bool titles = true;
+    } ctx;
     auto each = [](HWND h, LPARAM l) -> BOOL {
         auto* c = reinterpret_cast<Ctx*>(l);
         DWORD pid = 0;
-        GetWindowThreadProcessId(h, &pid);
-        auto it = c->paths->find(pid);
-        if (it == c->paths->end())
+        if (!GetWindowThreadProcessId(h, &pid) || !pid)
             return TRUE;
-        Program& p = (*c->out)[it->second];
+        auto [it, fresh] = c->byPid.try_emplace(pid, nullptr);
+        if (fresh) {
+            auto path = ProcessImagePath(pid);
+            if (!path.empty())
+                it->second = &c->programs[Lower(std::move(path))];
+        }
+        if (!it->second)
+            return TRUE;
+        Program& p = *it->second;
         p.windows.push_back(h);
         wchar_t title[256];
         if (c->titles && IsWindowVisible(h) && InternalGetWindowText(h, title, 256) > 0) // sends no message (a hung window)
@@ -288,7 +274,7 @@ std::map<std::wstring, Program> RunningPrograms()
     ctx.titles = false;
     for (HWND h = FindWindowExW(HWND_MESSAGE, nullptr, nullptr, nullptr); h; h = FindWindowExW(HWND_MESSAGE, h, nullptr, nullptr))
         each(h, reinterpret_cast<LPARAM>(&ctx));
-    return out;
+    return std::move(ctx.programs);
 }
 
 // Whether one of a program's windows has the tray icon `uid` now (the shell
@@ -552,6 +538,7 @@ struct ReadDiagnostics {
 };
 using InkCache = std::map<uint64_t, std::pair<std::shared_ptr<const IconImage>, bool>>;
 using HostNameMap = std::map<std::wstring, std::pair<std::wstring, std::wstring>>;
+using AppLabels = std::map<std::wstring, std::vector<std::wstring>>;
 std::wstring GuidString(const GUID& guid)
 {
     wchar_t buf[40]{};
@@ -608,22 +595,18 @@ void FillDiagnostics(const std::vector<tray::Record>& rs, const tray::Result& re
     for (const auto& item : result.items)
         d->unknown += item.method == tray::Method::Unknown;
 }
-std::vector<int> MatchButtons(std::vector<Found>& buttons, std::vector<Record>& records, bool& ordered, const std::vector<PinnedApp>& apps = {},
-                              ReadDiagnostics* diagnostics = nullptr)
+std::vector<int> MatchButtons(std::vector<Found>& buttons, std::vector<Record>& records, bool& ordered, const AppLabels& labels,
+                              HostNameMap& version, ReadDiagnostics* diagnostics = nullptr)
 {
     records = ReadRecords(ordered);
     const auto running = RunningPrograms();
-    std::map<std::wstring, std::vector<std::wstring>> labels;
-    for (const auto& app : apps)
-        if (!app.path.empty() && !app.name.empty())
-            labels[Lower(AppExecutable(app.path))].push_back(app.name);
-    static HostNameMap version;
     auto rect = [](const RECT& r) { return tray::Rect{r.left, r.top, r.right, r.bottom}; };
     std::vector<tray::Button> bs;
     bs.reserve(buttons.size());
     for (const auto& b : buttons)
         bs.push_back({b.tip, b.promoted, rect(b.bounds)});
     std::vector<tray::Record> rs;
+    rs.reserve(records.size());
     const Program empty;
     ShellProbe probe;
     for (const auto& r : records) {
@@ -641,17 +624,18 @@ std::vector<int> MatchButtons(std::vector<Found>& buttons, std::vector<Record>& 
         rs.push_back(std::move(value));
     }
     std::vector<tray::Program> ps;
-    const auto initial = tray::Match(bs, rs);
-    const bool needPrograms = std::ranges::any_of(initial.items, [](const auto& item) { return item.button != tray::kNone && item.record == tray::kNone; });
-    for (const auto& [path, program] : running) {
-        if (!needPrograms || path.empty() || path[0] == L'|' || tray::IsShellExplorerExe(path) || program.windows.empty() ||
-            HasUnmatchedLive(rs, initial, path))
-            continue;
-        tray::Program value{path};
-        FillRecordNames(path, program, {}, {}, labels, version, value.names, value.firstTitle);
-        ps.push_back(std::move(value));
+    auto result = tray::Match(bs, rs);
+    if (std::ranges::any_of(result.items, [](const auto& item) { return item.button != tray::kNone && item.record == tray::kNone; })) {
+        for (const auto& [path, program] : running) {
+            if (tray::IsShellExplorerExe(path) || HasUnmatchedLive(rs, result, path))
+                continue;
+            tray::Program value{path};
+            FillRecordNames(path, program, {}, {}, labels, version, value.names, value.firstTitle);
+            ps.push_back(std::move(value));
+        }
+        if (!ps.empty())
+            result = tray::Match(bs, rs, ps);
     }
-    const auto result = tray::Match(bs, rs, ps);
     FillDiagnostics(rs, result, diagnostics);
     std::vector<int> match;
     for (const auto& item : result.items) {
@@ -1106,6 +1090,16 @@ void TrayModel::Refresh()
     cv_.notify_all();
 }
 
+void TrayModel::CatalogChanged()
+{
+    {
+        std::lock_guard g(mutex_);
+        ++catalogGeneration_;
+        hostNames_.clear();
+    }
+    Refresh();
+}
+
 void TrayModel::SetHosting(bool on)
 {
     if (on == (host_ != nullptr))
@@ -1289,6 +1283,9 @@ void TrayModel::Worker()
     if (auto options = uia.try_as<IUIAutomation2>())
         options->put_ConnectionTimeout(250), options->put_TransactionTimeout(250);
     uint64_t nextImageVersion = 0;
+    uint64_t labelsGeneration = 0;
+    AppLabels labels;
+    HostNameMap version;
     std::map<std::wstring, Picture> pictures;
     using Clock = std::chrono::steady_clock;
     auto retryAt = Clock::time_point::max();
@@ -1297,6 +1294,7 @@ void TrayModel::Worker()
     unsigned retries = 0;
     for (;;) {
         Job job;
+        uint64_t catalogGeneration;
         {
             std::unique_lock g(mutex_);
             if (retryAt == Clock::time_point::max())
@@ -1305,6 +1303,7 @@ void TrayModel::Worker()
                 cv_.wait_until(g, retryAt, [&] { return stop_ || !jobs_.empty(); });
             if (stop_)
                 break;
+            catalogGeneration = catalogGeneration_;
             if (jobs_.empty()) {
                 job.refresh = true;
                 retryAt = Clock::time_point::max();
@@ -1344,11 +1343,19 @@ void TrayModel::Worker()
             }
             std::vector<Found> buttons = FindButtons(uia.get(), available);
             const ULONGLONG readMs = GetTickCount64() - findStart;
-            auto appNames = appNames_ ? appNames_() : std::vector<PinnedApp>{};
+            // 目录变更后才重新解析快捷方式。窗口、UIA 和存活身份仍然每次读取。
+            if (appNames_ && labelsGeneration != catalogGeneration) {
+                labels.clear();
+                version.clear();
+                for (const auto& app : appNames_())
+                    if (!app.path.empty() && !app.name.empty())
+                        labels[Lower(AppExecutable(app.path))].push_back(app.name);
+                labelsGeneration = catalogGeneration;
+            }
             if (!job.refresh) {
                 bool ordered = false;
                 std::vector<Record> records;
-                auto match = MatchButtons(buttons, records, ordered, appNames);
+                auto match = MatchButtons(buttons, records, ordered, labels, version);
                 auto resolve = [&]() -> Found* {
                     std::vector<tray::TargetKey> candidates;
                     candidates.reserve(buttons.size());
@@ -1417,7 +1424,7 @@ void TrayModel::Worker()
                     result.attempts.front().status == int32_t(UIA_E_ELEMENTNOTAVAILABLE)) {
                     session = ReadShellSession();
                     buttons = FindButtons(uia.get(), available);
-                    match = MatchButtons(buttons, records, ordered, appNames);
+                    match = MatchButtons(buttons, records, ordered, labels, version);
                     target = resolve();
                     Log(L"tray: click reacquire resolved=%d", target != nullptr);
                     result = tray::Dispatch(job.action, target && target->toolbar, invoke, observe);
@@ -1459,7 +1466,7 @@ void TrayModel::Worker()
             std::vector<Record> records;
             const ULONGLONG readStart = findStart;
             ReadDiagnostics diagnostics;
-            std::vector<int> match = MatchButtons(buttons, records, ordered, appNames, &diagnostics);
+            std::vector<int> match = MatchButtons(buttons, records, ordered, labels, version, &diagnostics);
             if (session != ReadShellSession()) {
                 Log(L"tray: discarded refresh spanning shell replacement");
                 Refresh();

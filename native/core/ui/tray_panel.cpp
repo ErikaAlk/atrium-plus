@@ -299,6 +299,8 @@ void TrayPanel::Open(RECT anchor, RECT bar, HWND previous)
     columns_ = Cols();
     hover_.clear();
     pressed_.clear();
+    pressedIcon_.reset();
+    refreshPending_ = false;
     hoverAnim_.clear();
     openedMs_ = ClockMs();
     model_.Refresh(); // the tooltips and the set change; the panel updates when read
@@ -327,8 +329,11 @@ void TrayPanel::Refresh()
 {
     if (!surface_.Visible())
         return;
-    if (!pressed_.empty())
+    if (!pressed_.empty()) {
+        refreshPending_ = true;
         return; // freeze hit cells until mouse-up
+    }
+    refreshPending_ = false;
     const bool hadIconHover = hover_.starts_with(L"icon:"), hadTip = !tipFor_.empty();
     const auto hoverIdx = IconIndex(hover_), tipIdx = IconIndex(tipFor_);
     const auto hoverTarget = hoverIdx && *hoverIdx < icons_.size() ? std::optional(icons_[*hoverIdx].Target()) : std::nullopt;
@@ -667,6 +672,16 @@ void TrayPanel::Activate(const std::wstring& id, bool right)
     model_.Click(selected, right, cell);
 }
 
+void TrayPanel::EndPress()
+{
+    pressed_.clear();
+    pressedIcon_.reset();
+    surface_.Invalidate();
+    // 模型只在数据改变时发送通知，松开后立即使用按住期间收到的最新列表。
+    if (refreshPending_)
+        Refresh();
+}
+
 bool TrayPanel::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
 {
     POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
@@ -735,10 +750,8 @@ bool TrayPanel::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
     case WM_MOUSELEAVE:
         tracking_ = false;
         HideTip();
-        if (!pressed_.empty()) {
-            pressed_.clear();
-            surface_.Invalidate();
-        }
+        if (!pressed_.empty())
+            EndPress();
         LeaveHover();
         return true;
     case WM_LBUTTONDOWN:
@@ -764,12 +777,9 @@ bool TrayPanel::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
     case WM_LBUTTONUP:
     case WM_RBUTTONUP: {
         std::wstring h = HitAt(pt);
-        bool same = !h.empty() && h == pressed_;
-        pressed_.clear();
-        surface_.Invalidate();
-        if (same)
+        if (!h.empty() && h == pressed_)
             Activate(h, m == WM_RBUTTONUP);
-        pressedIcon_.reset();
+        EndPress();
         return true;
     }
     case WM_KEYDOWN:
