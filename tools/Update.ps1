@@ -21,6 +21,7 @@ $backup = Join-Path $parent "$name.previous-$suffix"
 $saved = Join-Path $parent "$name.saved-$suffix"
 $result = Join-Path $cache 'result.json'
 $claimPath = Join-Path $cache "install-$suffix.json"
+$invalid = Join-Path $cache "invalid-$suffix.json"
 $claimDirectory = Join-Path $cache "package-$suffix"
 $expectedVersion = $env:ATRIUM_EXPECTED_UPDATE_VERSION
 $env:ATRIUM_EXPECTED_UPDATE_VERSION = $null
@@ -34,6 +35,7 @@ $incomingStarted = $false
 $confirmed = $false
 $restored = $false
 $checkingPackage = $false
+$manifestValid = $false
 $installMutex = $null
 $installMutexAcquired = $false
 $started = New-Object 'System.Collections.Generic.List[System.Diagnostics.Process]'
@@ -47,11 +49,11 @@ function Assert-TemporaryPath([string]$Path) {
          (Split-Path -Leaf $absolute) -ne "$name.previous-$suffix")) { throw '更新临时目录无效。' }
 }
 
-function Get-StringSha256Prefix([string]$Text) {
+function Get-StringSha256([string]$Text) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
         $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
-        return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').Substring(0, 16)
+        return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '')
     } finally { $sha.Dispose() }
 }
 
@@ -71,8 +73,10 @@ function Normalize-ManifestRelPath([string]$Rel, [string]$RootDir) {
         throw "安装包清单路径无效：$Rel"
     }
     $norm = $Rel.Replace('/', '\')
-    if ($norm.Split('\') | Where-Object { $_ -eq '' -or $_ -eq '.' -or $_ -eq '..' }) {
-        throw "安装包清单路径越界：$Rel"
+    foreach ($segment in $norm.Split('\')) {
+        if (!$segment -or $segment -match '[. ]$' -or $segment.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+            throw "安装包清单路径越界：$Rel"
+        }
     }
     $fullRoot = $RootDir.TrimEnd('\') + '\'
     $full = [IO.Path]::GetFullPath((Join-Path $RootDir $norm))
@@ -102,7 +106,8 @@ function Read-PackageManifest([string]$RootDir, [string]$Label, [string]$Version
         throw "${Label}的 package-manifest.json 已损坏：$($_.Exception.Message)"
     }
     if ($null -eq $manifest -or (($manifest.schema -isnot [int]) -and ($manifest.schema -isnot [long])) -or
-        $manifest.schema -ne 1 -or [string]::IsNullOrWhiteSpace([string]$manifest.version)) {
+        $manifest.schema -ne 1 -or $manifest.files -isnot [array] -or $manifest.version -isnot [string] -or
+        [string]::IsNullOrWhiteSpace($manifest.version)) {
         throw "${Label}的 package-manifest.json 格式或 schema 不受支持。"
     }
     if ($Version -and $manifest.version -ne $Version -and "$($manifest.version).0" -ne $Version) {
@@ -113,6 +118,7 @@ function Read-PackageManifest([string]$RootDir, [string]$Label, [string]$Version
     $map = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.HashSet[string]]' (
         [StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in $entries) {
+        if ($entry.path -isnot [string] -or $entry.sha256 -isnot [string]) { throw "${Label}清单文件条目无效。" }
         $norm = Normalize-ManifestRelPath ([string]$entry.path) $RootDir
         if ($norm -in @('package-manifest.json', 'development.txt')) { throw "${Label}清单包含保留路径：$norm" }
         if ($map.ContainsKey($norm)) { throw "${Label}的 package-manifest.json 包含重复路径：$norm" }
@@ -125,8 +131,19 @@ function Read-PackageManifest([string]$RootDir, [string]$Label, [string]$Version
 function Assert-PackageHashes([string]$RootDir, $Files) {
     foreach ($rel in $Files.Keys) {
         $full = Join-Path $RootDir $rel
+        Assert-PackagePath $RootDir $rel
         if (!(Test-Path -LiteralPath $full -PathType Leaf)) { throw "新安装包缺少清单文件：$rel" }
         if (!$Files[$rel].Contains((Get-FileSha256 $full))) { throw "新安装包文件校验失败：$rel" }
+    }
+}
+
+function Assert-PackagePath([string]$RootDir, [string]$Relative, [string]$ReadyPath = '') {
+    foreach ($part in $Relative.Split('\')) {
+        $RootDir = [IO.Path]::Combine($RootDir, $part)
+        if ([IO.File]::GetAttributes($RootDir) -band [IO.FileAttributes]::ReparsePoint) {
+            if ($ReadyPath) { [IO.File]::Move($ReadyPath, $invalid) }
+            throw "更新包路径包含重解析点，已保留在 $RootDir。"
+        }
     }
 }
 
@@ -354,10 +371,13 @@ function Claim-PreparedUpdate([string]$StatePath, [string]$ClaimPath, [string]$C
     if ($relative -notmatch '^package-(background|[0-9a-f]{32})(\\unpacked)?(\\Atrium)?$') {
         throw '无法确认已下载更新的目录。'
     }
+    Assert-PackagePath $root $relative $StatePath
     $ready.Directory = $ClaimDirectory
+    $json = $ready | ConvertTo-Json
+    $digest = (Get-StringSha256 $json).ToLowerInvariant()
     $completed = $false
     try {
-        [IO.File]::WriteAllText($ClaimPath, ($ready | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($ClaimPath, $json, [Text.UTF8Encoding]::new($false))
         [IO.Directory]::Move($Package, $ClaimDirectory)
         [IO.File]::Delete($StatePath)
         $completed = $true
@@ -369,7 +389,7 @@ function Claim-PreparedUpdate([string]$StatePath, [string]$ClaimPath, [string]$C
             [IO.File]::Delete($ClaimPath)
         }
     }
-    return $ready.Version
+    return $ready.Version, $digest
 }
 
 function Restore-ClaimedUpdate([string]$StatePath, [string]$ClaimPath) {
@@ -380,14 +400,71 @@ function Restore-ClaimedUpdate([string]$StatePath, [string]$ClaimPath) {
 }
 
 function Remove-ClaimedPackage([string]$ClaimDirectory, $NewFiles, [string]$PackageManifestHash) {
-    foreach ($rel in $NewFiles.Keys) {
-        $path = Join-Path $ClaimDirectory $rel
-        if ([IO.File]::Exists($path)) { Remove-VerifiedFile $path ($NewFiles[$rel] | Select-Object -First 1) }
-        Remove-EmptyParents $ClaimDirectory $rel
+    if (!$manifestValid) { return $false }
+    # 固定每一层目录，按同一个文件句柄校验并删除。无法独占写入和改名权限时保留文件。
+    if (!('Atrium.PackageCache' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
+
+namespace Atrium {
+    public static class PackageCache {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern SafeFileHandle CreateFile(string path, uint access, FileShare share, IntPtr sa, FileMode mode, uint flags, IntPtr template);
+        [DllImport("kernel32.dll")]
+        static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int kind, out ulong info, uint size);
+        [DllImport("kernel32.dll")]
+        static extern bool SetFileInformationByHandle(SafeFileHandle file, int kind, ref byte info, uint size);
+
+        public static bool Remove(string root, Dictionary<string, HashSet<string>> files, string manifestHash) {
+            var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in files.Keys) {
+                for (string dir = Path.GetDirectoryName(file); !String.IsNullOrEmpty(dir) && folders.Add(dir); dir = Path.GetDirectoryName(dir)) { }
+            }
+            return Prune(root, "", files, folders, manifestHash);
+        }
+
+        public static bool RemoveIndex(string path, string hash) {
+            return Prune(path, null, null, null, hash);
+        }
+
+        static bool Prune(string path, string rel, Dictionary<string, HashSet<string>> files, HashSet<string> folders, string metadataHash) {
+            bool directory = rel != null && (rel.Length == 0 || folders.Contains(rel));
+            bool metadata = rel == null || String.Equals(rel, "package-manifest.json", StringComparison.OrdinalIgnoreCase);
+            if (!directory && !metadata && !files.ContainsKey(rel)) return false;
+            const uint readDelete = 0x80010000, openReparsePoint = 0x00200000, backupSemantics = 0x02000000;
+            const int attributeTagInfo = 9, dispositionInfo = 4;
+            using (var file = CreateFile(path, readDelete, FileShare.Read, IntPtr.Zero, FileMode.Open, openReparsePoint | backupSemantics, IntPtr.Zero)) {
+                ulong info;
+                if (file.IsInvalid || !GetFileInformationByHandleEx(file, attributeTagInfo, out info, sizeof(ulong))) return false;
+                var attrs = (FileAttributes)info;
+                if ((attrs & FileAttributes.ReparsePoint) != 0 || directory != ((attrs & FileAttributes.Directory) != 0)) return false;
+                byte delete = 1;
+                if (directory) {
+                    var children = Directory.GetFileSystemEntries(path);
+                    bool empty = children.Length > 0;
+                    foreach (var child in children) {
+                        if (!Prune(child, Path.Combine(rel, Path.GetFileName(child)), files, folders, metadataHash)) empty = false;
+                    }
+                    return empty && SetFileInformationByHandle(file, dispositionInfo, ref delete, sizeof(byte));
+                }
+                using (var stream = new FileStream(file, FileAccess.Read))
+                using (var sha = SHA256.Create()) {
+                    string digest = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+                    if (metadata ? digest != metadataHash : !files[rel].Contains(digest)) return false;
+                    return SetFileInformationByHandle(file, dispositionInfo, ref delete, sizeof(byte));
+                }
+            }
+        }
     }
-    $manifest = Join-Path $ClaimDirectory 'package-manifest.json'
-    if ([IO.File]::Exists($manifest)) { Remove-VerifiedFile $manifest $PackageManifestHash }
-    Remove-EmptyDirectoryIfEmpty $ClaimDirectory
+}
+'@
+    }
+    return [Atrium.PackageCache]::Remove($ClaimDirectory, $NewFiles, $PackageManifestHash)
 }
 
 try {
@@ -395,7 +472,7 @@ try {
         !$package.StartsWith($cache + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '更新目录无效。' }
     Assert-TemporaryPath $incoming
     Assert-TemporaryPath $backup
-    $installHash = Get-StringSha256Prefix ($install.ToUpperInvariant())
+    $installHash = (Get-StringSha256 ($install.ToUpperInvariant())).Substring(0, 16)
     $installMutex = New-Object System.Threading.Mutex($false, "Local\Atrium.Update.Install.$installHash")
     $installMutexAcquired = Enter-UpdateMutex $installMutex 0
     if (!$installMutexAcquired) { throw '当前安装目录正在执行另一项更新或卸载，请等待其完成后重试。' }
@@ -408,18 +485,24 @@ try {
     $downloadMutex = New-Object System.Threading.Mutex($false, "Local\Atrium.Update.$installHash")
     if (!(Enter-UpdateMutex $downloadMutex 30000)) { throw '后台更新仍在准备，请稍后重试。' }
     try {
-        $version = Claim-PreparedUpdate $StatePath $claimPath $claimDirectory $package $expectedVersion
+        $version, $claimHash = Claim-PreparedUpdate $StatePath $claimPath $claimDirectory $package $expectedVersion
         $claimed = $true
         $sourceRelative = $package.Substring($cache.Length + 1)
         $package = $claimDirectory
         Remove-EmptyParents $cache $sourceRelative
     } finally { $downloadMutex.ReleaseMutex() }
     $checkingPackage = $true
-    $packageManifestHash = Get-FileSha256 (Join-Path $package 'package-manifest.json')
-    $newFiles = Read-PackageManifest $package '新安装包' -Version $version
+    Assert-PackagePath $cache "package-$suffix\package-manifest.json"
+    $catalog = Join-Path $package 'package-manifest.json'
+    $catalogGuard = [IO.File]::OpenRead($catalog)
+    try {
+        $packageManifestHash = Get-FileSha256 $catalog
+        $newFiles = Read-PackageManifest $package '新安装包' -Version $version
+    } finally { $catalogGuard.Dispose() }
     if (!$newFiles.ContainsKey('Atrium.exe') -or !$newFiles.ContainsKey('Settings\Atrium.Settings.exe')) {
         throw '更新包清单缺少 Atrium 程序文件，请重新下载。'
     }
+    $manifestValid = $true
     Assert-PackageHashes $package $newFiles
     $checkingPackage = $false
     $oldManifestPath = Join-Path $install 'package-manifest.json'
@@ -664,14 +747,21 @@ try {
             if ($backupRemains) { $failure += " 旧版副本位于 $backup。" }
         }
     }
-    Write-Result $failure
-    if ($claimed -and !$confirmed) {
-        if ($checkingPackage -and !$readFailure) {
-            [IO.File]::Delete($claimPath)
-        } elseif (Enter-UpdateMutex $downloadMutex 30000) {
-            try {
-                $superseded = !(Restore-ClaimedUpdate $StatePath $claimPath)
-            } finally { $downloadMutex.ReleaseMutex() }
+    if ($claimed -and $checkingPackage -and !$readFailure) {
+        $cleaned = $false
+        try {
+            [IO.File]::Move($claimPath, $invalid)
+            $cleaned = Remove-ClaimedPackage $claimDirectory $newFiles $packageManifestHash
+            if ($cleaned) { [void][Atrium.PackageCache]::RemoveIndex($invalid, $claimHash) }
+        } finally {
+            if (!$cleaned) { $failure += " 无法核实或已修改的文件保留在 $claimDirectory。" }
+            Write-Result $failure
+        }
+    } else {
+        Write-Result $failure
+        if ($claimed -and !$confirmed -and (Enter-UpdateMutex $downloadMutex 30000)) {
+            try { $superseded = !(Restore-ClaimedUpdate $StatePath $claimPath) }
+            finally { $downloadMutex.ReleaseMutex() }
         }
     }
 } finally {
@@ -695,8 +785,9 @@ try {
     }
     if ($claimed -and ($confirmed -or $superseded)) {
         try {
-            [IO.File]::Delete($claimPath)
-            Remove-ClaimedPackage $claimDirectory $newFiles $packageManifestHash
+            if (Remove-ClaimedPackage $claimDirectory $newFiles $packageManifestHash) {
+                [void][Atrium.PackageCache]::RemoveIndex($claimPath, $claimHash)
+            }
         } catch { Write-Warning $_.Exception.Message }
     }
     foreach ($process in $started) { $process.Dispose() }
