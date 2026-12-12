@@ -1,8 +1,12 @@
 // Arquivos — gerenciador de arquivos no estilo do Finder (shell próprio, fase 4).
 // Declarações compartilhadas entre os arquivos de src/finder.
 #pragma once
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <ole2.h>
 #include <d2d1_1.h>

@@ -4326,7 +4326,8 @@ static void DrawGoTo(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColor
     }
     for (int k = 4; k >= 1; k--) {  // sombra
         br->SetColor(D2D1::ColorF(0, 0, 0, g_dark ? 0.10f : 0.05f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 1.5f, r.top - k + 4, r.right + k * 1.5f, r.bottom + k * 2.5f), 16 + k, 16 + k), br);
+        const float radius = 16.0f + float(k);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 1.5f, r.top - k + 4, r.right + k * 1.5f, r.bottom + k * 2.5f), radius, radius), br);
     }
     br->SetColor(g_dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f, 1) : D2D1::ColorF(0.98f, 0.98f, 0.98f, 1));
     dc->FillRoundedRectangle(D2D1::RoundedRect(r, 16, 16), br);
@@ -5844,7 +5845,7 @@ static D2D1_RECT_F PickOkRect() {
     if (tahoe::On()) return { s.width - 110, y - 15, s.width - 16, y + 15 };  // cápsula do Tahoe
     return { s.width - 104, y - 14, s.width - 16, y + 14 };
 }
-static D2D1_RECT_F PickCancelRect() { auto o = PickOkRect(); float w = tahoe::On() ? 104 : 98; return { o.left - w, o.top, o.left - 10, o.bottom }; }
+static D2D1_RECT_F PickCancelRect() { auto o = PickOkRect(); float w = tahoe::On() ? 104.0f : 98.0f; return { o.left - w, o.top, o.left - 10, o.bottom }; }
 static D2D1_RECT_F PickTypeRect() {
     auto s = ClientDip(); float y = s.height - Lay::STATUS_H / 2;
     float left = Lay::SIDEBAR_W + 16 + (g_pick.mode == 1 ? 330 : 0);

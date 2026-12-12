@@ -1,7 +1,11 @@
 // Menu de contexto próprio sobre as extensões reais do Windows (ver context_menu.h).
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <windowsx.h>
 #include <shlobj.h>

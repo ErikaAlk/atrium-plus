@@ -3,8 +3,12 @@
 // no meio. O Finder desenha na hora (pastacor::Draw); para a mesa, o Explorador e as janelas de abrir/salvar
 // também mostrarem, é gerado um .ico em %APPDATA%\Shell\pastas e gravado como ícone da pasta (desktop.ini).
 // Escolhas em %APPDATA%\Shell\pastas-cor.txt (caminho TAB cor TAB emoji).
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <shlobj.h>
 #include <shlwapi.h>
