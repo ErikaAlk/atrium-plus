@@ -24,6 +24,7 @@ $backupStarted = $false
 $incomingStarted = $false
 $confirmed = $false
 $restored = $false
+$checkingPackage = $false
 $installMutex = $null
 $installMutexAcquired = $false
 $started = New-Object 'System.Collections.Generic.List[System.Diagnostics.Process]'
@@ -100,6 +101,7 @@ function Read-PackageManifest([string]$RootDir, [string]$Label, [switch]$VerifyH
         [StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in $entries) {
         $norm = Normalize-ManifestRelPath ([string]$entry.path) $RootDir
+        if ($norm -in @('package-manifest.json', 'development.txt')) { throw "${Label}清单包含保留路径：$norm" }
         if ($map.ContainsKey($norm)) { throw "${Label}的 package-manifest.json 包含重复路径：$norm" }
         $expected = [string]$entry.sha256
         Add-ExpectedHash $map $norm $expected
@@ -154,8 +156,8 @@ function Resolve-LegacyHashCatalog([string]$ExplicitPath, [string[]]$DefaultCand
 function Get-PackageFileOwnership([string]$Rel, [string]$FullPath, $ExpectedHashes, $NewFiles) {
     if ($null -eq $ExpectedHashes -or !$ExpectedHashes.ContainsKey($Rel)) { return 'Unowned' }
     $actualSha = Get-FileSha256 $FullPath
+    if ($NewFiles.ContainsKey($Rel) -and $NewFiles[$Rel].Contains($actualSha)) { return 'Unchanged' }
     if ($ExpectedHashes[$Rel].Contains($actualSha)) { return 'Owned' }
-    if ($NewFiles.ContainsKey($Rel) -and $NewFiles[$Rel].Contains($actualSha)) { return 'Owned' }
     return 'Modified'
 }
 
@@ -186,28 +188,13 @@ function Move-SingleFile(
     $maxTries = if ($BestEffort) { 3 } else { 6 }
     for ($try = 1; ; $try++) {
         try {
-            Move-Item -LiteralPath $Source -Destination $Destination -Force
+            # 检查后新出现的同名文件也要保留。
+            [IO.File]::Move($Source, $Destination)
             break
-        } catch [UnauthorizedAccessException] {
-            try {
-                if (Test-Path -LiteralPath $Destination -PathType Leaf) {
-                    $attrs = [IO.File]::GetAttributes($Destination)
-                    if ($attrs -band [IO.FileAttributes]::ReadOnly) {
-                        [IO.File]::SetAttributes($Destination, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
-                    }
-                }
-                Move-Item -LiteralPath $Source -Destination $Destination -Force
-                break
-            } catch {
-                if ($try -lt $maxTries) { Start-Sleep -Milliseconds 300; continue }
-                $message = "无法替换 $Source（$($_.Exception.Message.TrimEnd('。', '.'))），请关闭正在使用它的程序后重试。"
-                if ($BestEffort) { if ($Errors) { $Errors.Add($message) }; break }
-                throw $message
-            }
         } catch {
             if ($try -lt $maxTries) { Start-Sleep -Milliseconds 300; continue }
             $message = "无法替换 $Source（$($_.Exception.Message.TrimEnd('。', '.'))），请关闭正在使用它的程序后重试。"
-            if ($BestEffort) { if ($Errors) { $Errors.Add($message) }; break }
+            if ($BestEffort) { $Errors.Add($message); break }
             throw $message
         }
     }
@@ -267,50 +254,16 @@ function Start-Verified([string]$Executable, [string]$Kind, [string]$Arguments) 
     } finally { $ready.Dispose() }
 }
 
-function Get-InstallProcesses {
-    $prefix = $install + '\'
-    $byId = @{}
-    foreach ($process in @(Get-Process -ErrorAction SilentlyContinue)) {
-        try {
-            if ($process.Id -ne $PID -and $process.Path -and
-                $process.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
-                $byId[$process.Id] = [pscustomobject]@{ Process = $process; Path = $process.Path }
-            }
-        } catch { }
+function Get-ProgramProcesses([string]$Executable) {
+    $programName = [IO.Path]::GetFileNameWithoutExtension($Executable)
+    Get-Process -Name $programName -ErrorAction SilentlyContinue | Where-Object {
+        [string]::Equals($_.Path, $Executable, [StringComparison]::OrdinalIgnoreCase)
     }
-    try {
-        foreach ($cim in @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)) {
-            $procId = [int]$cim.ProcessId
-            if ($procId -ne $PID -and $cim.ExecutablePath -and
-                $cim.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and !$byId.ContainsKey($procId)) {
-                $process = Get-Process -Id $procId -ErrorAction SilentlyContinue
-                if ($process) { $byId[$procId] = [pscustomobject]@{ Process = $process; Path = $cim.ExecutablePath } }
-            }
-        }
-    } catch { }
-    return @($byId.Values)
 }
 
-function Stop-InstallProcesses([int]$WaitMilliseconds, [System.Diagnostics.Process[]]$Tracked = @()) {
-    for ($pass = 1; $pass -le 2; $pass++) {
-        $byId = @{}
-        foreach ($process in @($Tracked) + @(Get-InstallProcesses | ForEach-Object { $_.Process })) {
-            try {
-                if ($process -and $process.Id -ne $PID -and !$process.HasExited -and !$byId.ContainsKey($process.Id)) { $byId[$process.Id] = $process }
-            } catch { }
-        }
-        $processes = @($byId.Values)
-        if ($processes.Count -eq 0) { return }
-        if ($pass -eq 1 -and $WaitMilliseconds -gt 0) {
-            $until = [DateTime]::UtcNow.AddMilliseconds($WaitMilliseconds)
-            while ([DateTime]::UtcNow -lt $until) {
-                $alive = $false; foreach ($process in $processes) { try { if (!$process.HasExited) { $alive = $true; break } } catch { } }
-                if (!$alive) { break }; Start-Sleep -Milliseconds 100
-            }
-        }
-        foreach ($process in $processes) {
-            try { if (!$process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue; [void]$process.WaitForExit(3000) } } catch { }
-        }
+function Assert-FinderClosed {
+    if (Get-ProgramProcesses (Join-Path $install 'Finder\AtriumFinder.exe')) {
+        throw '请等待访达完成文件操作，关闭此安装目录的访达窗口后重试更新。'
     }
 }
 
@@ -333,14 +286,21 @@ try {
         $installMutexAcquired = $true
     }
     if (!$installMutexAcquired) { throw '当前安装目录正在执行另一项更新或卸载，请等待其完成后重试。' }
-    foreach ($root in @($install, $package)) {
-        if (!(Test-Path -LiteralPath (Join-Path $root 'Atrium.exe')) -or
-            !(Test-Path -LiteralPath (Join-Path $root 'Settings\Atrium.Settings.exe'))) { throw '找不到完整的 Atrium 程序文件。' }
-    }
+    $coreExe = Join-Path $install 'Atrium.exe'
+    $settingsExe = Join-Path $install 'Settings\Atrium.Settings.exe'
+    if (![IO.File]::Exists($coreExe) -or ![IO.File]::Exists($settingsExe)) { throw '找不到完整的 Atrium 程序文件。' }
+    Assert-FinderClosed
+    $checkingPackage = $true
+    $packageManifestHash = Get-FileSha256 (Join-Path $package 'package-manifest.json')
     $newFiles = Read-PackageManifest $package '新安装包' -VerifyHashes
+    if (!$newFiles.ContainsKey('Atrium.exe') -or !$newFiles.ContainsKey('Settings\Atrium.Settings.exe')) {
+        throw '更新包清单缺少 Atrium 程序文件，请重新下载。'
+    }
+    $checkingPackage = $false
     $oldManifestPath = Join-Path $install 'package-manifest.json'
     $hasOldManifest = Test-Path -LiteralPath $oldManifestPath -PathType Leaf
     if ($hasOldManifest) {
+        $installedManifestHash = Get-FileSha256 $oldManifestPath
         $ownedHashes = Read-PackageManifest $install '当前安装目录'
     } else {
         $catalogCandidates = @((Join-Path $package 'Settings\legacy-manifests.json'), (Join-Path $PSScriptRoot 'legacy-manifests.json'))
@@ -349,6 +309,7 @@ try {
     $toBackup = New-Object 'System.Collections.Generic.List[string]'
     $toBackupSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $retired = New-Object 'System.Collections.Generic.List[string]'
+    $unchanged = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $conflicts = New-Object 'System.Collections.Generic.List[string]'
     $existingFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($file in @(Get-ChildItem -LiteralPath $install -Recurse -File -Force)) {
@@ -360,7 +321,9 @@ try {
             continue
         }
         $ownership = Get-PackageFileOwnership $rel $file.FullName $ownedHashes $newFiles
-        if ($ownership -eq 'Owned') {
+        if ($ownership -eq 'Unchanged') {
+            [void]$unchanged.Add($rel)
+        } elseif ($ownership -eq 'Owned') {
             $toBackup.Add($rel); [void]$toBackupSet.Add($rel)
             if (!$newFiles.ContainsKey($rel)) { $retired.Add($rel) }
         } elseif ($ownership -eq 'Modified') {
@@ -370,6 +333,7 @@ try {
         }
     }
     foreach ($rel in $newFiles.Keys) {
+        if ($unchanged.Contains($rel)) { continue }
         $parts = $rel.Split('\')
         for ($i = 0; $i -lt $parts.Length - 1; $i++) {
             $anc = ($parts[0..$i]) -join '\'
@@ -394,6 +358,7 @@ try {
     New-Item -ItemType Directory -Path $incoming | Out-Null
     $incomingFiles = New-Object 'System.Collections.Generic.List[string]'
     foreach ($rel in @($newFiles.Keys) + @('package-manifest.json')) {
+        if ($unchanged.Contains($rel)) { continue }
         $src = Join-Path $package $rel
         $dst = Join-Path $incoming $rel
         $dstDir = Split-Path -Parent $dst
@@ -403,10 +368,13 @@ try {
         Copy-Item -LiteralPath $src -Destination $dst -Force
         $incomingFiles.Add($rel)
     }
+    if ((Get-FileSha256 (Join-Path $incoming 'package-manifest.json')) -cne $packageManifestHash) {
+        throw '更新包清单在准备期间发生变化，请重新检查更新。'
+    }
     $settingsProcess = Get-Process -Id $WaitForProcessId -ErrorAction SilentlyContinue
     if ($settingsProcess -and !$settingsProcess.WaitForExit(30000)) { throw '设置中心尚未退出，更新未安装。' }
-    $coreExe = Join-Path $install 'Atrium.exe'
-    $coreRunning = @(Get-InstallProcesses | Where-Object { $_.Path -and [string]::Equals($_.Path, $coreExe, [StringComparison]::OrdinalIgnoreCase) })
+    Assert-FinderClosed
+    $coreRunning = @(Get-ProgramProcesses $coreExe)
     if ($StartCore -eq '1' -or $coreRunning.Count -gt 0) {
         $quit = Start-Process -FilePath $coreExe -ArgumentList '--exit' -WorkingDirectory $workingDirectory -WindowStyle Hidden -PassThru
         try {
@@ -414,7 +382,12 @@ try {
         } finally { $quit.Dispose() }
         $coreStopped = $true
     }
-    Stop-InstallProcesses -WaitMilliseconds 5000
+    foreach ($exe in @($coreExe, $settingsExe)) {
+        foreach ($process in @(Get-ProgramProcesses $exe)) {
+            if (!$process.WaitForExit(5000)) { throw "请关闭 $exe 后重试更新。" }
+        }
+    }
+    Assert-FinderClosed
     Assert-TemporaryPath $backup
     Assert-TemporaryPath $incoming
     $backupStarted = $true
@@ -423,6 +396,12 @@ try {
     foreach ($rel in $toBackup) {
         Move-SingleFile (Join-Path $install $rel) (Join-Path $backup $rel)
         $backedUp.Add($rel)
+        $backupHash = Get-FileSha256 (Join-Path $backup $rel)
+        if ($rel -ieq 'package-manifest.json') {
+            if ($backupHash -cne $installedManifestHash) { throw '安装清单在更新期间发生变化。' }
+        } elseif (!$ownedHashes[$rel].Contains($backupHash)) {
+            throw "文件在更新期间发生变化：$rel"
+        }
     }
     $incomingStarted = $true
     $placed = New-Object 'System.Collections.Generic.List[string]'
@@ -450,6 +429,10 @@ try {
         Move-SingleFile (Join-Path $incoming $rel) $target
         $placed.Add($rel)
     }
+    # 复核实际安装内容，包括等待退出期间可能变化的文件。
+    foreach ($rel in $newFiles.Keys) {
+        if (!$newFiles[$rel].Contains((Get-FileSha256 (Join-Path $install $rel)))) { throw "安装后文件校验失败：$rel" }
+    }
     if ($StartCore -eq '1') { Start-Verified (Join-Path $install 'Atrium.exe') 'Core' '' }
     $settingsArguments = if ($StartCore -eq '1') { '--page about --require-core-ready' } else { '--page about' }
     Start-Verified (Join-Path $install 'Settings\Atrium.Settings.exe') 'Settings' $settingsArguments
@@ -469,17 +452,41 @@ try {
     Write-Result ''
 } catch {
     $failure = $_.Exception.Message
+    if ($checkingPackage -and [IO.File]::Exists($StatePath)) {
+        $ready = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ([string]::Equals($ready.Directory, $package, [StringComparison]::OrdinalIgnoreCase)) {
+            Remove-Item -LiteralPath $StatePath -Force
+        }
+    }
     if ($backupStarted -and !$confirmed) {
         $rollbackErrors = New-Object 'System.Collections.Generic.List[string]'
         if ($incomingStarted) {
             try {
                 $newCore = Join-Path $install 'Atrium.exe'
-                if ($StartCore -eq '1' -and (Test-Path -LiteralPath $newCore)) {
+                if ($started.Count -and $StartCore -eq '1' -and (Test-Path -LiteralPath $newCore)) {
                     $quit = Start-Process -FilePath $newCore -ArgumentList '--exit' -WorkingDirectory $workingDirectory -WindowStyle Hidden -PassThru
                     try { [void]$quit.WaitForExit(8000) } finally { $quit.Dispose() }
                 }
             } catch { }
-            try { Stop-InstallProcesses -WaitMilliseconds 3000 -Tracked @($started) } catch { }
+            try {
+                foreach ($process in $started) {
+                    if (!$process.WaitForExit(3000)) {
+                        $process.Kill()
+                        [void]$process.WaitForExit(3000)
+                    }
+                }
+                if ($started.Count) {
+                    $children = Get-CimInstance -ClassName Win32_Process -Filter "Name='Atrium.exe' OR Name='Atrium.Settings.exe'" |
+                        Where-Object { $_.ParentProcessId -in $started.Id -and $_.ExecutablePath -in @($coreExe, $settingsExe) }
+                    foreach ($child in $children) {
+                        $worker = Get-ProgramProcesses $child.ExecutablePath | Where-Object { $_.Id -eq $child.ProcessId }
+                        if ($worker -and !$worker.WaitForExit(3000)) {
+                            $worker.Kill()
+                            [void]$worker.WaitForExit(3000)
+                        }
+                    }
+                }
+            } catch { $rollbackErrors.Add($_.Exception.Message) }
             try {
                 Assert-TemporaryPath $incoming
                 foreach ($rel in $placed) {

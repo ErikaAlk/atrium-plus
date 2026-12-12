@@ -127,7 +127,9 @@ public sealed partial class MainWindow
         string? failText = null;
         try
         {
-            failText = ReleaseInstaller.ReadFailure() is { } failure ? Loc.F("Update not installed: {0}", failure) : null;
+            string? failure = await Task.Run(ReleaseInstaller.ReadFailure, cancel.Token);
+            if (cancel.IsCancellationRequested) return;
+            failText = failure != null ? Loc.F("Update not installed: {0}", failure) : null;
             await RefreshDownloadAsync();
             if (cancel.IsCancellationRequested) return;
             if (_preparedRelease != null)
@@ -140,8 +142,9 @@ public sealed partial class MainWindow
             }
             if (failText != null) UpdateAvailableButton.Visibility = Visibility.Visible;
             else if (_transferStatus is { CanRetry: false }) await QueueDownloadAsync(null);
+            if (cancel.IsCancellationRequested || _preparedRelease != null) return;
             var release = await ReleaseInfo.FetchLatestAsync(cancel.Token);
-            if (cancel.IsCancellationRequested) return;
+            if (cancel.IsCancellationRequested || _preparedRelease != null) return;
             if (release == null)
             {
                 UpdateAvailableButton.Visibility = failText != null ? Visibility.Visible : Visibility.Collapsed;
@@ -157,8 +160,15 @@ public sealed partial class MainWindow
             _latestRelease = release;
             ShowInstallAction();
             ReleaseLinks.Visibility = Visibility.Visible;
-            if (failText == null && comparison > 0 && release.Download != null) await QueueDownloadAsync(release);
-            else if (failText == null && _transferStatus != null) UpdateStatus.Text = _transferStatus.Text;
+            if (failText == null && comparison > 0 && release.Download != null &&
+                (_transferStatus == null || _transferStatus.CanRetry || release.Version > _transferStatus.Version))
+            {
+                await QueueDownloadAsync(release);
+            }
+            else if (failText == null && _transferStatus != null)
+            {
+                UpdateStatus.Text = _transferStatus.Text;
+            }
         }
         catch (Exception error) when (error is HttpRequestException or OperationCanceledException
             or JsonException or FormatException or InvalidOperationException or KeyNotFoundException or IOException or UnauthorizedAccessException)

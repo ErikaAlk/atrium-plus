@@ -151,6 +151,13 @@ function Get-PackageFileOwnership([string]$Rel, [string]$FullPath, $ExpectedHash
     return 'Modified'
 }
 
+function Assert-FinderClosed([string]$Executable) {
+    $active = Get-Process -Name 'AtriumFinder' -ErrorAction SilentlyContinue | Where-Object {
+        [string]::Equals($_.Path, $Executable, [StringComparison]::OrdinalIgnoreCase)
+    }
+    if ($active) { throw '请等待访达完成文件操作，关闭此安装目录的访达窗口后重试卸载。' }
+}
+
 function Remove-PackageFile([string]$Path) {
     if (!(Test-Path -LiteralPath $Path -PathType Leaf)) { return }
     try {
@@ -239,6 +246,8 @@ try {
         }
     }
 
+    $finder = Join-Path $installRoot 'Finder\AtriumFinder.exe'
+    Assert-FinderClosed $finder
     $settings = @(Get-Process -Name 'Atrium.Settings' -ErrorAction SilentlyContinue | Where-Object {
         try { $_.Path -and [string]::Equals($_.Path, $settingsExe, [StringComparison]::OrdinalIgnoreCase) } catch { $false }
     })
@@ -246,14 +255,10 @@ try {
         try {
             if ($Confirmed) {
                 [AtriumUninstallNative]::PostCloseForUninstall($process.Id)
-                if (!$process.WaitForExit(1000)) {
-                    [void]$process.CloseMainWindow()
-                    if (!$process.WaitForExit(9000)) { throw '请关闭 Atrium Plus 设置中心后重试。' }
-                }
             } else {
                 [void]$process.CloseMainWindow()
-                if (!$process.WaitForExit(10000)) { throw '请关闭 Atrium Plus 设置中心后重试。' }
             }
+            if (!$process.WaitForExit(10000)) { throw '请关闭 Atrium Plus 设置中心后重试。' }
         } finally { $process.Dispose() }
     }
     $quit = Start-Process -FilePath $coreExe -ArgumentList '--exit' -WindowStyle Hidden -PassThru
@@ -261,6 +266,11 @@ try {
         if (!$quit.WaitForExit(15000) -or $quit.ExitCode -ne 0) { throw 'Atrium Plus 未能退出，请关闭后重试。' }
     } finally { $quit.Dispose() }
 
+    Assert-FinderClosed $finder
+    if ($seenFiles.Contains($finder)) {
+        $restore = Start-Process -FilePath $finder -ArgumentList '--restore-default' -WindowStyle Hidden -Wait -PassThru
+        if ($restore.ExitCode) { throw "无法还原访达的文件夹关联（$($restore.ExitCode)）。" }
+    }
     $shell = New-Object -ComObject WScript.Shell
     $programs = [Environment]::GetFolderPath('Programs')
     foreach ($name in @('Atrium Plus.lnk', 'Atrium.lnk', 'Atrium.Core.lnk')) {
@@ -283,18 +293,17 @@ try {
         Remove-ItemProperty -LiteralPath $runKey -Name Atrium
     }
 
-    $finder = Join-Path $installRoot 'Finder\AtriumFinder.exe'
-    if ($filesToDelete.Contains($finder)) {
-        $restore = Start-Process -FilePath $finder -ArgumentList '--restore-default' -WindowStyle Hidden -Wait -PassThru
-        if ($restore.ExitCode) { throw "无法还原访达的文件夹关联（$($restore.ExitCode)）。" }
-    }
+    $packageDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($file in $filesToDelete) {
         Remove-PackageFile $file
+        $dir = [IO.Path]::GetDirectoryName($file)
+        while ($dir -and $dir -ine $installRoot -and $packageDirs.Add($dir)) {
+            $dir = [IO.Path]::GetDirectoryName($dir)
+        }
     }
-    foreach ($dir in @(Get-ChildItem -LiteralPath $installRoot -Recurse -Directory -Force |
-        Sort-Object { $_.FullName.Length } -Descending)) {
-        if (!(Get-ChildItem -LiteralPath $dir.FullName -Force | Select-Object -First 1)) {
-            try { [IO.Directory]::Delete($dir.FullName, $false) } catch { }
+    foreach ($dir in @($packageDirs | Sort-Object Length -Descending)) {
+        if (!(Get-ChildItem -LiteralPath $dir -Force | Select-Object -First 1)) {
+            try { [IO.Directory]::Delete($dir, $false) } catch { }
         }
     }
     $appKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Atrium'

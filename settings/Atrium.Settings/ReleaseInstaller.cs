@@ -20,7 +20,7 @@ internal static class ReleaseInstaller
     private static string WorkDirectory => Path.Combine(CacheDirectory, "package-background");
     internal static string ResultPath => Path.Combine(CacheDirectory, "result.json");
     private sealed record Download(ReleaseInfo Release, Guid Job, string? Error = null);
-    internal sealed record TransferStatus(string Text, bool CanRetry = false);
+    internal sealed record TransferStatus(Version Version, string Text, bool CanRetry = false);
 
     internal static Prepared? ReadPrepared(Version current) =>
         ReadPrepared(current, CacheDirectory, StatePath);
@@ -78,24 +78,32 @@ internal static class ReleaseInstaller
     {
         var download = ReadDownload();
         if (download == null || download.Release.Version <= CurrentVersion) return null;
-        if (download.Error != null) return new(Loc.T("Could not prepare the update. Try again."), true);
+        var version = download.Release.Version;
+        if (download.Error != null) return new(version, Loc.T("Could not prepare the update. Try again."), true);
         using var job = BitsTransfer.Open(download.Job);
         if (job == null)
         {
             return File.Exists(Path.Combine(WorkDirectory, "release.zip"))
-            ? new(Loc.T("Preparing the update…")) : new(Loc.T("The download did not finish. Try again."), true);
+            ? new(version, Loc.T("Preparing the update…")) : new(version, Loc.T("The download did not finish. Try again."), true);
         }
 
-        if (job.CurrentState == BitsTransfer.State.Error) return new(Loc.T("The background download failed. Try again."), true);
-        if (job.CurrentState == BitsTransfer.State.Transferred) return new(Loc.T("Preparing the update…"));
-        if (job.CurrentState == BitsTransfer.State.TransientError) return new(Loc.T("Waiting to resume the background download…"));
+        var state = job.CurrentState;
+        if (state == BitsTransfer.State.Error) return new(version, Loc.T("The background download failed. Try again."), true);
+        if (state == BitsTransfer.State.Transferred) return new(version, Loc.T("Preparing the update…"));
+        if (state == BitsTransfer.State.TransientError) return new(version, Loc.T("Waiting to resume the background download…"));
         var progress = job.CurrentProgress;
-        return new(progress.Total is > 0 and < ulong.MaxValue
+        return new(version, progress.Total is > 0 and < ulong.MaxValue
             ? Loc.F("Downloading in background… {0}%", Math.Min(100, progress.Transferred * 100 / progress.Total)) : Loc.T("Downloading in background…"));
     }
 
     private static Version CurrentVersion => typeof(ReleaseInstaller).Assembly.GetName().Version!;
-    private static Download? ReadDownload() => ReadJson<Download>(DownloadPath);
+    private static Download? ReadDownload()
+    {
+        var download = ReadJson<Download>(DownloadPath);
+        if (download != null && (download.Job == Guid.Empty || download.Release is not { Version: not null, Download.IsAbsoluteUri: true }))
+            throw new JsonException(Loc.F("The update state is empty or incomplete: {0}", Path.GetFileName(DownloadPath)));
+        return download;
+    }
     private static T? ReadJson<T>(string path)
     {
         try

@@ -1,5 +1,6 @@
-param([Parameter(Mandatory)][string]$Executable, [Parameter(Mandatory)][string]$Destination)
+﻿param([Parameter(Mandatory)][string]$Executable, [Parameter(Mandatory)][string]$Destination)
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $folder = New-Item -ItemType Directory -Force -Path (Join-Path $Destination 'Finder')
 Copy-Item -LiteralPath (Join-Path $root 'native/finder/icons') -Destination $folder -Recurse -Force
@@ -18,3 +19,4 @@ try {
         }
     }
 } finally { $zip.Dispose(); $stream.Dispose() }
+& (Join-Path $PSScriptRoot 'verify-finder.ps1') -Directory $folder.FullName

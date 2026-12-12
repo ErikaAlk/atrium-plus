@@ -1,4 +1,4 @@
-param([string]$CandidateZipPath = '')
+﻿param([string]$CandidateZipPath = '')
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'package-ownership.fixtures.ps1')
 $project = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -454,15 +454,21 @@ static class Stub {
         [void](Write-Utf8Bytes (Join-Path $c.Install 'retired-dir\old.txt') 'retire-dir')
         [void](Write-Utf8Bytes (Join-Path $c.Package 'Settings\shared.dll') 'shared-v2')
         [void](Write-Utf8Bytes (Join-Path $c.Package 'Settings\new-only.dll') 'added-v2')
+        $license = Join-Path $project 'LICENSE'
+        Copy-Item -LiteralPath $license -Destination $c.Install
+        Copy-Item -LiteralPath $license -Destination $c.Package
         Write-TestManifest $c.Install '2.8.0'; Write-TestManifest $c.Package '2.9.0'
         $bRoot = Write-Utf8Bytes (Join-Path $c.Install 'user-note.txt') 'keep-user-note'
         $bSet = Write-Utf8Bytes (Join-Path $c.Install 'Settings\custom.ini') 'keep-custom'
         $bLoc = Write-Utf8Bytes (Join-Path $c.Install 'locales\user.json') '{"u":1}'
         [void]$tracked.Add((Start-Process -FilePath (Join-Path $c.Install 'Atrium.exe') -WindowStyle Hidden -PassThru))
         Wait-Log $c.Log 'v1:Atrium\.exe:start'
-        Invoke-Updater $c
+        # 允许核验相同的文件，但禁止替换它。
+        $lockedLicense = [IO.File]::OpenRead((Join-Path $c.Install 'LICENSE'))
+        try { Invoke-Updater $c } finally { $lockedLicense.Dispose() }
         $res = Get-Content -LiteralPath $c.Result -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($res.error -ne '') { throw "Case 7a failed: $($res.error)" }
+        Assert-SameBytes (Join-Path $c.Install 'LICENSE') ([IO.File]::ReadAllBytes($license)) 'Case 7a'
         if ((Test-Path -LiteralPath (Join-Path $c.Install 'Settings\old-only.dll')) -or
             (Test-Path -LiteralPath (Join-Path $c.Install 'retired-dir'))) { throw 'Case 7a: retired file/dir remained' }
         if (!(Test-Path -LiteralPath (Join-Path $c.Install 'Settings\new-only.dll'))) { throw 'Case 7a: new file missing' }
