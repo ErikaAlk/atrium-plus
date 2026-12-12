@@ -148,6 +148,7 @@ internal static class ReleaseInstaller
         string? cache = null;
         Mutex? mutex = null;
         bool acquired = false;
+        bool published = false;
         try
         {
             cache = CacheDirectory;
@@ -162,7 +163,8 @@ internal static class ReleaseInstaller
             acquired = true;
             // Read once. Error reporting must not depend on the same corrupt or
             // inaccessible state that brought us into the catch branch.
-            var ready = ReadPreparedRecovering(CurrentVersion);
+            var previous = ReadPreparedRecovering(new Version(0, 0));
+            var ready = previous != null && Version.Parse(previous.Version) > CurrentVersion ? previous : null;
             if (args[0] == "--queue-update")
             {
                 var release = JsonSerializer.Deserialize<ReleaseInfo>(Convert.FromBase64String(args[1]))
@@ -190,13 +192,20 @@ internal static class ReleaseInstaller
                 Finish(pending);
             }
 
+            // 只在持有下载互斥量且新状态已经发布时清理原来指向的包。
+            if (previous != null && !File.Exists(DownloadPath) && ReadPrepared(CurrentVersion) is { } current
+                && !string.Equals(previous.Directory, current.Directory, StringComparison.OrdinalIgnoreCase))
+            {
+                published = true;
+                ReleaseValidation.RemoveSupersededPackage(cache, previous.Directory, previous.Version);
+            }
             return 0;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or COMException or JsonException
             or FormatException or InvalidOperationException or ArgumentException or InvalidDataException or NotSupportedException)
         {
             App.LogCrash(error);
-            if (cache != null)
+            if (cache != null && !published)
             {
                 try
                 {

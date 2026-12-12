@@ -21,6 +21,7 @@ $backup = Join-Path $parent "$name.previous-$suffix"
 $saved = Join-Path $parent "$name.saved-$suffix"
 $result = Join-Path $cache 'result.json'
 $claimPath = Join-Path $cache "install-$suffix.json"
+$claimDirectory = Join-Path $cache "package-$suffix"
 $expectedVersion = $env:ATRIUM_EXPECTED_UPDATE_VERSION
 $env:ATRIUM_EXPECTED_UPDATE_VERSION = $null
 $claimed = $false
@@ -303,14 +304,34 @@ function Enter-UpdateMutex([Threading.Mutex]$Mutex, [int]$Timeout) {
     catch [System.Threading.AbandonedMutexException] { return $true }
 }
 
-function Claim-PreparedUpdate([string]$StatePath, [string]$ClaimPath, [string]$Package, [string]$ExpectedVersion) {
+function Claim-PreparedUpdate([string]$StatePath, [string]$ClaimPath, [string]$ClaimDirectory, [string]$Package, [string]$ExpectedVersion) {
     $ready = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
     if (![string]::Equals($ready.Directory, $Package, [StringComparison]::OrdinalIgnoreCase) -or
         [string]::IsNullOrWhiteSpace($ready.Version) -or
         ($ExpectedVersion -and $ready.Version -ne $ExpectedVersion)) {
         throw '已准备的更新发生变化，请重新检查更新。'
     }
-    [IO.File]::Move($StatePath, $ClaimPath)
+    # 旧版下载器会重新创建 package-background。认领时连同内容一起移出原目录。
+    $root = Split-Path -Parent $StatePath
+    $relative = $Package.Substring($root.Length + 1)
+    if ($relative -notmatch '^package-(background|[0-9a-f]{32})(\\unpacked)?(\\Atrium)?$') {
+        throw '无法确认已下载更新的目录。'
+    }
+    $ready.Directory = $ClaimDirectory
+    $completed = $false
+    try {
+        [IO.File]::WriteAllText($ClaimPath, ($ready | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+        [IO.Directory]::Move($Package, $ClaimDirectory)
+        [IO.File]::Delete($StatePath)
+        $completed = $true
+    } finally {
+        if (!$completed) {
+            if ([IO.Directory]::Exists($ClaimDirectory) -and ![IO.Directory]::Exists($Package)) {
+                [IO.Directory]::Move($ClaimDirectory, $Package)
+            }
+            [IO.File]::Delete($ClaimPath)
+        }
+    }
     return $ready.Version
 }
 
@@ -330,8 +351,11 @@ try {
     $downloadMutex = New-Object System.Threading.Mutex($false, "Local\Atrium.Update.$installHash")
     if (!(Enter-UpdateMutex $downloadMutex 30000)) { throw '后台更新仍在准备，请稍后重试。' }
     try {
-        $version = Claim-PreparedUpdate $StatePath $claimPath $package $expectedVersion
+        $version = Claim-PreparedUpdate $StatePath $claimPath $claimDirectory $package $expectedVersion
         $claimed = $true
+        $sourceRelative = $package.Substring($cache.Length + 1)
+        $package = $claimDirectory
+        Remove-EmptyParents $cache $sourceRelative
     } finally { $downloadMutex.ReleaseMutex() }
     $checkingPackage = $true
     $packageManifestHash = Get-FileSha256 (Join-Path $package 'package-manifest.json')
@@ -611,15 +635,16 @@ try {
             catch { Write-Warning $_.Exception.Message }
         }
     }
-    if ($confirmed) {
-        $work = $package
-        while ($work.StartsWith($cache + '\', [StringComparison]::OrdinalIgnoreCase) -and (Split-Path -Parent $work) -ne $cache) {
-            $work = Split-Path -Parent $work
-        }
-        $absoluteWork = [IO.Path]::GetFullPath($work)
-        if ((Split-Path -Parent $absoluteWork) -eq $cache -and (Split-Path -Leaf $absoluteWork) -match '^package-(background|[0-9a-f]{32})$') {
-            try { Remove-Item -LiteralPath $absoluteWork -Recurse -Force } catch { Write-Warning $_.Exception.Message }
-        }
+    if ($confirmed -and $claimed) {
+        try {
+            foreach ($rel in $newFiles.Keys) {
+                $path = Join-Path $claimDirectory $rel
+                Remove-VerifiedFile $path ($newFiles[$rel] | Select-Object -First 1)
+                Remove-EmptyParents $claimDirectory $rel
+            }
+            Remove-VerifiedFile (Join-Path $claimDirectory 'package-manifest.json') $packageManifestHash
+            Remove-EmptyDirectoryIfEmpty $claimDirectory
+        } catch { Write-Warning $_.Exception.Message }
     }
     foreach ($process in $started) { $process.Dispose() }
     if ($downloadMutex) { $downloadMutex.Dispose() }

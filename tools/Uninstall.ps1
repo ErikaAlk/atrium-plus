@@ -151,29 +151,45 @@ function Assert-FinderClosed([string]$Executable) {
     if ($active) { throw '请等待访达完成文件操作，关闭此安装目录的访达窗口后重试卸载。' }
 }
 
-function Remove-PackageFile([string]$Path, [string]$ExpectedHash, $Preserved) {
-    if (!(Test-Path -LiteralPath $Path -PathType Leaf)) { return }
-    $pending = Join-Path ([IO.Path]::GetDirectoryName($Path)) ('.atrium-uninstall-' + [Guid]::NewGuid().ToString('N'))
-    [IO.File]::Move($Path, $pending)
-    try {
-        # 文件改名后原路径可以再次写入。只清理已经核实内容的这份文件。
-        $guard = [IO.File]::Open($pending, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
-        try {
-            if ((Get-FileSha256 $pending) -ceq $ExpectedHash) {
-                Remove-Item -LiteralPath $pending -Force
-            } elseif (![IO.File]::Exists($Path) -and ![IO.Directory]::Exists($Path)) {
-                [IO.File]::Move($pending, $Path)
-                $Preserved.Add($Path)
-            }
-        } finally { $guard.Dispose() }
-    } finally {
+function Protect-PackageFiles($Files, $Guards) {
+    # 任何文件仍有写入者时，原路径和注册信息均保持不变。
+    foreach ($path in $Files) {
+        $Guards[$path] = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+    }
+}
+
+function Stage-PackageFiles($Files, $Hashes, $Guards, $Staged, $Preserved) {
+    foreach ($path in $Files) {
+        $pending = Join-Path ([IO.Path]::GetDirectoryName($path)) ('.atrium-uninstall-' + [Guid]::NewGuid().ToString('N'))
+        $Guards[$path].Dispose()
+        [IO.File]::Move($path, $pending)
+        $Staged.Add($path, $pending)
+        $Guards[$path] = [IO.File]::Open($pending, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+        if ((Get-FileSha256 $pending) -ceq $Hashes[$path]) { continue }
+        if (![IO.File]::Exists($path) -and ![IO.Directory]::Exists($path)) {
+            [IO.File]::Move($pending, $path)
+            $Preserved.Add($path)
+        } else { $Preserved.Add($pending) }
+        $Staged.Remove($path)
+    }
+}
+
+function Restore-StagedFiles($Staged, $Preserved) {
+    foreach ($path in $Staged.Keys) {
+        $pending = $Staged[$path]
+        if (![IO.File]::Exists($pending)) { continue }
+        if (![IO.File]::Exists($path) -and ![IO.Directory]::Exists($path)) {
+            Rename-Item -LiteralPath $pending -NewName ([IO.Path]::GetFileName($path)) -ErrorAction Continue
+        }
         if ([IO.File]::Exists($pending)) { $Preserved.Add($pending) }
     }
 }
 
 $installMutex = $null
 $installMutexAcquired = $false
-$failed = $false
+$failure = $null
+$guards = @{}
+$staged = @{}
 $preserved = New-Object 'System.Collections.Generic.List[string]'
 try {
     $installRoot = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\')
@@ -286,11 +302,13 @@ try {
     }
 
     Assert-FinderClosed $finder
+    Protect-PackageFiles $filesToDelete $guards
     if ($verifiedHashes.ContainsKey($finder)) {
         if ((Get-FileSha256 $finder) -cne $verifiedHashes[$finder]) { throw "访达文件已经改变，已保留在 $finder。" }
         $restore = Start-Process -FilePath $finder -ArgumentList '--restore-default' -WindowStyle Hidden -Wait -PassThru
         if ($restore.ExitCode) { throw "无法还原访达的文件夹关联（$($restore.ExitCode)）。" }
     }
+    Stage-PackageFiles $filesToDelete $verifiedHashes $guards $staged $preserved
     $shell = New-Object -ComObject WScript.Shell
     $programs = [Environment]::GetFolderPath('Programs')
     foreach ($name in @('Atrium Plus.lnk', 'Atrium.lnk', 'Atrium.Core.lnk')) {
@@ -315,7 +333,10 @@ try {
 
     $packageDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($file in $filesToDelete) {
-        Remove-PackageFile $file $verifiedHashes[$file] $preserved
+        if (!$staged.ContainsKey($file)) { continue }
+        Remove-Item -LiteralPath $staged[$file] -Force
+        $guards[$file].Dispose()
+        $staged.Remove($file)
         $dir = [IO.Path]::GetDirectoryName($file)
         while ($dir -and $dir -ine $installRoot -and $packageDirs.Add($dir)) {
             $dir = [IO.Path]::GetDirectoryName($dir)
@@ -337,20 +358,21 @@ try {
     }
 }
 catch {
-    $failed = $true
-    if ($Quiet) {
-        [Console]::Error.WriteLine($_.Exception.Message)
-    } else {
-        [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Atrium Plus', 'OK', 'Error')
-    }
+    $failure = $_.Exception.Message
 }
 finally {
+    foreach ($guard in $guards.Values) { $guard.Dispose() }
+    Restore-StagedFiles $staged $preserved
     if ($installMutexAcquired) { try { $installMutex.ReleaseMutex() } catch { } }
     if ($installMutex) { $installMutex.Dispose() }
+    if ($null -ne $failure) {
+        if ($Quiet) { [Console]::Error.WriteLine($failure) }
+        else { [void][Windows.Forms.MessageBox]::Show($failure, 'Atrium Plus', 'OK', 'Error') }
+    }
     if ($preserved.Count) {
         $message = "卸载期间发生变化或无法核验的文件已保留在：`r`n" + ($preserved -join "`r`n")
         if ($Quiet) { [Console]::Error.WriteLine($message) }
         else { [void][Windows.Forms.MessageBox]::Show($message, 'Atrium Plus', 'OK', 'Information') }
     }
 }
-if ($failed) { exit 1 }
+if ($null -ne $failure) { exit 1 }

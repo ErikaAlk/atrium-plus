@@ -80,6 +80,76 @@ internal static class ReleaseValidation
         return new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart, info.FilePrivatePart);
     }
 
+    private sealed record ManifestFile(string Path, string Sha256);
+    private sealed record PackageManifest(int Schema, string Version, ManifestFile[] Files);
+
+    internal static void RemoveSupersededPackage(string cache, string directory, string version)
+    {
+        string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        string[] segments = Path.GetRelativePath(cache, root).Split(Path.DirectorySeparatorChar);
+        if (!segments[0].StartsWith("package-", StringComparison.OrdinalIgnoreCase)) return;
+        bool legacy = segments[0].Equals("package-background", StringComparison.OrdinalIgnoreCase);
+        if (!legacy && !Guid.TryParseExact(segments[0][8..], "N", out _)) return;
+        if (segments is not ([_] or [_, "Atrium"] or [_, "unpacked"] or [_, "unpacked", "Atrium"])) return;
+        string parent = cache;
+        foreach (string segment in segments)
+        {
+            parent = Path.Combine(parent, segment);
+            if (!Directory.Exists(parent) || File.GetAttributes(parent).HasFlag(FileAttributes.ReparsePoint)) return;
+        }
+        string manifestPath = Path.Combine(root, "package-manifest.json");
+        if (!File.Exists(manifestPath) || File.GetAttributes(manifestPath).HasFlag(FileAttributes.ReparsePoint)) return;
+        // 删除前确认每个文件和每层目录都来自同一份清单，并禁止并发写入。
+        var guards = new List<FileStream>();
+        var directories = new List<string> { root };
+        try
+        {
+            var manifestFile = File.Open(manifestPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            guards.Add(manifestFile);
+            var manifest = JsonSerializer.Deserialize<PackageManifest>(manifestFile, JsonSerializerOptions.Web);
+            if (manifest is not { Schema: 1, Files.Length: > 0 } || (manifest.Version != version && manifest.Version + ".0" != version)) return;
+            var expected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in manifest.Files)
+            {
+                if (entry == null || string.IsNullOrWhiteSpace(entry.Path) || !expected.TryAdd(entry.Path, entry.Sha256)) return;
+                for (string? dir = Path.GetDirectoryName(entry.Path); !string.IsNullOrEmpty(dir) && parents.Add(dir); dir = Path.GetDirectoryName(dir)) { }
+            }
+            if (!expected.ContainsKey("Atrium.exe") || !expected.ContainsKey(@"Settings\Atrium.Settings.exe")) return;
+            for (int i = 0; i < directories.Count; i++)
+            {
+                foreach (string path in Directory.EnumerateFileSystemEntries(directories[i]))
+                {
+                    var attributes = File.GetAttributes(path);
+                    if (attributes.HasFlag(FileAttributes.ReparsePoint)) return;
+                    string relative = Path.GetRelativePath(root, path);
+                    if (attributes.HasFlag(FileAttributes.Directory))
+                    {
+                        if (!parents.Remove(relative)) return;
+                        directories.Add(path);
+                    }
+                    else if (!path.Equals(manifestPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!expected.Remove(relative, out string? digest)) return;
+                        var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                        guards.Add(stream);
+                        if (!Convert.ToHexString(SHA256.HashData(stream)).Equals(digest, StringComparison.OrdinalIgnoreCase)) return;
+                    }
+                }
+            }
+            if (expected.Count != 0 || parents.Count != 0) return;
+            foreach (var stream in guards) File.Delete(stream.Name);
+        }
+        finally { foreach (var stream in guards) stream.Dispose(); }
+        for (int i = directories.Count - 1; i >= 0; i--) Directory.Delete(directories[i]);
+        for (int i = 1; i < segments.Length; i++)
+        {
+            parent = Path.GetDirectoryName(parent)!;
+            if (Directory.EnumerateFileSystemEntries(parent).Any()) break;
+            Directory.Delete(parent);
+        }
+    }
+
     internal static void SaveJsonAtomic<T>(string path, T value)
     {
         if (Path.GetDirectoryName(Path.GetFullPath(path)) is { Length: > 0 } dir)
