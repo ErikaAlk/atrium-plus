@@ -30,7 +30,7 @@ internal static class OfflineSettingsChecks
         var read = first.GetAsync();
         Check((await earlier).Succeeded && (await later).Succeeded && (await read)?.Saved.Height == 88 &&
               SettingsPersistence.ReadSettings(path).Height == 88, "连续提交后读取最后一次写入");
-        Check(!SettingsPersistence.TryWriteSnapshot(path, oldSnapshot.Contents!, oldSnapshot) && SettingsPersistence.ReadSettings(path).Height == 88 &&
+        Check(!SettingsFileSnapshot.TryWrite(path, oldSnapshot.Contents!, oldSnapshot) && SettingsPersistence.ReadSettings(path).Height == 88 &&
             !Directory.EnumerateFiles(Path.GetDirectoryName(path)!, Path.GetFileName(path) + ".*.tmp").Any(),
             "临时文件写入期间发生变更，保留新文件并清除本次临时文件");
         var edit = loaded.Saved.Clone();

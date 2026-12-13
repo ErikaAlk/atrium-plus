@@ -469,7 +469,7 @@ void DesktopBackdrop::WallpaperLoop(Wallpaper& work)
         COLORREF bg = 0;
         dw->GetPosition(&pos);
         dw->GetBackgroundColor(&bg);
-        const auto screens = WallpaperScreens(*dw.get());
+        const auto screens = WallpaperScreens(*dw);
         RECT virt{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), 0, 0};
         virt.right = virt.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
         virt.bottom = virt.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
