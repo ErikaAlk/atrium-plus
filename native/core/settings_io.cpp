@@ -118,14 +118,8 @@ void InspectSettingsFile(const std::wstring& path, SettingsDocument& file)
     }
     if (!exists)
         return;
-    if (bytes.size() >= 3 && bytes.starts_with("\xEF\xBB\xBF"))
-        bytes.erase(0, 3);
-    if (bytes.empty()) {
-        state = SettingsFileState::Unreadable;
-        return;
-    }
     text = Utf8ToWideText(std::move(bytes));
-    if (text.empty()) {
+    if (text.empty() || text.front() == L'\uFEFF') {
         state = SettingsFileState::Unreadable;
         return;
     }

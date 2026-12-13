@@ -369,6 +369,12 @@ internal sealed partial class CoreClient : IDisposable
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
+            if (e is SettingsReadException)
+            {
+                _needsFileRead = true;
+                ConnectionError = ReadError;
+                return new CommitResult(CommitStatus.Error, Error: ConnectionError);
+            }
             return new CommitResult(CommitStatus.Error, Error: e.Message);
         }
         finally
@@ -484,8 +490,12 @@ internal sealed partial class CoreClient : IDisposable
             entered = true;
             var disk = await Task.Run(() => ReadFile(_settingsPath));
             if (_lifetime.IsCancellationRequested || _connectionLost || _pipe != null) return null;
-            if (disk?.Contents != _fileSnapshot?.Contents) Interlocked.Increment(ref _externalVersion);
-            _fileSnapshot = disk;
+            if (_fileSnapshot?.Contents != null && disk is { Contents: null }) disk = null;
+            if (disk != null)
+            {
+                if (disk.Contents != _fileSnapshot?.Contents) Interlocked.Increment(ref _externalVersion);
+                _fileSnapshot = disk;
+            }
             _needsFileRead = disk == null;
             ConnectionError = disk == null ? ReadError : null;
             return disk?.Settings;

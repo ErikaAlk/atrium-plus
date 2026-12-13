@@ -23,12 +23,16 @@ internal static class OfflineSettingsChecks
         Check(!(await second.CommitAsync(new())).Succeeded && File.ReadAllBytes(path).SequenceEqual(original), "解除占用后必须重新载入");
         var loaded = await second.GetAsync() ?? throw new InvalidOperationException("无法重新载入离线文件");
         Check(loaded.Saved.Height == 71 && second.CanSave, "重新载入原设置");
+        var oldSnapshot = SettingsPersistence.ReadSnapshot(path) ?? throw new InvalidOperationException("无法读取保存前的文件");
 
         var earlier = first.CommitAsync(new BarSettings { Height = 44, Pins = [] });
         var later = first.CommitAsync(new BarSettings { Height = 88, Pins = [] });
         var read = first.GetAsync();
         Check((await earlier).Succeeded && (await later).Succeeded && (await read)?.Saved.Height == 88 &&
               SettingsPersistence.ReadSettings(path).Height == 88, "连续提交后读取最后一次写入");
+        Check(!SettingsPersistence.TryWriteSnapshot(path, oldSnapshot.Contents!, oldSnapshot) && SettingsPersistence.ReadSettings(path).Height == 88 &&
+            !Directory.EnumerateFiles(Path.GetDirectoryName(path)!, Path.GetFileName(path) + ".*.tmp").Any(),
+            "临时文件写入期间发生变更，保留新文件并清除本次临时文件");
         var edit = loaded.Saved.Clone();
         edit.ShowClock = !edit.ShowClock;
         var conflict = await second.CommitAsync(edit);
@@ -39,6 +43,14 @@ internal static class OfflineSettingsChecks
         session.ApplyConflict(conflict.ServerSaved!, 0, null);
         Check(session.Draft.Height == 88 && session.Draft.ShowClock == edit.ShowClock &&
               (await second.CommitAsync(session.Draft)).Succeeded, "合并两边的修改后重新保存");
+        var baseline = new BarSettings { Pins = [new("A", @"C:\A.exe", "", ""), new("B", @"C:\B.exe", "", "")] };
+        var preview = baseline.Clone();
+        preview.Pins!.RemoveAt(0);
+        var cleared = new BarSettings { Pins = [] };
+        var pins = new SettingsSession();
+        pins.ApplyInitialState(baseline, preview, null, 1);
+        Check(pins.ApplyExternalChange(cleared, 2) && !pins.HasUnsavedChanges && pins.NeedsPreview(preview) && !pins.NeedsPreview(cleared),
+            "外部清空固定项时同步任务栏中残留的预览");
         var enabled = await first.KeepAssociatedFinderEnabledAsync();
         Check(enabled is { Saved.Finder: true, Saved.Height: 88 } && enabled.Saved.ShowClock == edit.ShowClock,
             "恢复访达时保留其他窗口写入的字段");
@@ -56,12 +68,22 @@ internal static class OfflineSettingsChecks
         finally { File.SetAttributes(path, attributes); }
         Check(!(await second.CommitAsync(edit)).Succeeded && (await second.GetAsync())?.Saved.Height == 91,
             "恢复写入失败后不能用原窗口的旧高度覆盖新值");
+        File.Move(path, path + ".moving");
+        Check(!(await second.CommitAsync(edit)).Succeeded && await second.GetAsync() == null && !second.CanSave && !File.Exists(path),
+            "已读过的配置被临时移走时禁止重新创建");
+        File.Move(path + ".moving", path);
+        Check((await second.GetAsync())?.Saved.Height == 91 && second.CanSave, "原配置归位后重新载入");
         File.WriteAllBytes(path, []);
+        Check(!(await second.CommitAsync(edit)).Succeeded && !second.CanSave && second.ShouldReconnect && new FileInfo(path).Length == 0,
+            "提交时遇到空文件，停用保存并安排重新载入");
         Check(await second.GetAsync() == null && !second.CanSave, "正在编辑的空文件不能视为首次启动");
         File.WriteAllBytes(path, [0xEF, 0xBB, 0xBF]);
         Check(await second.GetAsync() == null && !second.CanSave, "不能用默认配置覆盖只有 UTF-8 前导码的文件");
+        File.WriteAllBytes(path, [0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF, 123, 125]);
+        Check(await second.GetAsync() == null && !second.CanSave, "拒绝包含重复前导码的配置");
         File.WriteAllText(path, """{"version":2,"height":70}""", new System.Text.UTF8Encoding(true));
-        Check((await second.GetAsync())?.Saved is { HideTaskbar: false, Height: 70 }, "旧配置保留系统任务栏且允许 UTF-8 前导码");
+        Check((await second.GetAsync())?.Saved is { HideTaskbar: false, Height: 70 } && second.CanSave && !second.ShouldReconnect,
+            "旧配置保留系统任务栏且允许 UTF-8 前导码，恢复读取后重新允许保存");
         File.WriteAllBytes(path, [123, 34, 255, 34, 58, 49, 125]);
         Check(await second.GetAsync() == null && !second.CanSave, "拒绝非法 UTF-8");
         File.WriteAllText(path, "{}", System.Text.Encoding.Unicode);

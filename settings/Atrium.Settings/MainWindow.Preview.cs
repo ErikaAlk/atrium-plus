@@ -582,7 +582,7 @@ public sealed partial class MainWindow
             if (version != _layoutVersion) continue;
             _widgetLayout = layout;
             ShowWidgetMap();
-            break;
+            if (_widgetLayout != null) break;
         }
         _readingLayout = false;
     }

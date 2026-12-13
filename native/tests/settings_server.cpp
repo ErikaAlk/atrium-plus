@@ -185,7 +185,7 @@ void CheckExternalSettings(atrium::SettingsServer& server, const fs::path& path,
           "external changes made while preparing a replacement are protected");
     Check(atrium::WriteTextFile(path.wstring(), L"{"), "start an external edit");
     Check(!server.Modify([](atrium::Settings& s) { s.margin = 18; }) && ReadBytes(path) == "{", "do not replace incomplete external edits");
-    for (const auto* partial : {L"", L"\uFEFF"}) {
+    for (const auto* partial : {L"", L"\uFEFF", L"\uFEFF\uFEFF{}"}) {
         Check(atrium::WriteTextFile(path.wstring(), partial), "truncate during an edit");
         const auto truncated = ReadBytes(path);
         Check(Transact(pipe, get, reply) && server.Current().height == 83 && !server.Modify([](atrium::Settings& s) { s.margin = 20; }) &&

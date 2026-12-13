@@ -590,6 +590,8 @@ internal sealed class BarSettings
 
 internal sealed record SettingsFileSnapshot(BarSettings Settings, string? Contents, double Version = 0, bool Corrupt = false);
 
+internal sealed class SettingsReadException(string message) : IOException(message);
+
 internal static class SettingsPersistence
 {
     private static readonly SemaphoreSlim WriteGate = new(1, 1);
@@ -601,25 +603,32 @@ internal static class SettingsPersistence
         return reader.ReadToEnd();
     }
 
-    public static void WriteAtomicText(string path, string text)
+    public static void WriteAtomicText(string path, string text) => TryWriteSnapshot(path, text, null);
+
+    internal static bool TryWriteSnapshot(string path, string text, SettingsFileSnapshot? expected)
     {
         string full = Path.GetFullPath(path);
         string tmp = $"{full}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+        bool created = false;
         try
         {
             byte[] bytes = new UTF8Encoding(false).GetBytes(text);
             using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
+                created = true;
                 stream.Write(bytes, 0, bytes.Length);
                 stream.Flush(flushToDisk: true);
             }
-            File.Move(tmp, full, overwrite: true);
+            // 外部编辑器不持有本程序的互斥锁。临时文件写完后再次核对已读版本。
+            if (expected?.Contents != null && ReadSnapshotText(full, out _) != expected.Contents)
+                return false;
+            File.Move(tmp, full, overwrite: expected == null || expected.Contents != null);
+            created = false;
+            return true;
         }
-        catch
+        finally
         {
-            try { File.Delete(tmp); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            throw;
+            if (created) File.Delete(tmp);
         }
     }
 
@@ -660,20 +669,26 @@ internal static class SettingsPersistence
     public static BarSettings ReadSettings(string path) =>
         ReadSnapshot(path)?.Settings ?? throw new IOException(path);
 
-    public static SettingsFileSnapshot? ReadSnapshot(string path, bool backupOnRead = true)
+    private static string? ReadSnapshotText(string path, out bool missing)
     {
-        string text;
+        missing = false;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-            text = ReadUtf8(path);
+            return ReadUtf8(path);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or DecoderFallbackException)
         {
-            // 缺失表示首次启动。读取失败时禁止把默认值作为已有设置提交。
-            return e is FileNotFoundException ? new(new(), null) : null;
+            missing = e is FileNotFoundException;
+            return null;
         }
-        if (text.Length == 0) return null;
+    }
+
+    public static SettingsFileSnapshot? ReadSnapshot(string path, bool backupOnRead = true)
+    {
+        string? text = ReadSnapshotText(path, out bool missing);
+        if (missing) return new(new(), null);
+        if (string.IsNullOrEmpty(text) || text[0] == '\uFEFF') return null;
         try
         {
             if (JsonNode.Parse(text) is JsonObject obj)
@@ -702,8 +717,14 @@ internal static class SettingsPersistence
         WriteGate.Wait();
         try
         {
-            var disk = ReadSnapshot(path, backupOnRead: false) ?? throw new IOException(Format(formatError,
-                "The settings file could not be read. Saving is disabled until the file can be loaded."));
+            SettingsFileSnapshot ReadCurrent()
+            {
+                var snapshot = ReadSnapshot(path, backupOnRead: false);
+                if (snapshot == null || (expected?.Contents != null && snapshot.Contents == null))
+                    throw new SettingsReadException(Format(formatError, "The settings file could not be read. Saving is disabled until the file can be loaded."));
+                return snapshot;
+            }
+            var disk = ReadCurrent();
             if (expected != null && disk.Contents != expected.Contents) return (disk, true, false);
             if (disk.Version > BarSettings.CurrentVersion)
             {
@@ -714,7 +735,7 @@ internal static class SettingsPersistence
             if (disk.Corrupt && !(backupCorrupt != null ? backupCorrupt(path) : TryBackupCorrupt(path)))
                 throw new IOException(Format(formatError, "Could not back up corrupt settings file {0} before saving; original file was kept.", path));
             string json = s.ToJson().ToJsonString();
-            WriteAtomicText(path, json);
+            if (!TryWriteSnapshot(path, json, disk)) return (ReadCurrent(), true, false);
             return (new(s, json, BarSettings.CurrentVersion), false, disk.Settings.StartOnLogin != s.StartOnLogin);
         }
         finally

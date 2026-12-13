@@ -6,11 +6,14 @@ public sealed partial class MainWindow
 {
     private DispatcherTimer? _reconnectTimer;
     private bool _reconnecting;
+    private FileSystemWatcher? _settingsWatcher;
+    private int _settingsReload;
 
-    private MainWindow ReloadSavedLanguage()
+    private MainWindow UseSavedLanguage()
     {
+        if (_updatesClosed || !_settingsLoaded || !RootGrid.IsLoaded || Loc.UsesLanguage(_session.Saved.Language)) return this;
         Loc.Apply(_session.Saved.Language);
-        return App.ReloadWindow(7, _session.Draft, _session.Saved);
+        return App.ReloadWindow(_page, _session.Draft, _session.Saved);
     }
 
     private async Task ConnectAndLoadAsync()
@@ -41,7 +44,7 @@ public sealed partial class MainWindow
     private void OnSettingsRootLoaded(object sender, RoutedEventArgs args)
     {
         RootGrid.Loaded -= OnSettingsRootLoaded;
-        SignalReadyWhenLoaded();
+        if (UseSavedLanguage() == this) SignalReadyWhenLoaded();
     }
 
     private void SignalReadyWhenLoaded()
@@ -55,16 +58,48 @@ public sealed partial class MainWindow
         long draftBefore = _session.DraftVersion;
         var state = await _client.GetAsync();
         if (_updatesClosed || _session.Closed || state == null) return;
-        bool preview = _settingsLoaded || _session.HasUnsavedChanges
-            ? _session.ApplyReconnectSnapshot(state.Saved, state.Current, state.InstanceId, state.Revision, draftBefore)
-            : _session.ApplyInitialState(state.Saved, state.Current, state.InstanceId, state.Revision);
+        if (_settingsLoaded || _session.HasUnsavedChanges)
+            _session.ApplyReconnectSnapshot(state.Saved, state.Current, state.InstanceId, state.Revision, draftBefore);
+        else
+            _session.ApplyInitialState(state.Saved, state.Current, state.InstanceId, state.Revision);
         LoadIntoControls();
         _settingsLoaded = true;
         CenterScroll.IsEnabled = InspectorScroll.IsEnabled = true;
         WatchSettingsFile();
         UpdateButtons();
-        if (preview && !_session.HasPinOverflow) SchedulePreview();
+        if (!_closePending && _dialog == null && UseSavedLanguage() != this) return;
+        if (state.FromCore && _session.NeedsPreview(state.Current)) SchedulePreview();
         SignalReadyWhenLoaded();
+    }
+
+    private void WatchSettingsFile()
+    {
+        string? dir = Path.GetDirectoryName(CoreClient.SettingsPath);
+        if (_settingsWatcher != null || dir == null || !Directory.Exists(dir)) return;
+        _settingsWatcher = new FileSystemWatcher(dir, "settings.json")
+        {
+            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
+        };
+        void OnChanged(object _1, FileSystemEventArgs _2) => DispatcherQueue.TryEnqueue(ReloadExternal);
+        _settingsWatcher.Changed += OnChanged;
+        _settingsWatcher.Created += OnChanged;
+        _settingsWatcher.Renamed += OnChanged;
+        _settingsWatcher.EnableRaisingEvents = true;
+    }
+
+    private async void ReloadExternal()
+    {
+        int id = ++_settingsReload;
+        await Task.Delay(120);
+        if (_saveTask is { } saving) await saving;
+        if (id != _settingsReload || _updatesClosed || _session.Closed || !_client.Connected) return;
+        var state = await _client.GetAsync();
+        if (id != _settingsReload || _updatesClosed || _session.Closed || state is not { FromCore: true }) return;
+        if (!_session.ApplyExternalChange(state.Saved, state.Revision)) return;
+        LoadIntoControls();
+        UpdateButtons();
+        if (!_closePending && _dialog == null && UseSavedLanguage() != this) return;
+        if (_previewBusy || _session.NeedsPreview(state.Current)) SchedulePreview();
     }
 
     private void FinishCoreChange(bool watch = false)

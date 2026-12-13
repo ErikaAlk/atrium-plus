@@ -516,41 +516,6 @@ public sealed partial class MainWindow : Window, IDisposable
         finally { FinishCoreChange(watch: true); }
     }
 
-    // ---- Changes made elsewhere ----
-
-    // The core writes settings.json for changes made at the bar (its menu, the control centre):
-    // what changed there comes into the controls, the edits made here meanwhile stay.
-    private FileSystemWatcher? _settingsWatcher;
-    private int _settingsReload;
-
-    private void WatchSettingsFile()
-    {
-        string? dir = Path.GetDirectoryName(CoreClient.SettingsPath);
-        if (_settingsWatcher != null || dir == null || !Directory.Exists(dir)) return;
-        _settingsWatcher = new FileSystemWatcher(dir, "settings.json")
-        {
-            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
-            EnableRaisingEvents = true,
-        };
-        void OnChanged(object _1, FileSystemEventArgs _2) => DispatcherQueue.TryEnqueue(ReloadExternal);
-        _settingsWatcher.Changed += OnChanged;
-        _settingsWatcher.Created += OnChanged;
-        _settingsWatcher.Renamed += (_, _) => DispatcherQueue.TryEnqueue(ReloadExternal);
-    }
-
-    private async void ReloadExternal()
-    {
-        int id = ++_settingsReload;
-        await Task.Delay(120); // one reload for a burst of writes
-        if (id != _settingsReload || _updatesClosed || _session.Closed || !_client.Connected) return;
-        var state = await _client.GetAsync();
-        if (id != _settingsReload || _updatesClosed || _session.Closed || state is not { FromCore: true }) return;
-        if (!_session.ApplyExternalChange(state.Saved, state.Revision)) return;
-        LoadIntoControls();
-        UpdateButtons();
-        if (_session.HasUnsavedChanges && !_session.HasPinOverflow) SchedulePreview(); // the edits made here, over the new state
-    }
-
     // ---- Controls <-> settings ----
 
     private void LoadIntoControls()
@@ -1149,7 +1114,6 @@ public sealed partial class MainWindow : Window, IDisposable
         var sent = _session.Draft.Clone();
         string? instanceId = _session.InstanceId;
         ulong revision = _session.Revision;
-        string previousLanguage = _session.Saved.Language;
         bool restoreFinder = !sent.Finder && _session.Saved.Finder;
         if (restoreFinder && !await RunFinderAssociationAsync(false, verifyOnly: true)) return false;
         if (_updatesClosed || _session.Closed || !CanSaveSettings) return false;
@@ -1160,13 +1124,12 @@ public sealed partial class MainWindow : Window, IDisposable
             _session.ApplyConflict(result.ServerSaved, result.Revision, result.InstanceId);
             LoadIntoControls();
             UpdateButtons();
-            if (_session.HasPinOverflow) { ShowPinOverflow(); ShowStatus(_client.Connected); return false; }
+            if (_session.HasPinOverflow) { UseSavedLanguage().ShowPinOverflow(); return false; }
+            SchedulePreview();
             if (_session.HasUnsavedChanges)
             {
-                SchedulePreview();
-                ShowMessage(InfoBarSeverity.Warning, Loc.T("Settings changed elsewhere"),
+                UseSavedLanguage().ShowMessage(InfoBarSeverity.Warning, Loc.T("Settings changed elsewhere"),
                     Loc.T("The core settings changed before saving. Your unsubmitted edits were kept; review them and click Save again."));
-                ShowStatus(_client.Connected);
                 return false;
             }
         }
@@ -1183,7 +1146,7 @@ public sealed partial class MainWindow : Window, IDisposable
             }
             RefreshFinder();
             UpdateButtons();
-            var window = previousLanguage == _session.Saved.Language ? this : ReloadSavedLanguage();
+            var window = UseSavedLanguage();
             window.ShowMessage(InfoBarSeverity.Error, Loc.T("Could not change folder associations"), recovery == null
                 ? Loc.T("Finder could not be re-enabled. Restore the Windows folder associations before opening folders.")
                 : Loc.T("Finder remains enabled because Windows could not restore the previous folder associations."));
@@ -1191,12 +1154,10 @@ public sealed partial class MainWindow : Window, IDisposable
         }
         if (_updatesClosed || _session.Closed) return false;
         RefreshFinder();
-        // The settings window's XAML is Chinese source text: re-create it in
-        // the new language, carrying edits made while the save was in flight.
-        if (previousLanguage != _session.Saved.Language && (!_closePending || _session.HasUnsavedChanges))
+        var windowAfterSave = _closePending && !_session.HasUnsavedChanges ? this : UseSavedLanguage();
+        if (windowAfterSave != this)
         {
-            var window = ReloadSavedLanguage();
-            if (result.Warning is { } message) window.ShowMessage(InfoBarSeverity.Warning, Loc.T("Settings saved"), message);
+            if (result.Warning is { } message) windowAfterSave.ShowMessage(InfoBarSeverity.Warning, Loc.T("Settings saved"), message);
             return true;
         }
         Status.IsOpen = false;
@@ -1310,7 +1271,7 @@ public sealed partial class MainWindow : Window, IDisposable
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
                 {
                     _restartUpdate = null;
-                    UpdateStatus.Text = error is UnauthorizedAccessException
+                    UseSavedLanguage().UpdateStatus.Text = error is UnauthorizedAccessException
                         ? Loc.T("The installation folder is not writable; the update was not installed")
                         : Loc.F("Could not restart for the update: {0}", error.Message);
                     return;
