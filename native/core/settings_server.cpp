@@ -176,6 +176,7 @@ SettingsServer::SettingsServer(HWND host, const SettingsDocument& initial, std::
       settingsPath_(std::move(settingsPath)),
       instanceId_(MakeInstanceId()),
       savedText_(initial.text),
+      fileExisted_(initial.state != SettingsFileState::Missing),
       saved_(initial.settings),
       current_(initial.settings),
       quit_(CreateEventW(nullptr, TRUE, FALSE, nullptr))
@@ -199,6 +200,9 @@ Settings SettingsServer::Current()
 
 bool SettingsServer::RefreshFromDisk(const SettingsDocument& file)
 {
+    // 编辑器可能先清空文件再移走，只有从未见过文件时才能首次创建。
+    if (file.state != SettingsFileState::Missing)
+        fileExisted_ = true;
     if (file.text == savedText_ || file.state != SettingsFileState::Valid)
         return false;
     // 只将预览期间主动修改的字段合并到新文件，部分提交仍然以最新设置为准。
@@ -225,7 +229,7 @@ bool SettingsServer::Save(const Settings& s, SettingsDocument& file, std::wstrin
     if (warning)
         warning->clear();
     bool startupChanged = false;
-    if ((file.state == SettingsFileState::Corrupt || file.state == SettingsFileState::Missing) && file.text != savedText_) {
+    if ((file.state == SettingsFileState::Missing && fileExisted_) || (file.state == SettingsFileState::Corrupt && file.text != savedText_)) {
         if (error)
             *error = Tr(L"Could not read the settings file. The original file was kept. Please try again.");
         return false;
@@ -233,6 +237,7 @@ bool SettingsServer::Save(const Settings& s, SettingsDocument& file, std::wstrin
     if (!SaveSettingsDocument(EffectiveSettingsPath(), s, file, error, {}, &startupChanged))
         return false;
     savedText_ = std::move(file.text);
+    fileExisted_ = true;
     if (settingsPath_.empty() && startupChanged && !SetStartOnLogin(s.startOnLogin)) {
         Log(L"settings: settings saved, but Windows startup could not be changed");
         if (warning)
@@ -444,6 +449,7 @@ std::string SettingsServer::Handle(const std::string& request)
         r.SetNamedValue(L"saved", json::JsonObject::Parse(saved.ToJson()));
         r.SetNamedValue(L"current", json::JsonObject::Parse(current.ToJson()));
         r.SetNamedValue(L"path", json::JsonValue::CreateStringValue(EffectiveSettingsPath()));
+        r.SetNamedValue(L"fileExisted", json::JsonValue::CreateBooleanValue(fileExisted_));
         return Narrow(std::wstring(r.Stringify()));
     }
     if (op == L"cancel") {

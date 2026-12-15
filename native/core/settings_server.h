@@ -49,6 +49,7 @@ private:
     std::wstring settingsPath_;
     std::wstring instanceId_;
     std::wstring savedText_;
+    bool fileExisted_;
     // txn_: one change at a time, from reading the settings to writing the
     // file (the pipe's thread and the UI thread's Modify); lock_ guards the fields.
     std::mutex txn_, lock_;

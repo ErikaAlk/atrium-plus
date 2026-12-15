@@ -185,6 +185,12 @@ void CheckExternalSettings(atrium::SettingsServer& server, const fs::path& path,
           "external changes made while preparing a replacement are protected");
     Check(atrium::WriteTextFile(path.wstring(), L"{"), "start an external edit");
     Check(!server.Modify([](atrium::Settings& s) { s.margin = 18; }) && ReadBytes(path) == "{", "do not replace incomplete external edits");
+    const auto moved = path.parent_path() / L"settings.pending";
+    fs::rename(path, moved);
+    Check(Transact(pipe, get, reply) && reply.GetNamedBoolean(L"fileExisted", false) && !server.Modify([](atrium::Settings& s) { s.margin = 12; }) &&
+              !fs::exists(path),
+          "a temporarily absent file is distinct from first use");
+    fs::rename(moved, path);
     for (const auto* partial : {L"", L"\uFEFF", L"\uFEFF\uFEFF{}"}) {
         Check(atrium::WriteTextFile(path.wstring(), partial), "truncate during an edit");
         const auto truncated = ReadBytes(path);
@@ -192,6 +198,47 @@ void CheckExternalSettings(atrium::SettingsServer& server, const fs::path& path,
                   ReadBytes(path) == truncated,
               "do not import defaults or overwrite a truncated file");
     }
+}
+
+void CheckTruncatedAtStartup()
+{
+    TempDir temp(L"atrium-empty-start-");
+    const auto path = temp.path / L"settings.json";
+    Check(atrium::WriteTextFile(path.wstring(), L""), "start with an empty settings file");
+    const auto initial = atrium::ReadSettingsDocument(path.wstring());
+    const std::wstring pipe = L"\\\\.\\pipe\\Atrium.Core.Empty." + std::to_wstring(GetCurrentProcessId());
+    atrium::SettingsServer server(nullptr, initial, pipe, path.wstring());
+    Check(WaitForServerReady(server), "empty file server ready");
+    fs::rename(path, temp.path / L"settings.pending");
+    HandleCloser client;
+    client.handle = ConnectTestPipe(pipe);
+    json::JsonObject get, state{nullptr};
+    get.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"get"));
+    Check(Transact(client.handle, get, state) && state.GetNamedBoolean(L"fileExisted", false), "remember the empty file after it is moved");
+    Check(!server.Modify([](atrium::Settings& s) { s.height = 74; }) && !fs::exists(path), "keep the editor's destination free");
+}
+
+void CheckFirstWrite()
+{
+    TempDir temp(L"atrium-first-use-");
+    const auto path = (temp.path / L"settings.json").wstring();
+    auto missing = atrium::ReadSettingsDocument(path);
+    const std::wstring pipe = L"\\\\.\\pipe\\Atrium.Core.First." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
+    atrium::SettingsServer server(nullptr, missing, pipe, path);
+    Check(WaitForServerReady(server), "first use server ready");
+    HandleCloser client;
+    client.handle = ConnectTestPipe(pipe);
+    json::JsonObject get, state{nullptr};
+    get.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"get"));
+    Check(Transact(client.handle, get, state) && !state.GetNamedBoolean(L"fileExisted", true), "first use has no saved file");
+    Check(server.Modify([](atrium::Settings& s) { s.height = 74; }), "create the first saved file");
+    Check(Transact(client.handle, get, state) && state.GetNamedBoolean(L"fileExisted", false), "report the first saved file");
+    Check(!atrium::SaveSettingsDocument(path, atrium::Settings{}, missing, nullptr, {}, nullptr) && atrium::LoadSettingsFrom(path).height == 74,
+          "a stale first-use reader cannot overwrite the new file");
+    HandleCloser writer;
+    writer.handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    Check(writer.handle != INVALID_HANDLE_VALUE && !server.Modify([](atrium::Settings& s) { s.height = 83; }) && atrium::LoadSettingsFrom(path).height == 74,
+          "do not replace a file while an editor has it open for writing");
 }
 
 void CheckPreviewAndLocks(atrium::SettingsServer& server, const fs::path& cfgPath, const HandleCloser& client);
@@ -444,6 +491,8 @@ void CheckSettingsServerPostsReadyMessage()
 int main()
 {
     winrt::init_apartment();
+    CheckFirstWrite();
+    CheckTruncatedAtStartup();
     CheckSettingsServerLifecycle();
     CheckSettingsServerPostsReadyMessage();
     if (g_failures) {

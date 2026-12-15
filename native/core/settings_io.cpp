@@ -31,9 +31,8 @@ namespace {
 
 struct ScopedReadHandle {
     HANDLE handle = INVALID_HANDLE_VALUE;
-    explicit ScopedReadHandle(const std::wstring& path)
-        : handle(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                             nullptr))
+    explicit ScopedReadHandle(const std::wstring& path, DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        : handle(CreateFileW(path.c_str(), GENERIC_READ, sharing, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr))
     {
     }
     ScopedReadHandle(const ScopedReadHandle&) = delete;
@@ -46,10 +45,9 @@ struct ScopedReadHandle {
     explicit operator bool() const { return handle != INVALID_HANDLE_VALUE; }
 };
 
-bool ReadSharedFileBytes(const std::wstring& path, std::string& bytes, DWORD* errorOut = nullptr)
+bool ReadFileBytes(const ScopedReadHandle& file, std::string& bytes, DWORD* errorOut = nullptr)
 {
     bytes.clear();
-    const ScopedReadHandle file(path);
     if (!file) {
         if (errorOut)
             *errorOut = GetLastError();
@@ -84,7 +82,7 @@ bool ReadRawFile(const std::wstring& path, std::string& bytes, bool& exists)
     if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
         return false;
     DWORD err = ERROR_SUCCESS;
-    if (ReadSharedFileBytes(path, bytes, &err))
+    if (ReadFileBytes(ScopedReadHandle(path), bytes, &err))
         return true;
     if (err == ERROR_FILE_NOT_FOUND) {
         exists = false;
@@ -339,22 +337,17 @@ std::wstring SettingsPath() { return DataDirectory() + L"\\settings.json"; }
 std::wstring ReadTextFile(const std::wstring& path)
 {
     std::string bytes;
-    if (!ReadSharedFileBytes(path, bytes))
+    if (!ReadFileBytes(ScopedReadHandle(path), bytes))
         return {};
     return Utf8ToWideText(std::move(bytes));
 }
 
 namespace {
 
-bool StillCurrent(const std::wstring& path, const SettingsDocument& expected)
+bool StillCurrent(const ScopedReadHandle& file, const SettingsDocument& expected)
 {
     std::string bytes;
-    bool exists = false;
-    if (!ReadRawFile(path, bytes, exists))
-        return false;
-    if (!exists)
-        return expected.state == SettingsFileState::Missing;
-    return !expected.text.empty() && Utf8ToWideText(std::move(bytes)) == expected.text;
+    return !expected.text.empty() && ReadFileBytes(file, bytes) && Utf8ToWideText(std::move(bytes)) == expected.text;
 }
 
 bool WriteTextFileImpl(const std::wstring& path, const std::wstring& text, const SettingsDocument* expected)
@@ -382,12 +375,17 @@ bool WriteTextFileImpl(const std::wstring& path, const std::wstring& text, const
         SetLastError(error != ERROR_SUCCESS ? error : ERROR_WRITE_FAULT);
         return false;
     }
-    if (expected && !StillCurrent(path, *expected)) {
-        DeleteFileW(tmp.c_str());
-        SetLastError(ERROR_REVISION_MISMATCH);
-        return false;
+    // 核对时拒绝并发写入，替换前释放目标句柄。首次创建时禁止覆盖后来出现的文件。
+    const bool replace = !expected || expected->state != SettingsFileState::Missing;
+    if (expected && replace) {
+        const ScopedReadHandle original(path, FILE_SHARE_READ);
+        if (!StillCurrent(original, *expected)) {
+            DeleteFileW(tmp.c_str());
+            SetLastError(ERROR_REVISION_MISMATCH);
+            return false;
+        }
     }
-    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0))) {
         const DWORD moveError = GetLastError();
         DeleteFileW(tmp.c_str());
         SetLastError(moveError);
