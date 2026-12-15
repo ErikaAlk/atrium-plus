@@ -59,6 +59,7 @@ public:
 
 private:
     void Paint(Canvas& c);
+    void ReleaseButton(POINT pt, bool leftButton);
     bool Message(UINT m, WPARAM w, LPARAM l, LRESULT& result);
     int RowAtDip(float x, float y) const;
     int RowAt(POINT pt) const; // entry index, -1 for none

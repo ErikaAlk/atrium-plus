@@ -53,6 +53,8 @@ MenuPlace BarMenuPlace(const Bar& bar, bool centered);
 void LaunchShellAsync(std::wstring verb, std::wstring file, std::wstring args = {}, std::wstring dir = {});
 bool PinsEqual(const PinnedApp& a, const PinnedApp& b);
 bool AddUniquePin(std::vector<PinnedApp>& pins, const PinnedApp& pin);
+bool PinApp(SettingsServer* server, const PinnedApp& pin);
+bool ApplyPinDrop(std::vector<PinnedApp>& pins, const std::vector<PinnedApp>& preview, int oldPinIndex, int at, const PinnedApp& fresh);
 bool UnpinMatchingPin(std::vector<PinnedApp>& pins, int pinIndex, const std::optional<PinnedApp>& target);
 
 void ShowBarContextMenu(const AppMenuEnv& env, POINT pt);
@@ -62,7 +64,7 @@ void ShowAppMenu(const AppMenuEnv& env, const AppMenuTarget& target, POINT pt, M
 void ShowTaskItemMenu(const AppMenuEnv& env, const std::wstring& key, POINT pt);
 void ShowCatalogAppMenu(const AppMenuEnv& env, const CatalogApp& app, POINT pt, std::function<void(bool)> done, std::vector<AppMenuExtra> extras = {});
 void ShowOverflowAppsMenu(const AppMenuEnv& env, const std::vector<std::wstring>& keys, RECT anchor);
-void ReorderBarTask(const AppMenuEnv& env, const std::wstring& key, int to);
+bool ReorderBarTask(const AppMenuEnv& env, const std::wstring& key, int to);
 void HandleAppMenuJumpListReady(LPARAM l);
 void StopAppMenuJumpWorker();
 

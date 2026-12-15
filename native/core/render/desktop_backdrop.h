@@ -60,6 +60,7 @@ public:
     POINT Origin() const { return origin_; }
     // Bumped with every new picture.
     unsigned Version() const { return version_; }
+    bool HasDesktopFrame() const { return session_ && !firstCapture_ && texture_; }
     // Whether a picture after `version` changed anything in `area` (screen px). The capture
     // reports where each frame changed (Windows 11 24H2 and later; else the whole desktop), so a
     // widget's glass is not drawn again for a change elsewhere on the desktop.
@@ -95,7 +96,7 @@ private:
     double startingSince_ = 0;
     void StartWallpaper();
     void StopWallpaper();
-    void Store(ID3D11Texture2D* frame);
+    bool Store(ID3D11Texture2D* frame);
 
     const Gpu& gpu_;
     HANDLE frameEvent_;
@@ -113,6 +114,7 @@ private:
 
     // The desktop window's capture.
     HWND desktop_ = nullptr;
+    bool firstCapture_ = true;
     double captureStartedAtMs_ = 0;
     double retryMs_ = 0; // when to try the capture again (Explorer restarting)
     double targetCheckMs_ = 0;

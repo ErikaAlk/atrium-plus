@@ -32,7 +32,8 @@ struct Sombra {
             wc.lpfnWndProc = Proc; wc.hInstance = inst; wc.lpszClassName = cls;
             RegisterClassExW(&wc);
         }
-        wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, nullptr);
+        wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                              cls, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, nullptr);
         return wnd != nullptr;
     }
 
@@ -45,10 +46,16 @@ struct Sombra {
         if (!dib) return;
         SelectObject(mem, dib);
         // ativa: mais escura e maior, caindo para baixo (como no Mac); inativa: mais suave
-        float sigma = (active ? 20.f : 16.f) * scale, amount = active ? 0.50f : 0.42f, dy = (active ? 16.f : 12.f) * scale; // inativa mais forte que a medida (a pedido: sumia em papel de parede escuro, 16/11/2026)
+        // inativa mais forte que a medida (a pedido: sumia em papel de parede escuro, 16/11/2026)
+        float sigma = (active ? 20.f : 16.f) * scale, amount = active ? 0.50f : 0.42f, dy = (active ? 16.f : 12.f) * scale;
         if (tahoe) {
             if (active) { sigma = (dark ? 19.5f : 20.f) * scale; amount = dark ? 0.69f : 0.43f; dy = (dark ? 18.f : 17.f) * scale; }
-            else { sigma = (dark ? 16.f : 15.f) * scale; amount = dark ? 0.62f : 0.42f; dy = (dark ? 12.f : 10.f) * scale; } // inativa mais forte que a medida (a pedido: sumia em papel de parede escuro, 16/11/2026)
+            else {
+                // inativa mais forte que a medida (a pedido: sumia em papel de parede escuro, 16/11/2026)
+                sigma = (dark ? 16.f : 15.f) * scale;
+                amount = dark ? 0.62f : 0.42f;
+                dy = (dark ? 12.f : 10.f) * scale;
+            }
         }
         float L = (float)win.left, R = (float)win.right, T = (float)win.top + dy, B = (float)win.bottom + dy;
         float k = 1.f / (sigma * 1.41421356f);

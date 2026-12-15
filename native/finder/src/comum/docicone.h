@@ -130,21 +130,30 @@ inline bool Pixels(const std::wstring& name, int px, UINT& w, UINT& h, std::vect
         } else {
             wchar_t glyph = 0;
             D2D1_COLOR_F gc = D2D1::ColorF(0.45f, 0.45f, 0.48f);
-            if (is({ L"wav", L"mp3", L"flac", L"aac", L"m4a", L"ogg", L"aif", L"aiff", L"wma", L"mid", L"midi", L"opus" })) { glyph = 0xE8D6; gc = D2D1::ColorF(0.93f, 0.27f, 0.45f); }
-            else if (is({ L"mp4", L"mov", L"mkv", L"avi", L"webm", L"wmv", L"m4v" })) { glyph = 0xE714; gc = D2D1::ColorF(0.35f, 0.45f, 0.95f); }
-            else if (is({ L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"heic", L"tif", L"tiff", L"svg", L"ico" })) { glyph = 0xE91B; gc = D2D1::ColorF(0.25f, 0.62f, 0.95f); }
+            if (is({ L"wav", L"mp3", L"flac", L"aac", L"m4a", L"ogg", L"aif", L"aiff", L"wma", L"mid", L"midi", L"opus" })) {
+                glyph = 0xE8D6;
+                gc = D2D1::ColorF(0.93f, 0.27f, 0.45f);
+            } else if (is({ L"mp4", L"mov", L"mkv", L"avi", L"webm", L"wmv", L"m4v" })) {
+                glyph = 0xE714;
+                gc = D2D1::ColorF(0.35f, 0.45f, 0.95f);
+            } else if (is({ L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"heic", L"tif", L"tiff", L"svg", L"ico" })) {
+                glyph = 0xE91B;
+                gc = D2D1::ColorF(0.25f, 0.62f, 0.95f);
+            }
             if (ext == L"pdf") gc = D2D1::ColorF(0.86f, 0.22f, 0.20f);
             if (glyph) {
                 br->SetColor(gc);
                 std::wstring g(1, glyph);
-                text(g, L"Segoe Fluent Icons", std::round(0.34f * S), DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(pg.left, pg.top + 0.15f * ph, pg.right, pg.top + 0.65f * ph));
+                text(g, L"Segoe Fluent Icons", std::round(0.34f * S), DWRITE_FONT_WEIGHT_NORMAL,
+                     D2D1::RectF(pg.left, pg.top + 0.15f * ph, pg.right, pg.top + 0.65f * ph));
             }
             std::wstring label = ext.substr(0, 4);
             for (auto& c : label) c = (wchar_t)towupper(c);
             if (!label.empty() && S >= 28) {
                 br->SetColor(glyph ? D2D1::ColorF(0.50f, 0.50f, 0.52f) : gc);
                 text(label, L"SF Pro Text", std::round(std::max(6.f, 0.15f * S)), DWRITE_FONT_WEIGHT_BOLD,
-                     glyph ? D2D1::RectF(pg.left, pg.top + 0.66f * ph, pg.right, pg.top + 0.86f * ph) : D2D1::RectF(pg.left, pg.top + 0.45f * ph, pg.right, pg.top + 0.75f * ph));
+                     glyph ? D2D1::RectF(pg.left, pg.top + 0.66f * ph, pg.right, pg.top + 0.86f * ph)
+                           : D2D1::RectF(pg.left, pg.top + 0.45f * ph, pg.right, pg.top + 0.75f * ph));
             }
         }
         ok = SUCCEEDED(rt->EndDraw());

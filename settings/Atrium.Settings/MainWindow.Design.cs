@@ -267,7 +267,7 @@ public sealed partial class MainWindow
             Place();
             if (Math.Abs(width - rendered) >= 48) Render();
         };
-        PhotoChanged += () => { if (width > 0) Render(); };
+        _refreshComparison = () => { if (width > 0) Render(); };
         _compareBuilt = true;
         return stage;
     }

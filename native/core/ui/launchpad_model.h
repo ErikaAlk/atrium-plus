@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -111,6 +112,19 @@ inline LaunchpadSlice PageSlice(size_t count, int page, int perPage)
     if (begin >= count)
         return {};
     return {begin, std::min(count, begin + static_cast<size_t>(perPage))};
+}
+
+template<class App> int RestoreLaunchpadSelection(const std::vector<App>& shown, std::wstring_view selected, int perPage, int& page)
+{
+    page = std::clamp(page, 0, std::max(0, PageCount(shown.size(), perPage) - 1));
+    if (selected.empty() || perPage <= 0)
+        return -1;
+    const auto found = std::ranges::find(shown, selected, &App::id);
+    if (found == shown.end())
+        return -1;
+    const int index = int(found - shown.begin());
+    page = index / perPage;
+    return index;
 }
 
 // Keep keyboard focus only on a tile visible on the destination page.

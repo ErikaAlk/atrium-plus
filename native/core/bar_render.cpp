@@ -27,6 +27,7 @@ constexpr DWORD kStaleMs = 2000; // present at least this often (echo filter cap
 
 struct RenderMinuteStats {
     unsigned frames = 0;
+    unsigned outside = 0;
     unsigned presents = 0;
     unsigned skipped = 0;
     unsigned glassDraws = 0;
@@ -117,19 +118,19 @@ bool DeviceLost(const Gpu& gpu, const wchar_t* where)
 
 void LogRenderMinuteStats(RenderMinuteStats& stats, unsigned keepFrameCopies)
 {
-    auto pct = [](std::vector<double>& v, double q) {
-        std::ranges::sort(v);
-        return v.empty() ? 0.0 : v[std::min(v.size() - 1, size_t(q * double(v.size())))];
-    };
+    std::ranges::sort(stats.workMs);
+    std::ranges::sort(stats.presentMs);
+    std::ranges::sort(stats.panelsMs);
+    auto pct = [](const std::vector<double>& v, double q) { return v.empty() ? 0.0 : v[std::min(v.size() - 1, size_t(q * double(v.size())))]; };
     const double w50 = pct(stats.workMs, 0.5), w95 = pct(stats.workMs, 0.95), p95 = pct(stats.presentMs, 0.95), pan95 = pct(stats.panelsMs, 0.95);
     PROCESS_MEMORY_COUNTERS_EX mem{sizeof(mem)};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem), sizeof(mem));
     Log(L"render: last minute %u frames, %u presents, %u echoes skipped; work p50 %.2f ms, p95 %.2f ms, max %.2f ms; "
-        L"presenting p95 %.2f ms; popups and widgets p95 %.2f ms, max %.2f ms; private %zu MB; glass %u, snap %u, keepFrame %u, flushes %u",
+        L"presenting p95 %.2f ms; popups and widgets p95 %.2f ms, max %.2f ms; private %zu MB; glass %u, snap %u, keepFrame %u, flushes %u, outside %u",
         stats.frames, stats.presents, stats.skipped, w50, w95, stats.workMs.empty() ? 0.0 : stats.workMs.back(), p95, pan95,
         stats.panelsMs.empty() ? 0.0 : stats.panelsMs.back(), size_t(mem.PrivateUsage >> 20), stats.glassDraws, stats.snapCopies, keepFrameCopies,
-        stats.flushes);
-    stats.frames = stats.presents = stats.skipped = stats.glassDraws = stats.snapCopies = stats.flushes = 0;
+        stats.flushes, stats.outside);
+    stats.frames = stats.presents = stats.skipped = stats.glassDraws = stats.snapCopies = stats.flushes = stats.outside = 0;
     stats.workMs.clear();
     stats.presentMs.clear();
     stats.panelsMs.clear();
@@ -187,7 +188,12 @@ struct BarRender {
         if (bar.publishSeq_.load(std::memory_order_acquire) == seenPublishSeq)
             return;
         std::lock_guard g(bar.lock_);
-        snap = bar.snapshot_;
+        if (snap.generation != bar.snapshot_.generation) {
+            snap = bar.snapshot_;
+        } else {
+            snap.panels = bar.snapshot_.panels;
+            snap.scene.music = bar.snapshot_.scene.music;
+        }
         seenPublishSeq = bar.publishSeq_.load(std::memory_order_relaxed);
         ++stats.snapCopies;
     }
@@ -392,6 +398,7 @@ struct BarRender {
         // slot keeps the idle loop waking every 3 ms until the bar is revealed.
         renderer.Poll();
         drawnGeneration = 0; // its ink and glass are measured again when revealed
+        followsCapture = false;
         missedFrame |= frame != nullptr;
         winrt::com_ptr<ID3D11Texture2D> hidden;
         hidden.copy_from(frame);
@@ -408,7 +415,7 @@ struct BarRender {
         const bool copiedBackup =
             !freeze && panelHost.KeepFrame(frame ? frame : panelSource, panelHost.HasVisibleGlassScreenPanelOnCaptureMonitor(snap.panels), sdrWhiteScale);
         const double p0 = ElapsedMs(t0);
-        const PanelGlassHost::RenderResult pr = panelHost.Render(snap.panels, snap.settings, snap.monitor, snap.scale, panelSource, tick,
+        const PanelGlassHost::RenderResult pr = panelHost.Render(snap.panels, *snap.settings, snap.monitor, snap.scale, panelSource, tick,
                                                                  capture ? capture->KeepsOwnWindowsOut() : true, sdrWhiteScale);
         panelsMoving = pr.moving;
         if (!snap.panels.empty())
@@ -465,27 +472,43 @@ struct BarRender {
         return source;
     }
 
+    bool ClockVisible() const { return snap.settings->showClock && snap.scene.clock.right > snap.scene.clock.left; }
+
+    bool ReuseBackdrop(BackdropSource& capture, const GlassRenderer& renderer, bool live, bool force)
+    {
+        const bool continuous = followsCapture && live;
+        followsCapture = live;
+        if (!continuous || force || !renderer.HasBackdrop() || drawnGeneration != snap.generation)
+            return false;
+        RECT padded = snap.window, clipped{};
+        InflateRect(&padded, GlassRenderer::kPad, GlassRenderer::kPad);
+        if (!IntersectRect(&clipped, &padded, &snap.monitor))
+            return false;
+        OffsetRect(&clipped, -snap.monitor.left, -snap.monitor.top);
+        return capture.Unchanged(clipped);
+    }
+
     void UpdateClockCache()
     {
-        if (!snap.settings.showClock) {
+        if (!ClockVisible()) {
             clockCache = {};
             return;
         }
         SYSTEMTIME st{};
         GetLocalTime(&st);
-        const int sec = snap.settings.showClockSeconds ? int(st.wSecond) : -1;
-        if (clockCache.showClock && clockCache.showSeconds == snap.settings.showClockSeconds && clockCache.year == st.wYear && clockCache.month == st.wMonth &&
+        const int sec = snap.settings->showClockSeconds ? int(st.wSecond) : -1;
+        if (clockCache.showClock && clockCache.showSeconds == snap.settings->showClockSeconds && clockCache.year == st.wYear && clockCache.month == st.wMonth &&
             clockCache.day == st.wDay && clockCache.hour == st.wHour && clockCache.minute == st.wMinute && clockCache.second == sec)
             return;
         clockCache.showClock = true;
-        clockCache.showSeconds = snap.settings.showClockSeconds;
+        clockCache.showSeconds = snap.settings->showClockSeconds;
         clockCache.year = st.wYear;
         clockCache.month = st.wMonth;
         clockCache.day = st.wDay;
         clockCache.hour = st.wHour;
         clockCache.minute = st.wMinute;
         clockCache.second = sec;
-        Bar::ClockStrings(clockCache.time, clockCache.date, snap.settings.showClockSeconds);
+        Bar::ClockStrings(clockCache.time, clockCache.date, snap.settings->showClockSeconds);
         clockCache.textKey = clockCache.time + L"|" + clockCache.date;
     }
 
@@ -523,12 +546,14 @@ struct BarRender {
             sampleStatus = true;
             if (!rb->luma.empty())
                 backdropBrightest = *std::max_element(rb->luma.begin(), rb->luma.end());
-            SampleAppInk(snap.scene, snap.settings, snap.window, *rb, darkApps);
             dotBackdrop = std::move(*rb);
         }
-        if (sampleStatus)
-            darkClock = painter.StatusInk(snap.scene, dotBackdrop, snap.settings, darkClock);
-        auto ink = [&](bool autoDark) { return snap.settings.textColor == L"dark" || (snap.settings.textColor == L"auto" && autoDark); };
+        if (sampleStatus) {
+            if (!dotBackdrop.luma.empty())
+                SampleAppInk(snap.scene, *snap.settings, snap.window, dotBackdrop, darkApps);
+            darkClock = painter.StatusInk(snap.scene, dotBackdrop, *snap.settings, darkClock);
+        }
+        auto ink = [&](bool autoDark) { return snap.settings->textColor == L"dark" || (snap.settings->textColor == L"auto" && autoDark); };
         const bool dark = ink(darkClock), darkIcons = ink(darkApps);
 
         UpdateClockCache();
@@ -539,7 +564,7 @@ struct BarRender {
         BarAnimation anim = painter.Animate(snap.scene, nowMs, snap.generation);
         clockInk.Target(dark ? 1.f : 0.f, nowMs);
         appsInk.Target(darkIcons ? 1.f : 0.f, nowMs);
-        anim.body |= painter.UpdateDotInk(snap.scene, dotBackdrop, snap.settings, nowMs);
+        anim.body |= painter.UpdateDotInk(snap.scene, dotBackdrop, *snap.settings, nowMs);
         anim.body |= clockInk.Moving(nowMs) || appsInk.Moving(nowMs);
         animating = anim.Any();
         const Ink inks{clockInk.Value(nowMs), appsInk.Value(nowMs)};
@@ -571,11 +596,11 @@ struct BarRender {
         if (bool keepSession = true; DeferFrameIfUnready(renderer, anim, nowMs, keepSession))
             return keepSession;
         barOwed = false;
-        const GlassParams params = BarFrameParams(snap.settings, snap.scale, painter.Frame(), snap.scene.edge, snap.window);
+        const GlassParams params = BarFrameParams(*snap.settings, snap.scale, painter.Frame(), snap.scene.edge, snap.window);
         const bool forceBody = owedBody && !anim.body;
         BarAnimation drawAnim = anim;
         drawAnim.music = anim.music || wasMusic || owedMusic;
-        const std::wstring contentKey = std::to_wstring(snap.generation) + textKey + (dark ? L"d" : L"l") + (darkIcons ? L"d" : L"l");
+        const std::wstring contentKey = std::to_wstring(snap.generation) + L"|" + textKey + (dark ? L"d" : L"l") + (darkIcons ? L"d" : L"l");
         bool genieMidLost = false;
         const auto midLayer = hasGenieFlights ? std::function<bool(ID3D11RenderTargetView*, int, int)>([&](ID3D11RenderTargetView* rtv, int, int) {
             return genieRenderer.DrawIntoTarget(genieSnap, frameNowMs, rtv, snap.window, genieMidLost);
@@ -623,7 +648,7 @@ struct BarRender {
     bool CaptureSourceChanged() const
     {
         return snap.hmonitor != captureMonitor || snap.displayGeneration != captureGeneration || RemoteVisible() != remote ||
-               (remote && RemoteBackdropMode(snap.settings) != remoteBackdropMode);
+               (remote && RemoteBackdropMode(*snap.settings) != remoteBackdropMode);
     }
 
     bool RenderPanelsAndCheckLost(const Gpu& gpu, BackdropSource& capture, PanelGlassHost& panelHost, ID3D11Texture2D* frame,
@@ -637,7 +662,7 @@ struct BarRender {
             !freeze && panelHost.KeepFrame(frame ? frame : panelSource, panelHost.HasVisibleGlassScreenPanelOnCaptureMonitor(snap.panels), sdrWhiteScale);
         const double p0 = ElapsedMs(t0);
         const PanelGlassHost::RenderResult pr =
-            panelHost.Render(snap.panels, snap.settings, snap.monitor, snap.scale, panelSource, tick, capture.KeepsOwnWindowsOut(), sdrWhiteScale);
+            panelHost.Render(snap.panels, *snap.settings, snap.monitor, snap.scale, panelSource, tick, capture.KeepsOwnWindowsOut(), sdrWhiteScale);
         panelsMoving = pr.moving;
         if (!snap.panels.empty())
             stats.panelsMs.push_back(ElapsedMs(t0) - p0);
@@ -759,7 +784,9 @@ struct BarRender {
         }
         const bool hadBackdrop = source != nullptr;
         const bool forceGlass = !renderer.HasPresented() || drawnGeneration == 0 || missedFrame || !EqualRect(&backdropAt, &snap.window);
-        if (source) {
+        if (source && ReuseBackdrop(*capture, renderer, !freeze && frame == source.get(), forceGlass)) {
+            ++stats.outside;
+        } else if (source) {
             const float barSdrWhiteScale = (source.get() == panelHost.BackupFrame()) ? panelHost.BackupSdrWhiteScale() : capture->SdrWhiteScale();
             renderer.UpdateBackdrop(source.get(), snap.window.left - snap.monitor.left, snap.window.top - snap.monitor.top, barSdrWhiteScale);
             backdropAt = snap.window;
@@ -794,7 +821,7 @@ struct BarRender {
         captureMonitor = snap.hmonitor;
         captureGeneration = snap.displayGeneration;
         remote = RemoteVisible();
-        remoteBackdropMode = RemoteBackdropMode(snap.settings);
+        remoteBackdropMode = RemoteBackdropMode(*snap.settings);
         Bar::SessionEnd stop = Bar::SessionEnd::Switch;
         bool deferred = false;
         std::unique_ptr<BackdropSource> capture = SelectInitialCapture(gpu, deferred, stop);
@@ -848,7 +875,7 @@ struct BarRender {
         // Idle, a clock with seconds wakes just past the next whole second: a plain second's
         // timeout drifts by the work of each pass, and every so often a second is skipped.
         DWORD idle = ComputeIdleWaitTimeoutMs(anyScreenPaused, panelHost.DesktopBackdropPending());
-        if (!anyScreenPaused && snap.settings.showClock && snap.settings.showClockSeconds) {
+        if (!anyScreenPaused && ClockVisible() && snap.settings->showClockSeconds) {
             SYSTEMTIME t{};
             GetLocalTime(&t);
             idle = DWORD(1000 - t.wMilliseconds) + 16;
@@ -908,6 +935,7 @@ struct BarRender {
     const double sessionStartMs = ClockMs();
     RECT backdropAt{};
     bool missedFrame = false;
+    bool followsCapture = false;
     bool panelsMoving = false, barOwed = false, paused = false, anyScreenPaused = false, wasHidden = false;
     ULONGLONG duplicationRetryAtMs = 0;
     bool duplicationRetryLogged = false;

@@ -218,7 +218,7 @@ void ShowStartMenu(POINT pt);
 void ShowItemMenu(const std::wstring& key, POINT pt);
 void ShowCatalogMenu(const CatalogApp& app, POINT pt, std::function<void(bool)> done, std::vector<AppMenuExtra> extras);
 void ShowOverflow(const std::vector<std::wstring>& keys, RECT anchor);
-void Reorder(const std::wstring& key, int to);
+bool Reorder(const std::wstring& key, int to);
 
 void SyncGlassAppearance();
 void ApplySettings(const Settings& s);
@@ -250,7 +250,8 @@ void HandleAgentDragOverMessage(WPARAM w);
 void HandleAgentDragLeaveMessage();
 void HandleAgentDropFilesMessage(LPARAM l);
 
-void InitializeSubsystems(HINSTANCE instance, Settings& settings);
+struct SettingsDocument;
+void InitializeSubsystems(HINSTANCE instance, SettingsDocument& initial);
 void InitializeMenuBar(HINSTANCE instance); // app_menubar.cpp
 void ConfigureMenuBar(MenuBar& bar);
 void SyncMenuBars(const Settings& settings, bool refresh = false);

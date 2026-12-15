@@ -73,17 +73,6 @@ enum MenuCmd : UINT {
 constexpr int kCmdRecent = 2000;
 constexpr int kCmdExtra = 4000;
 
-template<class Fn> void ModifyPins(SettingsServer* server, Fn&& fn)
-{
-    if (!server)
-        return;
-    server->Modify([&](Settings& s) {
-        auto pins = s.pins.value_or(std::vector<PinnedApp>{});
-        if (fn(pins))
-            s.pins = std::move(pins);
-    });
-}
-
 std::vector<std::pair<std::wstring, std::vector<JumpItem>>> BuildFallbackJumpSections(const std::wstring& appId)
 {
     if (appId.empty())
@@ -193,10 +182,14 @@ void ExecuteAppMenuCommand(const AppCommandContext& ctx, int cmd)
         else
             ctx.target.launch();
         break;
-    case CmdPin: ModifyPins(ctx.env.server, [&pin = ctx.target.pin](std::vector<PinnedApp>& pins) { return AddUniquePin(pins, pin); }); break;
+    case CmdPin: PinApp(ctx.env.server, ctx.target.pin); break;
     case CmdUnpin:
-        ModifyPins(ctx.env.server,
-                   [idx = ctx.target.pinIndex, &entry = ctx.pinnedEntry](std::vector<PinnedApp>& pins) { return UnpinMatchingPin(pins, idx, entry); });
+        if (ctx.env.server)
+            ctx.env.server->TryModify([&](Settings& saved, Settings& current) {
+                const auto remove = [&](Settings& s) { return s.pins && UnpinMatchingPin(*s.pins, ctx.target.pinIndex, ctx.pinnedEntry); };
+                const bool removed = remove(saved);
+                return remove(current) || removed;
+            });
         break;
     case CmdClose:
         for (HWND window : ctx.target.windows)
@@ -461,10 +454,29 @@ bool PinsEqual(const PinnedApp& a, const PinnedApp& b)
 
 bool AddUniquePin(std::vector<PinnedApp>& pins, const PinnedApp& pin)
 {
-    if (pins.size() >= 64 || std::ranges::any_of(pins, [&](const PinnedApp& existing) { return PinsEqual(existing, pin); }))
+    if ((pin.path.empty() && pin.aumid.empty()) || pins.size() >= 64 ||
+        std::ranges::any_of(pins, [&](const PinnedApp& existing) { return PinsEqual(existing, pin); }))
         return false;
     pins.push_back(pin);
     return true;
+}
+
+bool PinApp(SettingsServer* server, const PinnedApp& pin)
+{
+    return server && server->TryModify([&](Settings& saved, Settings& current) {
+        bool added = false;
+        auto ensure = [&](Settings& s) {
+            if (!s.pins)
+                s.pins.emplace();
+            if (std::ranges::any_of(*s.pins, [&](const auto& p) { return PinsEqual(p, pin); }))
+                return true;
+            if (!AddUniquePin(*s.pins, pin))
+                return false;
+            added = true;
+            return true;
+        };
+        return ensure(saved) && ensure(current) && added;
+    });
 }
 
 bool UnpinMatchingPin(std::vector<PinnedApp>& pins, int pinIndex, const std::optional<PinnedApp>& target)
@@ -537,8 +549,8 @@ void ShowAppMenu(const AppMenuEnv& env, const AppMenuTarget& target, POINT pt, M
 {
     const ULONGLONG startedAt = GetTickCount64();
     std::optional<PinnedApp> pinnedEntry;
-    if (target.pinned && target.pinIndex >= 0 && env.server)
-        if (const auto& pins = env.server->Current().pins; pins && size_t(target.pinIndex) < pins->size())
+    if (target.pinned && target.pinIndex >= 0)
+        if (const auto& pins = env.activeBar().DisplayedPins(); pins && size_t(target.pinIndex) < pins->size())
             pinnedEntry = (*pins)[size_t(target.pinIndex)];
     const std::wstring appPath = target.pinTarget.empty() ? target.pin.path : target.pinTarget;
     const bool windowsEntries = !env.server || env.server->Current().windowsContextMenu;
@@ -593,6 +605,8 @@ void ShowTaskItemMenu(const AppMenuEnv& env, const std::wstring& key, POINT pt)
 void ShowCatalogAppMenu(const AppMenuEnv& env, const CatalogApp& app, POINT pt, std::function<void(bool)> done, std::vector<AppMenuExtra> extras)
 {
     const std::wstring aumid = FoldCase(app.aumid), exe = FoldCase(app.target);
+    const auto& pins = env.activeBar().DisplayedPins();
+    const auto pin = AppCatalog::PinFor(app);
     const std::vector<TaskItem> all = env.tasks->Snapshot(true);
     auto exactMatch = [&](const TaskItem& t) { return (!aumid.empty() && t.key == aumid) || (!exe.empty() && t.key == exe); };
     auto baseMatch = [&](const TaskItem& t) {
@@ -609,15 +623,14 @@ void ShowCatalogAppMenu(const AppMenuEnv& env, const CatalogApp& app, POINT pt, 
     AppMenuTarget t;
     t.key = !aumid.empty() ? aumid : exe;
     t.name = app.name;
-    t.pin = AppCatalog::PinFor(app);
+    t.pin = pin;
     if (app.id.find(L'\\') != std::wstring::npos)
         t.pinTarget = app.id;
     t.location = AppCatalog::FileLocation(app);
     t.launch = [app] { AppCatalog::Launch(app); };
-    if (env.server)
-        if (const auto& pins = env.server->Current().pins)
-            if (auto p = std::ranges::find_if(*pins, [&](const PinnedApp& q) { return PinsEqual(q, t.pin); }); p != pins->end())
-                t.pinned = true, t.pinIndex = int(p - pins->begin());
+    if (pins)
+        if (auto p = std::ranges::find_if(*pins, [&](const PinnedApp& q) { return PinsEqual(q, t.pin); }); p != pins->end())
+            t.pinned = true, t.pinIndex = int(p - pins->begin());
     ShowAppMenu(env, t, pt, MenuPlace::Below, std::move(done), std::move(extras));
 }
 
@@ -645,12 +658,43 @@ void ShowOverflowAppsMenu(const AppMenuEnv& env, const std::vector<std::wstring>
         [] { overflowClosedAt = GetTickCount64(); });
 }
 
-void ReorderBarTask(const AppMenuEnv& env, const std::wstring& key, int to)
+bool ApplyPinDrop(std::vector<PinnedApp>& pins, const std::vector<PinnedApp>& preview, int oldPinIndex, int at, const PinnedApp& fresh)
+{
+    // 保存顺序与预览顺序可能不同，移动前分别定位应用和插入位置。
+    auto locate = [&](int index) {
+        const auto& target = preview[size_t(index)];
+        if (index < int(pins.size()) && PinsEqual(pins[size_t(index)], target))
+            return pins.begin() + index;
+        return std::ranges::find_if(pins, [&](const PinnedApp& pin) { return PinsEqual(pin, target); });
+    };
+    if (at < 0 || at > int(preview.size()) || oldPinIndex >= int(preview.size()))
+        return false;
+    auto dest = at == int(preview.size()) ? pins.end() : locate(at);
+    if (dest == pins.end() && at < int(preview.size()))
+        return false;
+    if (oldPinIndex < 0) {
+        const auto offset = dest - pins.begin();
+        if (!AddUniquePin(pins, fresh))
+            return false;
+        std::rotate(pins.begin() + offset, pins.end() - 1, pins.end());
+        return true;
+    }
+    auto source = locate(oldPinIndex);
+    if (source == pins.end())
+        return false;
+    if (source < dest)
+        std::rotate(source, source + 1, dest);
+    else if (source > dest)
+        std::rotate(dest, source, source + 1);
+    return true;
+}
+
+bool ReorderBarTask(const AppMenuEnv& env, const std::wstring& key, int to)
 {
     std::vector<TaskItem> items = env.activeBar().Items();
     auto it = std::ranges::find_if(items, [&](const TaskItem& t) { return t.key == key; });
     if (it == items.end())
-        return;
+        return false;
     const bool wasPinned = it->pinned;
     const int oldPinIndex = it->pinIndex;
     items.erase(it);
@@ -675,21 +719,22 @@ void ReorderBarTask(const AppMenuEnv& env, const std::wstring& key, int to)
         if (env.tasks)
             env.tasks->MoveRunning(key, plan.toIndex);
         Log(L"bar: %s moved to running slot %d", key.c_str(), plan.toIndex);
-        return;
-    }
-    const int at = plan.toIndex < pinnedLeft ? items[size_t(plan.toIndex)].pinIndex : pinnedLeft ? items[size_t(pinnedLeft - 1)].pinIndex + 1 : 0;
-    ModifyPins(env.server, [&](std::vector<PinnedApp>& pins) {
-        if (oldPinIndex < 0 || oldPinIndex >= int(pins.size()))
-            return false;
-        PinnedApp pin = pins[size_t(oldPinIndex)];
-        pins.erase(pins.begin() + oldPinIndex);
-        int dest = at;
-        if (dest > oldPinIndex)
-            --dest;
-        pins.insert(pins.begin() + std::clamp(dest, 0, int(pins.size())), std::move(pin));
         return true;
+    }
+    if (!env.server || (wasPinned && oldPinIndex < 0))
+        return false;
+    const auto& preview = env.activeBar().DisplayedPins();
+    if (!preview)
+        return false;
+    const int at = plan.toIndex < pinnedLeft ? items[size_t(plan.toIndex)].pinIndex : pinnedLeft ? items[size_t(pinnedLeft - 1)].pinIndex + 1 : 0;
+    const PinnedApp fresh = wasPinned ? PinnedApp{} : env.tasks->PinFor(key);
+    const bool moved = env.server->TryModify([&](Settings& saved, Settings& current) {
+        auto drop = [&](Settings& s) { return s.pins && ApplyPinDrop(*s.pins, *preview, wasPinned ? oldPinIndex : -1, at, fresh); };
+        return current.pins == preview && drop(saved) && drop(current);
     });
-    Log(L"bar: %s moved to %d", key.c_str(), plan.toIndex);
+    if (moved)
+        Log(L"bar: %s moved to %d", key.c_str(), plan.toIndex);
+    return moved;
 }
 
 void HandleAppMenuJumpListReady(LPARAM l)

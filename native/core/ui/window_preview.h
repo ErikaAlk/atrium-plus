@@ -48,6 +48,7 @@ private:
         HWND window = nullptr;
         std::wstring title;
         HTHUMBNAIL thumb = nullptr;
+        DWM_THUMBNAIL_PROPERTIES applied{};
         SIZE source{};        // the thumbnail's source size, px
         RECT sourceRect{};    // the window without its invisible borders, in the source's px
         D2D1_RECT_F rect{};   // the card, content DIP
@@ -73,7 +74,7 @@ private:
     void Layout(float scale, float maxSpanDip, bool vertical);
     void Place();          // the surface's rectangle for the cards, inside the anchor
     bool UpdateThumbs();   // 两组实时缩略图是否同时交给了 DWM
-    bool UpdateThumbs(const std::vector<Card>& cards, D2D1_SIZE_F size, float opacity);
+    bool UpdateThumbs(std::vector<Card>& cards, D2D1_SIZE_F size, float opacity);
     static void DropThumbs(std::vector<Card>& cards);
     void ClearFading();
     void SetWindows(const std::vector<HWND>& windows);
@@ -94,6 +95,8 @@ private:
     BarEdge edge_ = BarEdge::Bottom;
     D2D1_SIZE_F size_{};   // DIP
     int hover_ = -1, pressed_ = -1;
+    UINT pressedButton_ = 0;
+    bool pressedClose_ = false;
     bool overClose_ = false;
     bool tracking_ = false, inside_ = false;
     bool peekOn_ = true;

@@ -82,7 +82,9 @@ inline void DrawGel(ID2D1RenderTarget* rt, int k, D2D1_POINT_2F c, float r, floa
     D2D1_ELLIPSE disc = D2D1::Ellipse(c, r, r);
     {   // o corpo: degradê radial com o centro embaixo (o brilho de dentro do gel)
         D2D1_GRADIENT_STOP st[3] = { { 0, M(core[k]) }, { 0.55f, M(core[k]) }, { 1, M(edge[k]) } };
-        st[1].color.r = (st[0].color.r + st[2].color.r) / 2; st[1].color.g = (st[0].color.g + st[2].color.g) / 2; st[1].color.b = (st[0].color.b + st[2].color.b) / 2;
+        st[1].color.r = (st[0].color.r + st[2].color.r) / 2;
+        st[1].color.g = (st[0].color.g + st[2].color.g) / 2;
+        st[1].color.b = (st[0].color.b + st[2].color.b) / 2;
         ID2D1GradientStopCollection* gs = nullptr; ID2D1RadialGradientBrush* rb = nullptr;
         if (SUCCEEDED(rt->CreateGradientStopCollection(st, 3, &gs)) &&
             SUCCEEDED(rt->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties({ c.x, c.y + r * 0.55f }, { 0, 0 }, r * 1.05f, r * 1.15f), gs, &rb)))
@@ -179,7 +181,8 @@ inline void Gloss(ID2D1RenderTarget* rt, D2D1_POINT_2F c, float r, ID2D1SolidCol
             rt->FillEllipse(D2D1::Ellipse(c, r, r), lb);
         if (lb) lb->Release();
         if (gs) gs->Release();
-        D2D1_GRADIENT_STOP rs[4] = { { 0, D2D1::ColorF(1, 1, 1, 0.28f) }, { 0.25f, D2D1::ColorF(1, 1, 1, 0) }, { 0.75f, D2D1::ColorF(1, 1, 1, 0) }, { 1, D2D1::ColorF(1, 1, 1, 0.5f) } };
+        D2D1_GRADIENT_STOP rs[4] = { { 0, D2D1::ColorF(1, 1, 1, 0.28f) }, { 0.25f, D2D1::ColorF(1, 1, 1, 0) },
+                                     { 0.75f, D2D1::ColorF(1, 1, 1, 0) }, { 1, D2D1::ColorF(1, 1, 1, 0.5f) } };
         gs = nullptr; lb = nullptr;
         if (SUCCEEDED(rt->CreateGradientStopCollection(rs, 4, &gs)) &&
             SUCCEEDED(rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ c.x, c.y - r }, { c.x, c.y + r }), gs, &lb)))

@@ -33,6 +33,23 @@ std::string Reply(const wchar_t* op, const wchar_t* message = nullptr)
     return WideToUtf8(std::wstring(o.Stringify()));
 }
 
+Settings MergePreview(const std::wstring& saved, const Settings& preview, const Settings& updated)
+{
+    const auto edited = preview.ToJson();
+    if (edited == saved)
+        return updated;
+    const auto before = json::JsonObject::Parse(saved);
+    json::JsonObject changes;
+    for (const auto& item : json::JsonObject::Parse(edited)) {
+        const auto key = item.Key();
+        if (!before.HasKey(key) || before.GetNamedValue(key).Stringify() != item.Value().Stringify())
+            changes.SetNamedValue(key, item.Value());
+    }
+    Settings merged;
+    winrt::check_bool(Settings::FromJson(std::wstring(changes.Stringify()), updated, merged));
+    return merged;
+}
+
 std::wstring MakeInstanceId()
 {
     static std::atomic<uint64_t> seq{1};
@@ -90,12 +107,24 @@ std::wstring SettingsPipeName()
 
 SettingsServer::SettingsServer(HWND host, const Settings& saved, std::wstring pipeName, std::wstring settingsPath,
                                std::function<void(bool)> onAutoUpdateCommitted)
+    : SettingsServer(host, [&] {
+          auto initial = ReadSettingsDocument(settingsPath.empty() ? SettingsPath() : settingsPath);
+          initial.settings = saved;
+          return initial;
+      }(), std::move(pipeName), settingsPath, std::move(onAutoUpdateCommitted))
+{
+}
+
+SettingsServer::SettingsServer(HWND host, const SettingsDocument& initial, std::wstring pipeName, std::wstring settingsPath,
+                               std::function<void(bool)> onAutoUpdateCommitted)
     : host_(host),
       pipeName_(pipeName.empty() ? SettingsPipeName() : std::move(pipeName)),
       settingsPath_(std::move(settingsPath)),
       instanceId_(MakeInstanceId()),
-      saved_(saved),
-      current_(saved),
+      savedText_(initial.text),
+      fileExisted_(initial.state != SettingsFileState::Missing),
+      saved_(initial.settings),
+      current_(initial.settings),
       onAutoUpdateCommitted_(std::move(onAutoUpdateCommitted)),
       quit_(CreateEventW(nullptr, TRUE, FALSE, nullptr))
 {
@@ -122,49 +151,101 @@ Settings SettingsServer::Saved()
     return saved_;
 }
 
-bool SettingsServer::Save(const Settings& s, std::wstring* warning, std::wstring* error) const
+bool SettingsServer::RefreshFromDisk(const SettingsDocument& file)
+{
+    if (file.state != SettingsFileState::Missing)
+        fileExisted_ = true;
+    if (file.text == savedText_ || file.state != SettingsFileState::Valid)
+        return false;
+    savedText_ = file.text;
+    auto next = file.settings;
+    {
+        std::lock_guard g(lock_);
+        if (!next.pins)
+            next.pins = saved_.pins;
+        const auto previous = saved_.ToJson();
+        if (next.ToJson() == previous)
+            return false;
+        current_ = MergePreview(previous, current_, next);
+        saved_ = next;
+        ++revision_;
+    }
+    if (onAutoUpdateCommitted_)
+        onAutoUpdateCommitted_(next.autoUpdate);
+    if (host_)
+        PostMessageW(host_, WM_ATRIUM_SETTINGS, 0, 0);
+    return true;
+}
+
+bool SettingsServer::Save(const Settings& s, SettingsDocument& file, std::wstring* warning, std::wstring* error)
 {
     if (warning)
         warning->clear();
     bool startupChanged = false;
-    const bool ok = settingsPath_.empty() ? SaveSettings(s, error, &startupChanged) : SaveSettingsTo(settingsPath_, s, error);
-    if (ok && settingsPath_.empty() && startupChanged && !UpdateLogonTask(s.startOnLogin, s.startupMode)) {
+    if ((file.state == SettingsFileState::Missing && fileExisted_) || (file.state == SettingsFileState::Corrupt && file.text != savedText_)) {
+        if (error)
+            *error = Tr(L"Could not read the settings file. The original file was kept. Please try again.");
+        return false;
+    }
+    if (!SaveSettingsDocument(EffectiveSettingsPath(), s, file, error, {}, &startupChanged))
+        return false;
+    savedText_ = std::move(file.text);
+    fileExisted_ = true;
+    if (settingsPath_.empty() && startupChanged && !UpdateLogonTask(s.startOnLogin, s.startupMode)) {
         Log(L"settings: settings saved, but Windows startup could not be changed");
         if (warning)
             *warning = Tr(L"Settings were saved, but Windows startup could not be changed. Toggle Start with Windows again, then save.");
     }
-    return ok;
+    return true;
 }
 
 std::wstring SettingsServer::EffectiveSettingsPath() const { return settingsPath_.empty() ? SettingsPath() : settingsPath_; }
 
 bool SettingsServer::Modify(const std::function<void(Settings&)>& change)
 {
+    return CommitModification(
+        [&](Settings& saved, Settings&) {
+            change(saved);
+            return true;
+        },
+        change);
+}
+
+bool SettingsServer::TryModify(const std::function<bool(Settings&, Settings&)>& change) { return CommitModification(change, {}); }
+
+bool SettingsServer::CommitModification(const std::function<bool(Settings&, Settings&)>& prepare, const std::function<void(Settings&)>& afterSave)
+{
     std::lock_guard t(txn_);
+    auto file = ReadSettingsDocument(EffectiveSettingsPath());
+    RefreshFromDisk(file);
     Settings saved, current;
     {
         std::lock_guard g(lock_);
         saved = saved_;
         current = current_;
     }
-    change(saved);
+    if (!prepare(saved, current))
+        return false;
     saved.Clamp();
-    if (!Save(saved)) {
+    if (!Save(saved, file)) {
         Log(L"settings: could not save %s", EffectiveSettingsPath().c_str());
         return false;
     }
-    change(current);
+    if (afterSave)
+        afterSave(current);
     current.Clamp();
     std::function<void(bool)> onAutoUpdateCommitted;
     {
         std::lock_guard g(lock_);
         saved_ = saved;
+        current_ = std::move(current);
         ++revision_;
         onAutoUpdateCommitted = onAutoUpdateCommitted_;
     }
     if (onAutoUpdateCommitted)
         onAutoUpdateCommitted(saved.autoUpdate);
-    SetCurrent(current);
+    if (host_)
+        PostMessageW(host_, WM_ATRIUM_SETTINGS, 0, 0);
     return true;
 }
 
@@ -325,20 +406,34 @@ std::string SettingsServer::Handle(const std::string& request)
     if (op == L"add-widget") {
         // Not a settings change (no txn_: the UI thread may be waiting for it in Modify).
         if (!host_)
-            return Reply(L"error", L"no room for another widget");
+            return Reply(L"error", L"widget unavailable");
         std::wstring kind(o.GetNamedString(L"kind", L"")), size(o.GetNamedString(L"size", L"small"));
         WidgetKind widgetKind;
         WidgetSize widgetSize;
         if (!DesktopWidgets::ParseNames(kind, size, widgetKind, widgetSize))
             return Reply(L"error", L"unknown widget kind");
         DWORD_PTR added = 0;
-        SendMessageTimeoutW(host_, WM_ATRIUM_ADD_WIDGET, WPARAM(widgetKind), LPARAM(widgetSize), SMTO_ABORTIFHUNG, 3000, &added);
-        return added ? Reply(L"ok") : Reply(L"error", L"no room for another widget");
+        if (!SendMessageTimeoutW(host_, WM_ATRIUM_ADD_WIDGET, WPARAM(widgetKind), LPARAM(widgetSize), SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 3000, &added))
+            return Reply(L"error", L"widget unavailable");
+        switch (WidgetAddResult(added)) {
+        case WidgetAddResult::Added: return Reply(L"ok");
+        case WidgetAddResult::Disabled: return Reply(L"error", L"widgets disabled");
+        case WidgetAddResult::NoRoom: return Reply(L"error", L"no room for another widget");
+        case WidgetAddResult::Unreadable: return Reply(L"error", L"widget layout unreadable");
+        case WidgetAddResult::SaveFailed: return Reply(L"error", L"widget layout not saved");
+        default: return Reply(L"error", L"widget unavailable");
+        }
     }
     if (std::optional<std::string> reply = HandlePick(op, o))
         return *reply;
 
     std::lock_guard t(txn_);
+    SettingsDocument file;
+    bool externalChange = false;
+    if (op == L"get" || op == L"commit") {
+        file = ReadSettingsDocument(EffectiveSettingsPath());
+        externalChange = RefreshFromDisk(file);
+    }
     Settings saved, current;
     uint64_t revision = 1;
     {
@@ -360,6 +455,7 @@ std::string SettingsServer::Handle(const std::string& request)
         r.SetNamedValue(L"saved", json::JsonObject::Parse(saved.ToJson()));
         r.SetNamedValue(L"current", json::JsonObject::Parse(current.ToJson()));
         r.SetNamedValue(L"path", json::JsonValue::CreateStringValue(EffectiveSettingsPath()));
+        r.SetNamedValue(L"fileExisted", json::JsonValue::CreateBooleanValue(fileExisted_));
         return WideToUtf8(std::wstring(r.Stringify()));
     }
     if (op == L"quit") {
@@ -380,10 +476,10 @@ std::string SettingsServer::Handle(const std::string& request)
         if (!Settings::FromJson(std::wstring(o.GetNamedObject(L"settings").Stringify()), current, next))
             return Reply(L"error", L"invalid settings");
         if (op == L"commit") {
-            if (!MatchesExpected(o, instanceId_, revision))
+            if (externalChange || !MatchesExpected(o, instanceId_, revision))
                 return ConflictReply(instanceId_, revision, saved, current);
             std::wstring warning, error;
-            if (!Save(next, &warning, &error)) {
+            if (!Save(next, file, &warning, &error)) {
                 Log(L"pipe: could not save settings (%s)", EffectiveSettingsPath().c_str());
                 return Reply(L"error", error.empty() ? L"could not save settings" : error.c_str());
             }

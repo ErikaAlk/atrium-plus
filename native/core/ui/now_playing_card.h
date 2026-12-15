@@ -87,6 +87,7 @@ private:
     void TogglePlayPause();
     void ActivatePart(Part part);
     void ReleaseDrag(bool releaseCapture);
+    bool ExpireCommands(double now);
     bool Playing() const; // as shown: a press flips it before the session answers
     int64_t ShownPositionUs(double now) const;
     float TrackFraction(float x) const; // a point along the progress bar, 0..1

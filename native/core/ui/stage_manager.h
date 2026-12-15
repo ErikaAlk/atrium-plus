@@ -24,6 +24,7 @@
 #include "motion.h"
 #include "shell/task_model.h"
 #include "ui/stage_displays.h"
+#include "ui/stage_state.h"
 #include "ui/stage_merge.h"
 #include "ui/stage_min_intercept.h"
 #include "ui/stage_scroll.h"
@@ -132,6 +133,9 @@ private:
         ULONGLONG since = 0;
         bool down = true; // minimized (it waits for its picture first)
         RECT frame{};     // where it was on the screen, px (it comes back there)
+        uint64_t owner = 0;
+        StageMarker marker;
+        bool Current(HWND h) const { return owner && owner == StageWindowOwner(h) && (!marker || StageWindowToken(h) == marker.get_deleter().token); }
     };
     struct Picture {
         std::shared_ptr<const WindowPicture> picture;
@@ -151,6 +155,8 @@ private:
         HWND window = nullptr;
         RECT frame{}, zone{}, workArea{};
         bool onRight = false;
+        uint64_t owner = 0;
+        bool Current() const { return owner && owner == StageWindowOwner(window) && IsWindowVisible(window); }
     };
     // A picture in perspective: `rect` (DIP) turned `angle` degrees about the upright axis through
     // (cx, cy), `z` towards the eye, seen from in front of (ox, oy).
@@ -171,6 +177,7 @@ private:
         Pose place;       // the window's place
         double elapsed = 0, last = 0; // ms of the flight drawn, and when the last frame was
         bool restored = false, activate = false;
+        uint64_t restoreOwner = 0;
     };
     using Set = std::vector<std::wstring>; // windows (WindowKey) that come and go together
     struct Entry {
@@ -192,7 +199,7 @@ private:
     static constexpr size_t kLargeKept = 4, kStack = 3;
 
     static bool Transient(HWND h);
-    static void SetTransitions(HWND h, bool on);
+    void SetTransitions(HWND h, bool on);
     static bool OnMonitor(HWND h, HMONITOR m) { return m != nullptr && WindowDisplayMonitor(h) == m; }
     static std::wstring AppKeyOf(const std::wstring& key);
     static bool HasKey(const Set& set, const std::wstring& key);
@@ -254,6 +261,10 @@ private:
     }
     void EnqueueAction(Action action)
     {
+        if (!action.owner)
+            action.owner = StageWindowOwner(action.window);
+        if (!action.owner)
+            return;
         std::unique_lock lk(actionLock_);
         if (!actionStop_)
             actions_.push_back(action);
@@ -346,6 +357,7 @@ private:
     kit::States states_;
     BarEdge barEdge_ = BarEdge::Bottom;
     std::unordered_map<HWND, RECT> up_; // the stage's windows up on this screen at the last look, and where (px)
+    std::unordered_map<HWND, uint64_t> disabledTransitions_; // 仅恢复台前调度接管的窗口动画
     std::unordered_map<HWND, ULONGLONG> restoring_; // unparked without a picture, waiting to finish restoring
     HWND dragWindow_ = nullptr;
     std::wstring dragKey_;

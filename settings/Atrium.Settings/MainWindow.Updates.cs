@@ -50,12 +50,21 @@ public sealed partial class MainWindow
         _downloadTimer.Start();
     }
 
-    private async Task RefreshDownloadAsync()
+    private async Task RefreshDownloadAsync(bool readResult = false)
     {
         if (_downloadRefreshBusy || _session.Closed) return;
         _downloadRefreshBusy = true;
         try
         {
+            if (readResult)
+            {
+                var result = await Task.Run(ReleaseInstaller.ReadResult);
+                if (_session.Closed) return;
+                if (result?.Warning is { } warning)
+                    ShowMessage(Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning, Loc.T("Atrium Plus"), warning);
+                if (result?.Error is { } errorText)
+                    ShowMessage(Microsoft.UI.Xaml.Controls.InfoBarSeverity.Error, Loc.T("Atrium Plus"), Loc.F("Update not installed: {0}", errorText));
+            }
             var state = await Task.Run(() => (Transfer: ReleaseInstaller.ReadTransferStatus(),
                 Ready: ReleaseInstaller.ReadPreparedRecovering(typeof(MainWindow).Assembly.GetName().Version!)));
             if (_session.Closed) return;
@@ -86,7 +95,8 @@ public sealed partial class MainWindow
 
             ShowInstallAction();
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or COMException or JsonException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or COMException or JsonException
+            or InvalidDataException or ArgumentException or FormatException)
         {
             if (!_session.Closed) MainAbout.UpdateStatusText.Text = Loc.F("Could not read download progress: {0}", error.Message);
             _downloadTimer?.Stop();
@@ -94,7 +104,7 @@ public sealed partial class MainWindow
         finally { _downloadRefreshBusy = false; }
     }
 
-    private async Task QueueDownloadAsync(ReleaseInfo? release, bool isAuto = false)
+    private async Task QueueDownloadAsync(ReleaseInfo? release, bool isAuto = false, bool retry = false)
     {
         if (_queueingDownload) return;
         if (isAuto && (!_session.Saved.AutoUpdate || _session.Closed)) return;
@@ -102,7 +112,7 @@ public sealed partial class MainWindow
         ShowInstallAction();
         try
         {
-            using var worker = release != null ? ReleaseInstaller.StartBackgroundDownload(release) : ReleaseInstaller.ResumeBackgroundDownload();
+            using var worker = release != null ? ReleaseInstaller.StartBackgroundDownload(release, retry) : ReleaseInstaller.ResumeBackgroundDownload();
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             await worker.WaitForExitAsync(cts.Token); // closing this window never cancels the transfer
             if (_session.Closed) return;
@@ -129,7 +139,7 @@ public sealed partial class MainWindow
             return;
         }
         if (_latestRelease?.Download == null && _transferStatus == null) return;
-        await QueueDownloadAsync(_latestRelease);
+        await QueueDownloadAsync(_latestRelease, retry: true);
     }
 
     private void OnOpenUpdate(object sender, RoutedEventArgs e) => SelectPage(9);
@@ -148,7 +158,11 @@ public sealed partial class MainWindow
         string? failText = null;
         try
         {
-            failText = ReleaseInstaller.ReadFailure() is { } failure ? Loc.F("Update not installed: {0}", failure) : null;
+            var result = await Task.Run(ReleaseInstaller.ReadResult, cancel.Token);
+            if (cancel.IsCancellationRequested) return;
+            if (result?.Warning is { } warning)
+                ShowMessage(Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning, Loc.T("Atrium Plus"), warning);
+            failText = result?.Error is { } failure ? Loc.F("Update not installed: {0}", failure) : null;
             await RefreshDownloadAsync();
             if (cancel.IsCancellationRequested) return;
             if (_preparedRelease != null)
@@ -163,7 +177,7 @@ public sealed partial class MainWindow
             else if (_transferStatus is { CanRetry: false }) await QueueDownloadAsync(null, isAuto);
             if (cancel.IsCancellationRequested) return;
             var release = await ReleaseInfo.FetchLatestAsync(cancel.Token);
-            if (cancel.IsCancellationRequested) return;
+            if (cancel.IsCancellationRequested || _preparedRelease != null) return;
             if (release == null)
             {
                 UpdateAvailableButton.Visibility = failText != null ? Visibility.Visible : Visibility.Collapsed;

@@ -162,7 +162,8 @@ void TrayPanel::Close()
 
 void TrayPanel::Refresh()
 {
-    if (!surface_.Visible() || !pressed_.empty())
+    refreshPending_ = surface_.Visible() && !pressed_.empty();
+    if (!surface_.Visible() || refreshPending_)
         return;
     const bool hadIconHover = hover_.starts_with(L"icon:"), hadTip = !tipFor_.empty();
     const auto hoverIdx = IconIndex(hover_), tipIdx = IconIndex(tipFor_);
@@ -541,10 +542,19 @@ void TrayPanel::OnMouseUpMessage(UINT m, POINT pt)
 {
     const std::wstring h = HitAt(pt);
     const bool same = !h.empty() && h == pressed_;
-    pressed_.clear(), surface_.Invalidate();
     if (same)
         Activate(h, m == WM_RBUTTONUP);
+    EndPress();
+}
+
+void TrayPanel::EndPress()
+{
+    pressed_.clear();
     pressedIcon_.reset();
+    surface_.Invalidate();
+    // 模型只在数据改变时发送通知，松开后立即使用按住期间收到的最新列表。
+    if (refreshPending_)
+        Refresh();
 }
 
 bool TrayPanel::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
@@ -578,7 +588,7 @@ bool TrayPanel::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
     case WM_MOUSELEAVE:
         tracking_ = false, HideTip();
         if (!pressed_.empty())
-            pressed_.clear(), surface_.Invalidate();
+            EndPress();
         return LeaveHover(), true;
     case WM_LBUTTONDOWN:
     case WM_RBUTTONDOWN: return OnMouseDownMessage(pt), true;

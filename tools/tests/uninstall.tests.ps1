@@ -267,6 +267,8 @@ static class UninstallStub
         $kept = @{}
         foreach ($rel in $userSamples.Keys) { $kept[$rel] = Write-Utf8Bytes (Join-Path $inst $rel) $userSamples[$rel] }
         $bCust = Write-Utf8Bytes (Join-Path $inst 'custom-dir\notes.txt') 'u-notes'
+        $personalDir = Join-Path $inst 'custom-dir\empty'
+        New-Item -ItemType Directory -Path $personalDir | Out-Null
         [void]$tracked.Add((Start-Process -FilePath (Join-Path $inst 'Atrium.exe') -WindowStyle Hidden -PassThru))
         [void]$tracked.Add((Start-Process -FilePath (Join-Path $inst 'Settings\Atrium.Settings.exe') -WindowStyle Hidden -PassThru))
         Wait-Log $log 'c1:core:ready'; Wait-Log $log 'c1:settings:ready'
@@ -280,6 +282,7 @@ static class UninstallStub
         Assert-SameBytes (Join-Path $inst $modSample.Path) $bMod 'Case 1 (modified official)'
         foreach ($rel in $userSamples.Keys) { Assert-SameBytes (Join-Path $inst $rel) $kept[$rel] 'Case 1' }
         Assert-SameBytes (Join-Path $inst 'custom-dir\notes.txt') $bCust 'Case 1'
+        if (![IO.Directory]::Exists($personalDir)) { throw 'Case 1: removed an unowned empty folder' }
     } finally { Stop-CaseProcesses $cDir $tracked }
     Write-Host 'Uninstall Case 1 passed (manifest uninstall preserved user & modified official files).'
 

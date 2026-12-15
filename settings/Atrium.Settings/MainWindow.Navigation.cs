@@ -90,6 +90,8 @@ public sealed partial class MainWindow
         if (_page == 8 && index != 8) StopDesignAnimations();
         if (index != MaterialPage) ReturnLent(); // its page shows the stage lent to the material page
         _page = index;
+        CenterScroll.IsEnabled = _settingsLoaded || _mains[index] == MainAbout;
+        InspectorScroll.IsEnabled = _settingsLoaded;
         for (int i = 0; i < _mains.Length; i++)
         {
             _mains[i].Visibility = i == index ? Visibility.Visible : Visibility.Collapsed;
@@ -140,8 +142,7 @@ public sealed partial class MainWindow
         if (_mains[index] == MainWidgets)
         {
             if (WidgetGallery.Children.Count == 0) BuildWidgetGallery(); // built when first shown
-            else RefreshGallery();
-            ShowWidgetMap();
+            ReloadWidgetLayout();
         }
         if (_mains[index] == MainNotify) ShowNotifyPreview(true);
         if (_mains[index] == MainStatus)

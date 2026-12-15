@@ -8,20 +8,20 @@ param(
     [switch]$SkipRunningProcessCheck,
     [string]$BeforeSaveMarkerPath = '',
     [string]$BeforeSaveResumeEvent = '',
-    [string]$HangUiaStep = ''
+    [string]$HangUiaStep = '',
+    [switch]$RequireFinder
 )
 $ErrorActionPreference = 'Stop'
 if ($UiaTimeoutMs -lt 100) { throw "UiaTimeoutMs must be >= 100 (got $UiaTimeoutMs)." }
-if (!$ZipPath) {
-    $candidates = @(Get-ChildItem -LiteralPath (Join-Path $Root 'dist') -Filter 'Atrium-*-win-x64.zip' -ErrorAction SilentlyContinue)
-    if ($candidates.Count -ne 1) { throw "Expected 1 package zip in dist/, found $($candidates.Count)." }
-    $ZipPath = $candidates[0].FullName
-}
-$ZipPath = [IO.Path]::GetFullPath($ZipPath)
-if (!(Test-Path -LiteralPath $ZipPath -PathType Leaf)) { throw "Package zip not found: $ZipPath" }
 $cmake = Get-Content -LiteralPath (Join-Path $Root 'native/CMakeLists.txt') -Raw
 if ($cmake -notmatch 'VERSION\s+(\d+\.\d+\.\d+)') { throw 'Missing version in CMakeLists.txt.' }
 $expectedVersion = $Matches[1]
+if (!$ZipPath) {
+    $ZipPath = Join-Path $Root "dist/Atrium-$expectedVersion-win-x64.zip"
+    $RequireFinder = $true
+}
+$ZipPath = [IO.Path]::GetFullPath($ZipPath)
+if (!(Test-Path -LiteralPath $ZipPath -PathType Leaf)) { throw "Package zip not found: $ZipPath" }
 $temp = Join-Path ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) ('Atrium-verify-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp | Out-Null
 try {
@@ -32,6 +32,10 @@ try {
         'Settings\Update.ps1', 'Uninstall.ps1', 'LICENSE', 'locales\manifest.json', 'package-manifest.json')
     foreach ($rel in $required) {
         if (!(Test-Path -LiteralPath (Join-Path $pkg $rel) -PathType Leaf)) { throw "Missing package file: $rel" }
+    }
+    $finder = Join-Path $pkg 'Finder'
+    if ($RequireFinder -or (Test-Path -LiteralPath $finder)) {
+        & (Join-Path $PSScriptRoot 'verify-finder.ps1') -Directory $finder
     }
     $pkgFull = [IO.Path]::GetFullPath($pkg).TrimEnd('\')
     $pkgManifest = Get-Content -LiteralPath (Join-Path $pkgFull 'package-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json

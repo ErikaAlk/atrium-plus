@@ -298,7 +298,7 @@ foreach ($rel in $files | Where-Object { $_ -match '\.xaml$' }) {
 # --- C# layer: pure logic/model files stay free of WinUI; LocalizationValidation compiles standalone ----------
 $csLayer = 'BarSettings.cs', 'BitsTransfer.cs', 'CoreClient.cs', 'CornerProfile.cs', 'DesktopDisplay.cs', 'GameFinder.cs',
     'GameFinder.Parsers.cs', 'GlassPreview.cs', 'LocalizationValidation.cs', 'Photo.cs', 'ReleaseInfo.cs',
-    'ReleaseInstaller.cs', 'ReleaseValidation.cs', 'SettingsSession.cs', 'ShellIcons.cs'
+    'ReleaseInstaller.cs', 'ReleaseValidation.cs', 'SettingsFileSnapshot.cs', 'SettingsSession.cs', 'ShellIcons.cs'
 foreach ($rel in $files | Where-Object { $_ -match '^settings/Atrium\.Settings/.*\.cs$' }) {
     $name = [IO.Path]::GetFileName($rel)
     if ($csLayer -notcontains $name) { continue }

@@ -452,7 +452,7 @@ void StartMenu::PaintRows(Canvas& c, const Theme& t, const std::vector<Row>& row
     if (shown <= 0.01f)
         return;
     const int rowPx = int(std::lround(kRowIcon * c.scale * 1.1f));
-    const bool firstIsDefault = !query_.empty() && sel_ < 0;
+    const bool firstIsDefault = !query_.empty() && sel_ == -1;
     c.Clip(D2D1::RectF(0, kListTop, w, bottom));
     int staged = 0;
     float y = kListTop - scroll_;

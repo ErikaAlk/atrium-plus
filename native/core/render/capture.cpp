@@ -149,7 +149,13 @@ void SetCaptureExclusion(HWND hwnd, bool visible)
 // ---- Windows.Graphics.Capture -------------------------------------------------
 
 MonitorCapture::MonitorCapture(Gpu gpu, HMONITOR monitor, HANDLE frameEvent, HWND excludedWindow)
-    : gpu_(std::move(gpu)), monitor_(monitor), excludedWindow_(excludedWindow), frameEvent_(frameEvent) { Start(true); }
+    : gpu_(std::move(gpu)),
+      monitor_(monitor),
+      excludedWindow_(excludedWindow),
+      frameEvent_(frameEvent)
+{
+    Start(true);
+}
 
 MonitorCapture::~MonitorCapture() { Stop(); }
 
@@ -452,14 +458,57 @@ ID3D11Texture2D* DuplicationCapture::Acquire()
     if (info.LastPresentTime.QuadPart != 0)
         texture_ = resource.try_as<ID3D11Texture2D>();
     if (!texture_) {
+        if (info.LastPresentTime.QuadPart != 0)
+            requireFullFrame_ = true;
         Release(); // Pointer-only updates also own a frame.
         return nullptr;
     }
+    const float oldScale = sdrWhiteScale_;
     if (!RefreshCaptureColorInfo(monitor_, baselineAdvancedColor_, sdrWhiteScale_, colorCheckedMs_, lost_)) {
         Release();
         return nullptr;
     }
+    metadataBytes_ = requireFullFrame_ || oldScale != sdrWhiteScale_ ? 0 : info.TotalMetadataBufferSize;
+    requireFullFrame_ = false;
     return texture_.get();
+}
+
+bool DuplicationCapture::Unchanged(const RECT& area)
+{
+    // 移动区域和重绘区域必须完整，才可以复用上次的像素。
+    constexpr UINT kMaxBytes = 4 * 1024 * 1024;
+    if (!texture_ || !metadataBytes_ || metadataBytes_ > kMaxBytes || IsRectEmpty(&area))
+        return false;
+    if (moves_.size() * sizeof(DXGI_OUTDUPL_MOVE_RECT) < metadataBytes_)
+        moves_.resize(metadataBytes_ / sizeof(DXGI_OUTDUPL_MOVE_RECT) + 1);
+    UINT moveBytes = 0;
+    if (FAILED(dup_->GetFrameMoveRects(metadataBytes_, moves_.data(), &moveBytes)) || moveBytes > metadataBytes_ ||
+        moveBytes % sizeof(DXGI_OUTDUPL_MOVE_RECT) != 0)
+        return false;
+    RECT overlap{};
+    for (size_t i = 0; i < moveBytes / sizeof(DXGI_OUTDUPL_MOVE_RECT); ++i) {
+        const auto& move = moves_[i];
+        RECT from = move.DestinationRect;
+        if (IsRectEmpty(&from) || IntersectRect(&overlap, &area, &from))
+            return false;
+        OffsetRect(&from, move.SourcePoint.x - from.left, move.SourcePoint.y - from.top);
+        if (IntersectRect(&overlap, &area, &from))
+            return false;
+    }
+    const UINT remaining = metadataBytes_ - moveBytes;
+    if (remaining == 0)
+        return true;
+    if (remaining % sizeof(RECT) != 0)
+        return false;
+    if (dirty_.size() * sizeof(RECT) < remaining)
+        dirty_.resize(remaining / sizeof(RECT));
+    UINT dirtyBytes = 0;
+    if (FAILED(dup_->GetFrameDirtyRects(remaining, dirty_.data(), &dirtyBytes)) || dirtyBytes != remaining)
+        return false;
+    for (size_t i = 0; i < dirtyBytes / sizeof(RECT); ++i)
+        if (IsRectEmpty(&dirty_[i]) || IntersectRect(&overlap, &area, &dirty_[i]))
+            return false;
+    return true;
 }
 
 void DuplicationCapture::Release()

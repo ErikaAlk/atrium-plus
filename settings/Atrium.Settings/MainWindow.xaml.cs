@@ -78,7 +78,7 @@ public sealed partial class MainWindow : Window, IDisposable
     private readonly List<(SliderDef Def, SliderTile Tile)> _rows = [];
     private SliderTile? _widthTile;
     private readonly List<(uint Rgb, Button Button, FrameworkElement Ring)> _tintButtons = [];
-    private bool _loading;
+    private bool _loading, _settingsLoaded;
     private bool _previewBusy, _previewPending;
     private Task<bool>? _saveTask;
     private bool _closePending, _closeAfterCore;
@@ -154,7 +154,7 @@ public sealed partial class MainWindow : Window, IDisposable
         _updateMessage = (handle, message, wparam, lparam, id, data) =>
         {
             if (message == App.OpenPageMessage) { if (wparam.ToUInt64() < (ulong)_mains.Length) SelectPage((int)wparam.ToUInt64()); return IntPtr.Zero; }
-            if (message == App.CloseForUninstallMessage) { _client.Dispose(); Close(); return IntPtr.Zero; }
+            if (message == App.CloseForUninstallMessage) { _ = CloseRequestedAsync(); return IntPtr.Zero; }
             if (message == 0x02E0) UpdateWindowMinimumSize((uint)(wparam.ToUInt64() & 0xFFFF), lparam);
             if (message is 0x007E or 0x02E0 || (message == 0x001A && wparam.ToUInt64() == 0x002F))
             {
@@ -688,6 +688,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void Changed()
     {
+        if (!_settingsLoaded) return;
         _session.MarkEdited();
         UpdateButtons();
         RefreshLoadedPreviews(false);
@@ -695,11 +696,19 @@ public sealed partial class MainWindow : Window, IDisposable
     }
 
     // Title-bar actions appear while there is something to save, and briefly after a save.
+    private bool CanSaveSettings => _settingsLoaded && !_coreChanging && !_reconnecting && _client.CanSave;
+
+    private void UpdateSaveAvailability()
+    {
+        bool canEdit = _settingsLoaded && _session.HasUnsavedChanges && _saveTask == null;
+        RevertButton.IsEnabled = canEdit;
+        SaveButton.IsEnabled = canEdit && CanSaveSettings && !_session.HasPinOverflow;
+    }
+
     private void UpdateButtons()
     {
         bool dirty = _session.Initialized && _session.HasUnsavedChanges;
-        bool canEdit = dirty && _saveTask == null;
-        RevertButton.IsEnabled = canEdit; SaveButton.IsEnabled = canEdit && !_session.HasPinOverflow;
+        UpdateSaveAvailability();
         _flashId++;
         DirtyText.Text = Loc.T("Unsaved");
         DirtyDot.Fill = Tokens.Brush("OrangeBrush");
@@ -747,7 +756,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private async Task<bool> SaveAsync()
     {
-        if (!_session.Initialized) return false;
+        if (!_session.Initialized || !CanSaveSettings) return false;
         if (_saveTask != null)
         {
             if (!await _saveTask) return false;
@@ -762,8 +771,7 @@ public sealed partial class MainWindow : Window, IDisposable
             if (ReferenceEquals(_saveTask, task)) _saveTask = null;
             if (!_session.Closed)
             {
-                RevertButton.IsEnabled = _session.Initialized && _session.HasUnsavedChanges;
-                SaveButton.IsEnabled = _session.Initialized && _session.HasUnsavedChanges && !_session.HasPinOverflow;
+                UpdateSaveAvailability();
             }
         }
     }
@@ -773,9 +781,9 @@ public sealed partial class MainWindow : Window, IDisposable
         if (_session.HasPinOverflow) { ShowPinOverflow(); return false; }
         // What is saved is this snapshot: edits made while it is on its way stay unsaved.
         var sent = _session.Draft.Clone();
-        if (!sent.Finder && _session.Saved.Finder && !await RunFinderAssociationAsync(false)) return false;
+        bool restoreFinder = !sent.Finder && _session.Saved.Finder;
+        if (restoreFinder && !await RunFinderAssociationAsync(false, verifyOnly: true)) return false;
         if (_session.Closed) return false;
-        bool languageChanged = sent.Language != _session.Saved.Language;
         var result = await _client.CommitAsync(sent.Clone(), _session.InstanceId, _session.Revision);
         if (_session.Closed) return false;
         if (result.IsConflict && result.ServerSaved != null)
@@ -783,25 +791,40 @@ public sealed partial class MainWindow : Window, IDisposable
             _session.ApplyConflict(result.ServerSaved, result.Revision, result.InstanceId);
             LoadIntoControls();
             UpdateButtons();
-            if (_session.HasPinOverflow) { ShowPinOverflow(); ShowStatus(_client.Connected); return false; }
+            if (_session.HasPinOverflow) { UseSavedLanguage().ShowPinOverflow(); return false; }
+            SchedulePreview();
             if (_session.HasUnsavedChanges)
             {
-                SchedulePreview();
-                ShowMessage(InfoBarSeverity.Warning, Loc.T("Settings changed elsewhere"),
+                UseSavedLanguage().ShowMessage(InfoBarSeverity.Warning, Loc.T("Settings changed elsewhere"),
                     Loc.T("The core settings changed before saving. Your unsubmitted edits were kept; review them and click Save again."));
-                ShowStatus(_client.Connected);
                 return false;
             }
         }
         else if (!result.Succeeded) { ShowMessage(InfoBarSeverity.Error, Loc.T("Could not save"), result.Error ?? Loc.T("Could not save")); return false; }
         else { _session.ApplyCommitSuccess(sent, result.InstanceId, result.Revision); }
-        RefreshFinder();
-        // The settings window's XAML is Chinese source text: re-create it in
-        // the new language, carrying edits made while the save was in flight.
-        if (languageChanged)
+        if (restoreFinder && !_session.Saved.Finder && !await RunFinderAssociationAsync(false))
         {
-            Loc.Apply(sent.Language);
-            App.ReloadWindow(7, _session.Draft, _session.Saved);
+            var recovery = await _client.KeepAssociatedFinderEnabledAsync();
+            if (_session.Closed) return false;
+            if (recovery != null)
+            {
+                _session.ApplyReconnectSnapshot(recovery.Saved, recovery.Current, recovery.InstanceId, recovery.Revision, _session.DraftVersion);
+                LoadIntoControls();
+            }
+            RefreshFinder();
+            UpdateButtons();
+            var window = UseSavedLanguage();
+            window.ShowMessage(InfoBarSeverity.Error, Loc.T("Could not change folder associations"), recovery == null
+                ? Loc.T("Finder could not be re-enabled. Restore the Windows folder associations before opening folders.")
+                : Loc.T("Finder remains enabled because Windows could not restore the previous folder associations."));
+            return false;
+        }
+        if (_session.Closed) return false;
+        RefreshFinder();
+        var windowAfterSave = _closePending && !_session.HasUnsavedChanges ? this : UseSavedLanguage();
+        if (windowAfterSave != this)
+        {
+            if (result.Warning is { } message) windowAfterSave.ShowMessage(InfoBarSeverity.Warning, Loc.T("Settings saved"), message);
             return true;
         }
         Status.IsOpen = false;
@@ -900,12 +923,15 @@ public sealed partial class MainWindow : Window, IDisposable
         _colorsChanged = null;
     }
 
+    private Action? _refreshComparison;
+
     private void FollowGlassAppearance()
     {
         bool dark = GlassTone.ReadSystemDark();
         if (_session.Closed || dark == GlassTone.SystemDark) return;
         GlassTone.SystemDark = dark;
         _swatchSettings = null;
+        _refreshComparison?.Invoke();
         foreach (var preview in _galleryStages) preview.RenderedMaterial = null;
         _fixedSwatchWorker?.Post(new SwatchPhoto(Photo.Generation, Photo.Capture()));
         RefreshLoadedPreviews(true);

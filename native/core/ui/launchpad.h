@@ -4,7 +4,7 @@
 // of the display (or over the whole monitor, launchpadLayout fullscreen, where a click on the empty glass
 // closes it), in pages of a grid (launchpad_model.h) with the page dots below and a search field
 // above. It opens from its entry next to the start logo: the glass fades in and the apps settle from a
-// little larger, all at once when every icon is read (a spinner meanwhile; they are read ahead at start),
+// little larger, all at once when the visible page is ready (a spinner meanwhile),
 // and it leaves the same way. Typing goes into the search (the input method's composition inline, the
 // caret shown once the field is clicked or typed in); the wheel, a drag or the arrows turn the pages with
 // a spring; a click launches, a right click shows the bar's menu for the app; Esc clears a search, then closes the folder, then Launchpad, as a click
@@ -214,7 +214,7 @@ private:
 
     void Finish();          // the closing has played: the window goes, the focus goes back
     void OutsideMouseDown(POINT screen); // as the start menu: a press outside the sheet closes it
-    void Filter();          // shown_ from apps_ and query_
+    void Filter(bool resetSelection = true);
     int Pages() const;
     const std::vector<CatalogApp>& Shown() const
     {
@@ -290,6 +290,7 @@ private:
     std::vector<std::wstring> pageIconIds_;
     std::vector<Hit> hits_;
     std::vector<std::pair<std::wstring, int>> visibleIcons_, askedIcons_;
+    std::set<std::wstring> cachedIconKeys_;
     std::wstring tipText_;
     D2D1_RECT_F tipRect_{};
     kit::States states_;

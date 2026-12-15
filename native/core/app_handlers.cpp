@@ -493,11 +493,15 @@ void HandleStatusMessage(LPARAM l)
 LRESULT HandleAddWidgetMessage(WPARAM w, LPARAM l)
 {
     const bool valid = w <= WPARAM(WidgetKind::DeskApps) && l >= 0 && l <= LPARAM(WidgetSize::Large);
-    return valid && g_app.widgetsOn && g_app.widgets->Add(WidgetKind(w), WidgetSize(l)) ? 1 : 0;
+    if (!valid || !g_app.widgetsOn)
+        return LRESULT(WidgetAddResult::Disabled);
+    return LRESULT(g_app.widgets->Add(WidgetKind(w), WidgetSize(l)));
 }
 
 void HandleCatalogMessage(bool listChanged)
 {
+    if (listChanged && g_app.tray)
+        g_app.tray->CatalogChanged();
     if (listChanged && g_app.tasks)
         g_app.tasks->OnCatalogLoaded();
     if (g_app.start)

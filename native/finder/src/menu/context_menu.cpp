@@ -1,7 +1,11 @@
 // Menu de contexto próprio sobre as extensões reais do Windows (ver context_menu.h).
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <windowsx.h>
 #include <shlobj.h>
@@ -19,6 +23,7 @@
 #include <cstdarg>
 #include <cmath>
 #include "context_menu.h"
+#include "../finder/search_results.h"
 #include <d3d11.h>
 #include <d2d1_1.h>
 #include <d2d1effects.h>
@@ -79,31 +84,6 @@ static bool ForwardMenuMsg(UINT msg, WPARAM wp, LPARAM lp, LRESULT* res) {
     if (g_active->cm3) return SUCCEEDED(g_active->cm3->HandleMenuMsg2(msg, wp, lp, res));
     if (g_active->cm2) { *res = 0; return SUCCEEDED(g_active->cm2->HandleMenuMsg(msg, wp, lp)); }
     return false;
-}
-
-HRESULT ctxmenu::GetUIObject(HWND hwnd, const std::vector<std::wstring>& paths, REFIID riid, void** out) {
-    *out = nullptr;
-    if (paths.empty()) return E_INVALIDARG;
-    std::vector<PIDLIST_ABSOLUTE> abs;
-    HRESULT hr = S_OK;
-    for (auto& p : paths) {
-        PIDLIST_ABSOLUTE pidl;
-        hr = SHParseDisplayName(p.c_str(), nullptr, &pidl, 0, nullptr);
-        if (FAILED(hr)) break;
-        abs.push_back(pidl);
-    }
-    if (SUCCEEDED(hr)) {
-        IShellFolder* parent; PCUITEMID_CHILD child;
-        hr = SHBindToParent(abs[0], IID_PPV_ARGS(&parent), &child);
-        if (SUCCEEDED(hr)) {
-            std::vector<PCUITEMID_CHILD> kids;
-            for (auto a : abs) kids.push_back(ILFindLastID(a));
-            hr = parent->GetUIObjectOf(hwnd, (UINT)kids.size(), kids.data(), riid, nullptr, out);
-            parent->Release();
-        }
-    }
-    for (auto a : abs) CoTaskMemFree(a);
-    return hr;
 }
 
 static HRESULT GetBackgroundMenu(HWND hwnd, const std::wstring& folder, IContextMenu** out) {
@@ -461,7 +441,9 @@ static bool Golden() { bool t = Tahoe(); return t && (g_glassSet ? g_glass.golde
 // vai de uma borda à outra, sem cantos (como no 10.5)
 static bool Leopard() { bool t = Tahoe(); return !t && (g_glassSet ? g_glass.leopard : g_fileLeopard); }
 static bool GoldenIcon(const std::wstring& l) {
-    for (const wchar_t* k : { L"Ajustes", L"Settings", L"System Settings", L"Preferências", L"Preferences", L"Sobre Este", L"About This", L"App Store", L"Microsoft Store" })  // macOS 27: o menu da Apple tem símbolo nestes if (l.rfind(k, 0) == 0) return true;
+    for (const wchar_t* k : { L"Ajustes", L"Settings", L"System Settings", L"Preferências", L"Preferences",
+                              L"Sobre Este", L"About This", L"App Store", L"Microsoft Store" })
+        if (l.rfind(k, 0) == 0) return true;
     return false;
 }
 
@@ -584,18 +566,21 @@ static bool CompReady() {
     try {
         if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread()) {
             DispatcherQueueOptions o{ sizeof(o), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
-            winrt::check_hresult(CreateDispatcherQueueController(o, reinterpret_cast<ABI::Windows::System::IDispatcherQueueController**>(winrt::put_abi(g_wdq))));
+            winrt::check_hresult(CreateDispatcherQueueController(
+                o, reinterpret_cast<ABI::Windows::System::IDispatcherQueueController**>(winrt::put_abi(g_wdq))));
         }
         g_wc = wuc::Compositor();
         ID3D11Device* d3d = nullptr;
-        winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &d3d, nullptr, nullptr));
+        winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                               nullptr, 0, D3D11_SDK_VERSION, &d3d, nullptr, nullptr));
         IDXGIDevice* dx = nullptr; d3d->QueryInterface(IID_PPV_ARGS(&dx));
         ID2D1Factory1* f1 = nullptr;
         winrt::check_hresult(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), nullptr, (void**)&f1));
         winrt::check_hresult(f1->CreateDevice(dx, &g_wd2d));
         dx->Release(); d3d->Release(); f1->Release();
         auto ci = g_wc.as<ABI::Windows::UI::Composition::ICompositorInterop>();
-        winrt::check_hresult(ci->CreateGraphicsDevice(g_wd2d, reinterpret_cast<ABI::Windows::UI::Composition::ICompositionGraphicsDevice**>(winrt::put_abi(g_wgfx))));
+        winrt::check_hresult(ci->CreateGraphicsDevice(
+            g_wd2d, reinterpret_cast<ABI::Windows::UI::Composition::ICompositionGraphicsDevice**>(winrt::put_abi(g_wgfx))));
         g_wcOk = true;
     } catch (...) {
         g_wcOk = false;
@@ -807,7 +792,8 @@ static void OpenLevel(Session& s, std::vector<MItem>* items, POINT anchor, const
     }
     if (maxShort > 0) maxW += maxShort + 28 * sc;  // atalhos alinhados à direita, como na barra de menus do Mac
     if (hasIcon) {  // ícones do Tahoe: coluna de ícones à esquerda, texto depois dela
-        g_dw->CreateTextFormat(L"Segoe Fluent Icons", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13 * sc, L"", &L.tfIcon);
+        g_dw->CreateTextFormat(L"Segoe Fluent Icons", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                               DWRITE_FONT_STRETCH_NORMAL, 13 * sc, L"", &L.tfIcon);
         if (L.tfIcon) { L.tfIcon->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); L.tfIcon->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
     }
     L.textL = (hasIcon ? (Golden() ? 41.f : Tahoe() ? 33.f : ICON_TEXT_L) : hasCheck ? 26.f : Golden() ? 16.f : Tahoe() ? 14.f : 16.f) * sc;
@@ -1397,7 +1383,18 @@ static std::vector<MItem> FullList(const std::vector<MItem>& raw) {
     return out;
 }
 
-static HRESULT InvokeCmd(HWND h, ShellMenu& sm, UINT cmd, POINT pt, const std::wstring& folder) {
+static void ExecuteCommand(ShellMenu& sm, CMINVOKECOMMANDINFOEX& ici, const search::Selection& selected, ctxmenu::Result& result) {
+    if (result.verb == L"delete") ici.fMask |= CMIC_MASK_NOASYNC;
+    result.commandFlags = ici.fMask;
+    if (!selected.Current()) {
+        result.hr = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+        return;
+    }
+    result.hr = sm.cm->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&ici));
+}
+
+static void InvokeCmd(HWND h, ShellMenu& sm, UINT cmd, POINT pt, const std::wstring& folder,
+                      const search::Selection& selected, ctxmenu::Result& result) {
     CMINVOKECOMMANDINFOEX ici{ sizeof(ici) };
     ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
     if (GetKeyState(VK_CONTROL) < 0) ici.fMask |= CMIC_MASK_CONTROL_DOWN;
@@ -1408,7 +1405,7 @@ static HRESULT InvokeCmd(HWND h, ShellMenu& sm, UINT cmd, POINT pt, const std::w
     ici.lpDirectoryW = folder.c_str();
     ici.nShow = SW_SHOWNORMAL;
     ici.ptInvoke = pt;
-    return sm.cm->InvokeCommand((CMINVOKECOMMANDINFO*)&ici);
+    ExecuteCommand(sm, ici, selected, result);
 }
 
 static void PickFont() {
@@ -1458,7 +1455,13 @@ void ctxmenu::Close() {
 void ctxmenu::Warmup(HWND owner, const std::wstring& folder, const std::wstring& file) {
     LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
     { ShellMenu sm; if (LoadShellMenu(owner, folder, {}, CMF_NORMAL, sm)) { std::vector<HMENU> subs; InitSubmenus(sm.hmenu, 0, subs); } }
-    if (!file.empty()) { ShellMenu sm; if (LoadShellMenu(owner, folder, { file }, CMF_NORMAL | CMF_CANRENAME, sm)) { std::vector<HMENU> subs; InitSubmenus(sm.hmenu, 0, subs); } }
+    if (!file.empty()) {
+        ShellMenu sm;
+        if (LoadShellMenu(owner, folder, { file }, CMF_NORMAL | CMF_CANRENAME, sm)) {
+            std::vector<HMENU> subs;
+            InitSubmenus(sm.hmenu, 0, subs);
+        }
+    }
     QueryPerformanceCounter(&b);
     Log(L"menus pré-carregados em %d ms", (int)((b.QuadPart - a.QuadPart) * 1000 / f.QuadPart));
 }
@@ -1484,8 +1487,9 @@ void ctxmenu::WarmupAsync(const std::wstring& folder, const std::wstring& file) 
 }
 
 ctxmenu::Result ctxmenu::Show(HWND owner, POINT pt, const std::wstring& folder,
-                              const std::vector<std::wstring>& paths, bool full) {
+                              const search::Selection& selected, bool full) {
     Result res;
+    const auto& paths = selected.paths;
     bool bg = paths.empty();
     ShellMenu sm;
     UINT flags = CMF_NORMAL | (bg ? 0 : CMF_CANRENAME);
@@ -1522,13 +1526,15 @@ ctxmenu::Result ctxmenu::Show(HWND owner, POINT pt, const std::wstring& folder,
     if (r && r->cmd >= ID_FIRST && r->cmd <= ID_LAST) {
         res.chosen = true;
         res.verb = VerbOf(sm, r->cmd);
-        if (res.verb == L"rename" && !bg) res.rename = true;
-        else res.hr = InvokeCmd(owner, sm, r->cmd, pt, folder);
+        if (res.verb == L"rename" && !bg) {
+            res.rename = selected.Current();
+            if (!res.rename) res.hr = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+        } else InvokeCmd(owner, sm, r->cmd, pt, folder, selected, res);
         Log(L"Executado: %ls (id %u) → %ls 0x%08X", res.verb.empty() ? L"(sem verbo)" : res.verb.c_str(), r->cmd,
             SUCCEEDED(res.hr) ? L"OK" : L"erro", (unsigned)res.hr);
     }
     g_active = nullptr;
-    if (showAll) return Show(owner, pt, folder, paths, true);  // menu novo: há extensões que só preenchem submenus uma vez
+    if (showAll) return Show(owner, pt, folder, selected, true);  // menu novo: há extensões que só preenchem submenus uma vez
     return res;
 }
 
@@ -1549,20 +1555,26 @@ bool ctxmenu::DumpToLog(HWND owner, const std::wstring& path, bool background) {
     return true;
 }
 
-HRESULT ctxmenu::InvokeVerb(HWND owner, const std::wstring& folder, const std::vector<std::wstring>& paths, const char* verb) {
-    ShellMenu sm;
-    if (!LoadShellMenu(owner, folder, paths, CMF_NORMAL | CMF_CANRENAME, sm)) return E_FAIL;
-    std::wstring wverb(verb, verb + strlen(verb));
+ctxmenu::Result ctxmenu::InvokeVerb(HWND owner, const std::wstring& folder, const search::Selection& selected, const char* verb) {
+    Result result;
+    result.verb.assign(verb, verb + strlen(verb));
     CMINVOKECOMMANDINFOEX ici{ sizeof(ici) };
     ici.fMask = CMIC_MASK_UNICODE;
+    if (result.verb == L"delete" && GetKeyState(VK_SHIFT) < 0) ici.fMask |= CMIC_MASK_SHIFT_DOWN;
+    ShellMenu sm;
+    if (!LoadShellMenu(owner, folder, selected.paths, CMF_NORMAL | CMF_CANRENAME, sm)) {
+        result.hr = E_FAIL;
+        return result;
+    }
+    result.chosen = true;
     ici.hwnd = owner;
     ici.lpVerb = verb;
-    ici.lpVerbW = wverb.c_str();
+    ici.lpVerbW = result.verb.c_str();
     ici.lpDirectoryW = folder.c_str();
     ici.nShow = SW_SHOWNORMAL;
-    HRESULT hr = sm.cm->InvokeCommand((CMINVOKECOMMANDINFO*)&ici);
-    Log(L"Executado (atalho): %ls → 0x%08X", wverb.c_str(), (unsigned)hr);
-    return hr;
+    ExecuteCommand(sm, ici, selected, result);
+    Log(L"Executado (atalho): %ls → 0x%08X", result.verb.c_str(), (unsigned)result.hr);
+    return result;
 }
 
 static std::vector<MItem> ToMItems(const std::vector<ctxmenu::Item>& in) {

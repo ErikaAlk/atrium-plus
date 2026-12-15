@@ -66,7 +66,8 @@ inline void Metal(ID2D1RenderTarget* rt, D2D1_RECT_F r, bool active, bool dark, 
     ID2D1SolidColorBrush* b = nullptr;
     if (SUCCEEDED(rt->CreateSolidColorBrush(G(hl), &b))) {
         // o fio de luz: no alto da barra de cima (abaixo do canto) e no alto da barra de baixo
-        rt->FillRectangle(D2D1::RectF(r.left + (top ? rTop * 0.7f : 0), r.top + (top ? 0 : px), r.right - (top ? rTop * 0.7f : 0), r.top + (top ? px : 2 * px)), b);
+        rt->FillRectangle(D2D1::RectF(r.left + (top ? rTop * 0.7f : 0), r.top + (top ? 0 : px),
+                                      r.right - (top ? rTop * 0.7f : 0), r.top + (top ? px : 2 * px)), b);
         b->SetColor(edge);
         if (top) rt->FillRectangle(D2D1::RectF(r.left, r.bottom - px, r.right, r.bottom), b);
         else rt->FillRectangle(D2D1::RectF(r.left, r.top, r.right, r.top + px), b);

@@ -444,6 +444,7 @@ void StartMenu::Activate(const std::wstring& id)
     } else if (id == L"sync") {
         OpenSyncMenu();
     } else if (id == L"allapps") {
+        ClearItemHits();
         allApps_ = query_.empty() ? !allApps_ : true;
         query_.clear();
         composition_.clear();
@@ -458,13 +459,13 @@ void StartMenu::Activate(const std::wstring& id)
     } else if (id.starts_with(L"page:")) {
         SetPage(Index(id, 5));
     } else if (id.starts_with(L"fpage:")) {
-        folderPage_ = std::clamp(Index(id, 6), 0, FolderPages() - 1);
-        surface_.Invalidate();
+        SetFolderPage(Index(id, 6));
     } else if (id == L"ftitle") {
         StartNaming();
     } else if (id == L"fcard" || id == L"resize" || id == L"azbar" || id == L"search") {
         // The folder's card itself, the grip, the search field: nothing to do on a click.
     } else if (id == L"clear") {
+        ClearItemHits();
         query_.clear();
         composition_.clear();
         searchFocused_ = false;
@@ -507,9 +508,8 @@ void StartMenu::MoveSelection(int dx, int dy)
                 selectable.push_back(i);
         if (selectable.empty())
             return;
-        int at = int(std::ranges::find(selectable, sel_) - selectable.begin());
-        if (sel_ < 0)
-            at = !query_.empty() ? 0 : -1;
+        const int selected = SelectedRow();
+        int at = selected < 0 ? -1 : int(std::ranges::find(selectable, selected) - selectable.begin());
         int step = dy + dx;
         at = std::clamp(at < 0 ? 0 : at + step, 0, int(selectable.size()) - 1);
         sel_ = selectable[size_t(at)];
@@ -626,18 +626,41 @@ bool StartMenu::TimerMessage(WPARAM w)
     return w == kStatusTimer || w == kDragTimer || w == kCaretTimer;
 }
 
-bool StartMenu::NamingChar(wchar_t ch)
+void StartMenu::ClearItemHits()
 {
-    if (ch == 27)
-        FinishNaming(false);
-    else if (ch == 13)
-        FinishNaming(true);
-    else if (ch == 8 && !nameDraft_.empty())
-        nameDraft_.pop_back();
-    else if (ch >= 32 && nameDraft_.size() < (namingKey_.starts_with(L"folder:") ? 24u : 64u))
-        nameDraft_ += ch;
+    auto item = [](const std::wstring& id) { return id.starts_with(L"row:") || id.starts_with(L"tile:") || id.starts_with(L"fapp:") || id == L"ftitle"; };
+    std::erase_if(hits_, [&](const Hit& hit) { return item(hit.id); });
+    states_.Clear();
+    if (item(pressed_))
+        pressed_.clear();
+    if (item(hover_))
+        hover_.clear();
+    contextPress_.reset();
+    if (drag_.armed && !drag_.on) {
+        drag_.armed = false;
+        if (GetCapture() == surface_.Hwnd())
+            ReleaseCapture();
+    }
+}
+
+void StartMenu::RefreshSearch()
+{
+    ClearItemHits();
+    results_ = Results();
+    sel_ = -1;
+    scroll_ = scrollTarget_ = 0;
     surface_.Invalidate();
-    return true;
+}
+
+void StartMenu::SetFolderPage(int page)
+{
+    const int next = std::clamp(page, 0, FolderPages() - 1);
+    if (next == folderPage_)
+        return;
+    folderPage_ = next;
+    sel_ = -1;
+    ClearItemHits();
+    surface_.Invalidate();
 }
 
 void StartMenu::HandleExternalMouseDown(LPARAM l)
@@ -717,9 +740,12 @@ bool StartMenu::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
             surface_.Invalidate();
         }
         return false;
+    case WM_RBUTTONDOWN:
+        contextPress_ = HitAt(pt);
+        return true;
     case WM_RBUTTONUP:
-        if (!drag_.on && !sizing_ && !scrubbing_)
-            ContextMenu(HitAt(pt), surface_.ContentToScreen(content));
+        if (const auto pressed = std::exchange(contextPress_, std::nullopt); pressed && *pressed == HitAt(pt) && !drag_.on && !sizing_ && !scrubbing_)
+            ContextMenu(*pressed, surface_.ContentToScreen(content));
         return true;
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL: return HandleMouseWheel(m, w, pt);

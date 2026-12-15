@@ -291,18 +291,25 @@ void DesktopBackdrop::UpdateDesktopMode()
                 StartWallpaper(); // meanwhile, the wallpaper files
         }
     }
-    if (session_) {
-        if (consecutiveProgmanFailures_ != 0 && ClockMs() - captureStartedAtMs_ >= 10000.0)
-            consecutiveProgmanFailures_ = 0;
-        wgc::Direct3D11CaptureFrame frame{nullptr};
-        winrt::com_ptr<ID3D11Texture2D> tex;
-        RECT dirty{};
-        if (ExtractDesktopFrame(pool_, device_, desktop_, size_, origin_, frame, tex, dirty)) {
-            Store(tex.get());
-            Changed(dirty);
-            frame.Close();
-        }
+    if (!session_)
+        return;
+    if (consecutiveProgmanFailures_ != 0 && ClockMs() - captureStartedAtMs_ >= 10000.0)
+        consecutiveProgmanFailures_ = 0;
+    wgc::Direct3D11CaptureFrame frame{nullptr};
+    winrt::com_ptr<ID3D11Texture2D> tex;
+    RECT dirty{};
+    const auto previousSize = size_;
+    const auto previousOrigin = origin_;
+    if (!ExtractDesktopFrame(pool_, device_, desktop_, size_, origin_, frame, tex, dirty))
+        return;
+    if (Store(tex.get())) {
+        if (firstCapture_ || previousSize.Width != size_.Width || previousSize.Height != size_.Height || previousOrigin.x != origin_.x ||
+            previousOrigin.y != origin_.y)
+            dirty = RECT{LONG_MIN / 2, LONG_MIN / 2, LONG_MAX / 2, LONG_MAX / 2};
+        firstCapture_ = false;
+        Changed(dirty);
     }
+    frame.Close();
 }
 
 void DesktopBackdrop::Changed(const RECT& rect)
@@ -499,6 +506,7 @@ bool DesktopBackdrop::StartCapture()
     item_ = std::move(start->item);
     pool_ = std::move(start->pool);
     session_ = std::move(start->session);
+    firstCapture_ = true;
     size_ = start->size;
     targetCheckMs_ = ClockMs() + kTargetCheckMs;
     closedState_ = std::make_shared<ClosedState>(frameEvent_);
@@ -534,7 +542,7 @@ void DesktopBackdrop::StopCapture()
     RetireCaptureObjects(std::move(item_), std::move(pool_), std::move(session_));
 }
 
-void DesktopBackdrop::Store(ID3D11Texture2D* frame)
+bool DesktopBackdrop::Store(ID3D11Texture2D* frame)
 {
     D3D11_TEXTURE2D_DESC fd{}, have{};
     frame->GetDesc(&fd);
@@ -545,11 +553,12 @@ void DesktopBackdrop::Store(ID3D11Texture2D* frame)
         texture_ = nullptr;
         D3D11_TEXTURE2D_DESC d{w, h, 1, 1, fd.Format, {1, 0}, D3D11_USAGE_DEFAULT, 0, 0, 0};
         if (FAILED(gpu_.device->CreateTexture2D(&d, nullptr, texture_.put())))
-            return;
+            return false;
     }
     D3D11_BOX box{0, 0, 0, w, h, 1};
     gpu_.context->CopySubresourceRegion(texture_.get(), 0, 0, 0, 0, frame, 0, &box);
     ++version_;
+    return true;
 }
 
 void DesktopBackdrop::ReclaimRetired()

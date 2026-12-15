@@ -117,7 +117,7 @@ internal readonly record struct GlassSpec(
     public const double InsetDip = 14; // kInsetDip in bar.cpp: room for the drop shadow
     public int RiseInset => (int)MathF.Ceiling(WaveHeight); // extra room above the base shape
 
-    // Mirror of ParamsFor() in bar.cpp. `scale` = target pixels per real DIP of the bar.
+    // Mirror of ParamsFor() in panel_glass_host.cpp. `scale` = target pixels per real DIP of the bar.
     public static GlassSpec For(BarSettings s, double scale)
     {
         var tone = GlassTone.For(s, GlassTone.SystemDark);
@@ -310,7 +310,7 @@ internal static class GlassRenderer
             }
             var col = sharp + (soft - sharp) * p.BlurMix;
 
-            // Vibrancy, then tint.
+            // Colour: saturation, tint, and in the dark appearance the bright parts pressed down.
             float luma = Vector3.Dot(col, new Vector3(0.2126f, 0.7152f, 0.0722f));
             col = Vector3.Clamp(new Vector3(luma) + (col - new Vector3(luma)) * p.Vibrancy, Vector3.Zero, Vector3.One);
             col += (p.Tint - col) * p.TintMix;

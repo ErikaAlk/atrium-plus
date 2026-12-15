@@ -1,8 +1,12 @@
 // Arquivos — gerenciador de arquivos no estilo do Finder (shell próprio, fase 4).
 // Declarações compartilhadas entre os arquivos de src/finder.
 #pragma once
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <ole2.h>
 #include <d2d1_1.h>
@@ -19,7 +23,9 @@ void Log(const wchar_t* fmt, ...);
 // Caminho do WacOSFinder.exe (no modo nativo, dentro do explorer.exe, GetModuleFileName(nullptr) seria o explorer)
 void ExePath(wchar_t* out, DWORD n);
 extern bool g_finderNativo;
-extern bool g_finderEmbutido;  // Abrir/Salvar dentro do programa que pediu (MacDialogo.dll): a janela só se esconde no fim  // Finder dentro do explorer.exe (MacFinder.dll): uma janela só, com abas
+// Abrir/Salvar dentro do programa que pediu (MacDialogo.dll): a janela só se esconde no fim
+// Finder dentro do explorer.exe (MacFinder.dll): uma janela só, com abas
+extern bool g_finderEmbutido;
 
 // ---- gfx.cpp: Direct2D sobre DirectComposition. A janela não tem bitmap de redirecionamento;
 // o conteúdo tem alfa real e o acrílico do DWM aparece onde desenhamos transparente.
@@ -126,7 +132,8 @@ void Panel(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F r, floa
 ID2D1DeviceContext* SceneBegin(ID2D1DeviceContext* main, int slot, D2D1_SIZE_F dip, float dpi);  // nullptr: desenhe direto
 void SceneEnd(int slot);
 const wchar_t* SceneError();  // por que SceneBegin devolveu nullptr
-void SceneDraw(ID2D1DeviceContext* dc, int slot, D2D1_RECT_F area, float band, D2D1_COLOR_F fade = D2D1::ColorF(0, 0, 0, 0));  // fade: cor do fundo para onde a faixa vai
+// fade: cor do fundo para onde a faixa vai
+void SceneDraw(ID2D1DeviceContext* dc, int slot, D2D1_RECT_F area, float band, D2D1_COLOR_F fade = D2D1::ColorF(0, 0, 0, 0));
 }
 
 // ---- drop.cpp: soltar arquivos arrastados de outros apps (e colar).
@@ -147,12 +154,12 @@ void DropCustom(const DropSpot& spot, const std::vector<std::wstring>& paths);  
 void SpringLoad(const std::wstring& path);  // arrastando parado sobre uma pasta: ela abre (pastas com mola do Mac)
 
 // Busca: índice do Windows Search (folder vazio = tudo que está indexado) e varredura pelo nome.
-// onPath devolve false para parar. Index devolve -1 se o índice não respondeu.
 namespace search {
-int Index(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath);
-int Walk(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath);
-// o índice do Spotlight do Shell (nomes de tudo, instantâneo); -1 se não houver índice
-int Spotlight(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath);
+using Cancelled = std::function<bool()>;
+class Results;
+bool Index(const std::wstring& q, const std::wstring& folder, Results& results, const Cancelled& cancelled);
+void Walk(const std::wstring& q, const std::wstring& folder, Results& results, const Cancelled& cancelled);
+bool Spotlight(const std::wstring& q, const std::wstring& folder, Results& results, const Cancelled& cancelled);
 // "Buscar por" do Finder do Leopard (buscas prontas no índice, dentro da pasta do usuário, as mais novas primeiro):
 // 0 Hoje, 1 Ontem, 2 Semana Passada, 3 Todas as Imagens, 4 Todos os Filmes, 5 Todos os Documentos
 int Smart(int kind, int max, const std::function<bool(const std::wstring&)>& onPath);

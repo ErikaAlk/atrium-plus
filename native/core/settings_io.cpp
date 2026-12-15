@@ -1,4 +1,4 @@
-#include "settings.h"
+#include "settings_document.h"
 
 #include "localization.h"
 #include "localization_format.h"
@@ -31,9 +31,8 @@ namespace {
 
 struct ScopedReadHandle {
     HANDLE handle = INVALID_HANDLE_VALUE;
-    explicit ScopedReadHandle(const std::wstring& path)
-        : handle(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                             nullptr))
+    explicit ScopedReadHandle(const std::wstring& path, DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        : handle(CreateFileW(path.c_str(), GENERIC_READ, sharing, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr))
     {
     }
     ScopedReadHandle(const ScopedReadHandle&) = delete;
@@ -46,10 +45,9 @@ struct ScopedReadHandle {
     explicit operator bool() const { return handle != INVALID_HANDLE_VALUE; }
 };
 
-bool ReadSharedFileBytes(const std::wstring& path, std::string& bytes, DWORD* errorOut = nullptr)
+bool ReadFileBytes(const ScopedReadHandle& file, std::string& bytes, DWORD* errorOut = nullptr)
 {
     bytes.clear();
-    const ScopedReadHandle file(path);
     if (!file) {
         if (errorOut)
             *errorOut = GetLastError();
@@ -77,16 +75,16 @@ bool ReadRawFile(const std::wstring& path, std::string& bytes, bool& exists)
     const DWORD attrs = GetFileAttributesW(path.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES) {
         const DWORD err = GetLastError();
-        exists = err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+        exists = err != ERROR_FILE_NOT_FOUND;
         return !exists;
     }
     exists = true;
     if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
         return false;
     DWORD err = ERROR_SUCCESS;
-    if (ReadSharedFileBytes(path, bytes, &err))
+    if (ReadFileBytes(ScopedReadHandle(path), bytes, &err))
         return true;
-    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+    if (err == ERROR_FILE_NOT_FOUND) {
         exists = false;
         return true;
     }
@@ -99,36 +97,32 @@ std::wstring Utf8ToWideText(std::string bytes)
         bytes.erase(0, 3); // UTF-8 BOM, e.g. saved by Notepad or Windows PowerShell
     if (bytes.empty())
         return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), int(bytes.size()), nullptr, 0);
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), int(bytes.size()), nullptr, 0);
     if (n <= 0)
         return {};
     std::wstring w(size_t(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, bytes.data(), int(bytes.size()), w.data(), n);
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), int(bytes.size()), w.data(), n);
     return w;
 }
 
-void InspectSettingsFile(const std::wstring& path, SettingsFileState& state, double& fileVersion, Settings& parsed, bool& readError)
+void InspectSettingsFile(const std::wstring& path, SettingsDocument& file)
 {
-    state = SettingsFileState::Missing;
-    fileVersion = 0;
-    parsed = Settings{};
-    readError = false;
+    auto& [parsed, state, fileVersion, text] = file;
     std::string bytes;
     bool exists = false;
     if (!ReadRawFile(path, bytes, exists)) {
-        readError = true;
-        state = SettingsFileState::Corrupt;
+        state = SettingsFileState::Unreadable;
         return;
     }
     if (!exists)
         return;
-    if (bytes.size() >= 3 && bytes.starts_with("\xEF\xBB\xBF"))
-        bytes.erase(0, 3);
-    if (bytes.empty())
+    text = Utf8ToWideText(std::move(bytes));
+    if (text.empty() || text.front() == L'\uFEFF') {
+        state = SettingsFileState::Unreadable;
         return;
-    const std::wstring text = Utf8ToWideText(std::move(bytes));
+    }
     json::JsonObject o{nullptr};
-    if (text.empty() || !json::JsonObject::TryParse(text, o)) {
+    if (!json::JsonObject::TryParse(text, o)) {
         state = SettingsFileState::Corrupt;
         return;
     }
@@ -343,21 +337,33 @@ std::wstring SettingsPath() { return DataDirectory() + L"\\settings.json"; }
 std::wstring ReadTextFile(const std::wstring& path)
 {
     std::string bytes;
-    if (!ReadSharedFileBytes(path, bytes))
+    if (!ReadFileBytes(ScopedReadHandle(path), bytes))
         return {};
     return Utf8ToWideText(std::move(bytes));
 }
 
-bool WriteTextFile(const std::wstring& path, const std::wstring& text)
+namespace {
+
+bool StillCurrent(const ScopedReadHandle& file, const SettingsDocument& expected)
+{
+    std::string bytes;
+    return !expected.text.empty() && ReadFileBytes(file, bytes) && Utf8ToWideText(std::move(bytes)) == expected.text;
+}
+
+bool WriteTextFileImpl(const std::wstring& path, const std::wstring& text, const SettingsDocument* expected)
 {
     static std::atomic<uint64_t> seq{0};
-    const std::wstring tmp =
-        path + L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(seq.fetch_add(1, std::memory_order_relaxed)) + L".tmp";
+    const auto prefix = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".";
     int n = WideCharToMultiByte(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0, nullptr, nullptr);
     std::string bytes(size_t(n), '\0');
     WideCharToMultiByte(CP_UTF8, 0, text.data(), int(text.size()), bytes.data(), n, nullptr, nullptr);
     // Win32 rather than a stream: a failure leaves its reason in GetLastError.
-    HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = INVALID_HANDLE_VALUE;
+    std::wstring tmp;
+    do {
+        tmp = prefix + std::to_wstring(seq.fetch_add(1, std::memory_order_relaxed)) + L".tmp";
+        file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    } while (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS);
     if (file == INVALID_HANDLE_VALUE)
         return false;
     DWORD written = 0;
@@ -369,7 +375,17 @@ bool WriteTextFile(const std::wstring& path, const std::wstring& text)
         SetLastError(error != ERROR_SUCCESS ? error : ERROR_WRITE_FAULT);
         return false;
     }
-    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    // 核对时拒绝并发写入，替换前释放目标句柄。首次创建时禁止覆盖后来出现的文件。
+    const bool replace = !expected || expected->state != SettingsFileState::Missing;
+    if (expected && replace) {
+        const ScopedReadHandle original(path, FILE_SHARE_READ);
+        if (!StillCurrent(original, *expected)) {
+            DeleteFileW(tmp.c_str());
+            SetLastError(ERROR_REVISION_MISMATCH);
+            return false;
+        }
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0))) {
         const DWORD moveError = GetLastError();
         DeleteFileW(tmp.c_str());
         SetLastError(moveError);
@@ -377,6 +393,10 @@ bool WriteTextFile(const std::wstring& path, const std::wstring& text)
     }
     return true;
 }
+
+} // namespace
+
+bool WriteTextFile(const std::wstring& path, const std::wstring& text) { return WriteTextFileImpl(path, text, nullptr); }
 
 bool BackupCorruptSettings(const std::wstring& path, int maxBackups)
 {
@@ -409,26 +429,34 @@ bool BackupCorruptSettings(const std::wstring& path, int maxBackups)
     return false;
 }
 
-Settings LoadSettingsFrom(const std::wstring& path, SettingsFileState* stateOut, bool* backupOkOut)
+SettingsDocument ReadSettingsDocument(const std::wstring& path)
 {
-    SettingsFileState state = SettingsFileState::Missing;
-    double fileVersion = 0;
-    Settings s;
-    bool readError = false;
-    InspectSettingsFile(path, state, fileVersion, s, readError);
+    SettingsDocument file;
+    InspectSettingsFile(path, file);
+    return file;
+}
+
+SettingsDocument LoadSettingsDocument(const std::wstring& path, bool* backupOkOut)
+{
+    auto file = ReadSettingsDocument(path);
     bool backupOk = false;
-    if (state == SettingsFileState::FutureVersion) {
-        Log(L"settings: %s uses newer version %.0f (supported %d); reading compatible fields read-only", path.c_str(), fileVersion, Settings::kVersion);
-    } else if (state == SettingsFileState::Corrupt) {
-        backupOk = !readError && BackupCorruptSettings(path, 3);
+    if (file.state == SettingsFileState::FutureVersion) {
+        Log(L"settings: %s uses newer version %.0f (supported %d); reading compatible fields read-only", path.c_str(), file.version, Settings::kVersion);
+    } else if (file.state == SettingsFileState::Corrupt) {
+        backupOk = BackupCorruptSettings(path, 3);
         Log(L"settings: %s is not valid JSON (%s), using defaults", path.c_str(), backupOk ? L"backed up" : L"backup failed");
-        s = Settings{};
     }
-    if (stateOut)
-        *stateOut = state;
     if (backupOkOut)
         *backupOkOut = backupOk;
-    return s;
+    return file;
+}
+
+Settings LoadSettingsFrom(const std::wstring& path, SettingsFileState* stateOut, bool* backupOkOut)
+{
+    auto file = LoadSettingsDocument(path, backupOkOut);
+    if (stateOut)
+        *stateOut = file.state;
+    return std::move(file.settings);
 }
 
 Settings LoadSettings() { return LoadSettingsFrom(SettingsPath()); }
@@ -476,19 +504,20 @@ bool LowIntegrity()
     return kLow;
 }
 
-bool SaveSettingsTo(const std::wstring& path, const Settings& s, std::wstring* error, const std::function<bool(const std::wstring&)>& backupCorrupt,
-                    bool* startupChangedOut)
+bool SaveSettingsDocument(const std::wstring& path, const Settings& s, SettingsDocument& file, std::wstring* error,
+                          const std::function<bool(const std::wstring&)>& backupCorrupt, bool* startupChangedOut)
 {
     if (error)
         error->clear();
     if (startupChangedOut)
         *startupChangedOut = false;
 
-    SettingsFileState state = SettingsFileState::Missing;
-    double fileVersion = 0;
-    Settings existing;
-    bool readError = false;
-    InspectSettingsFile(path, state, fileVersion, existing, readError);
+    auto& [existing, state, fileVersion, text] = file;
+    if (state == SettingsFileState::Unreadable) {
+        if (error)
+            *error = Tr(L"Could not read the settings file. The original file was kept. Please try again.");
+        return false;
+    }
     if (state == SettingsFileState::FutureVersion) {
         Log(L"settings: refused to overwrite %s (version %.0f > %d)", path.c_str(), fileVersion, Settings::kVersion);
         if (error)
@@ -497,7 +526,7 @@ bool SaveSettingsTo(const std::wstring& path, const Settings& s, std::wstring* e
         return false;
     }
     if (state == SettingsFileState::Corrupt) {
-        const bool backedUp = !readError && (backupCorrupt ? backupCorrupt(path) : BackupCorruptSettings(path, 3));
+        const bool backedUp = backupCorrupt ? backupCorrupt(path) : BackupCorruptSettings(path, 3);
         if (!backedUp) {
             Log(L"settings: could not back up corrupt %s before saving; original kept", path.c_str());
             if (error)
@@ -508,7 +537,8 @@ bool SaveSettingsTo(const std::wstring& path, const Settings& s, std::wstring* e
     }
 
     const bool startupChanged = existing.startOnLogin != s.startOnLogin || (s.startOnLogin && existing.startupMode != s.startupMode);
-    if (!WriteTextFile(path, s.ToJson())) {
+    auto next = s.ToJson();
+    if (!WriteTextFileImpl(path, next, &file)) {
         const DWORD code = GetLastError();
         const std::wstring reason = FormatSystemError(code);
         Log(L"settings: could not write %s (%lu)%s", path.c_str(), code, LowIntegrity() ? L", running at low integrity" : L"");
@@ -523,7 +553,18 @@ bool SaveSettingsTo(const std::wstring& path, const Settings& s, std::wstring* e
     }
     if (startupChangedOut)
         *startupChangedOut = startupChanged;
+    text = std::move(next);
+    existing = s;
+    state = SettingsFileState::Valid;
+    fileVersion = Settings::kVersion;
     return true;
+}
+
+bool SaveSettingsTo(const std::wstring& path, const Settings& s, std::wstring* error, const std::function<bool(const std::wstring&)>& backupCorrupt,
+                    bool* startupChangedOut)
+{
+    auto file = ReadSettingsDocument(path);
+    return SaveSettingsDocument(path, s, file, error, backupCorrupt, startupChangedOut);
 }
 
 bool SaveSettings(const Settings& s, std::wstring* error, bool* startupChangedOut) { return SaveSettingsTo(SettingsPath(), s, error, {}, startupChangedOut); }
