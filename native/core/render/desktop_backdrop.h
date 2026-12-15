@@ -43,6 +43,7 @@ public:
     POINT Origin() const { return origin_; }
     // Bumped with every new picture.
     unsigned Version() const { return version_; }
+    bool HasDesktopFrame() const { return session_ && !firstCapture_ && texture_; }
     // Whether a picture after `version` changed anything in `area` (screen px). The capture
     // reports where each frame changed (Windows 11 24H2 and later; else the whole desktop), so a
     // widget's glass is not drawn again for a change elsewhere on the desktop.

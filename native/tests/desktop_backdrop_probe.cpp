@@ -9,9 +9,10 @@ bool ReadPicture(atrium::DesktopBackdrop& backdrop, HANDLE frame, const std::wst
 {
     const auto version = backdrop.Version();
     const auto deadline = GetTickCount64() + 8000;
-    while (backdrop.Version() == version) {
+    const bool desktop = mode == L"desktop";
+    for (;;) {
         backdrop.Update(mode);
-        if (backdrop.Version() != version)
+        if (backdrop.Version() != version && backdrop.HasDesktopFrame() == desktop)
             break;
         if (GetTickCount64() >= deadline || WaitForSingleObject(frame, 100) == WAIT_FAILED)
             return false;
@@ -59,7 +60,7 @@ bool Run()
     if (!GetProcessHandleCount(GetCurrentProcess(), &after))
         return false;
     std::cout << "桌面捕获启动和取消 " << kCycles << " 轮，进程句柄 " << before << " → " << after << '\n';
-    return after < before + 2 * kCycles;
+    return after < before + kCycles;
 }
 
 } // namespace
