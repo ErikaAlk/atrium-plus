@@ -10,6 +10,7 @@
 #include "../motion.h"
 #include "../settings.h"
 #include "glass_renderer.h"
+#include "glass_tone.h"
 
 #include <algorithm>
 #include <cmath>
@@ -415,8 +416,7 @@ bool BarPainter::AnimateSlide(const BarScene& scene, double nowMs)
 
 bool BarPainter::UpdateDotInk(const BarScene& scene, const Readback& backdrop, const Settings& settings, double nowMs)
 {
-    float mix = float(1 - settings.transparency);
-    float tint = (0.2126f * float((settings.tint >> 16) & 255) + 0.7152f * float((settings.tint >> 8) & 255) + 0.0722f * float(settings.tint & 255)) / 255.f;
+    const GlassTone tone = ToneFor(settings, GlassDark());
     const EdgeFrame frame = BarFrameFor(scene);
     bool moving = false;
     for (const auto& item : scene.items) {
@@ -427,7 +427,7 @@ bool BarPainter::UpdateDotInk(const BarScene& scene, const Readback& backdrop, c
             auto dot = RunningDot(scene, item, m);
             D2D1_POINT_2F p = frame.ToArea(D2D1::Point2F(dot.point.x, dot.point.y + std::round(frame_.slideY)));
             float x = p.x + GlassRenderer::kPad, y = p.y + GlassRenderer::kPad;
-            float luma = backdrop.RegionLuma(x - dot.radiusX, y - dot.radiusY, x + dot.radiusX, y + dot.radiusY) * (1 - mix) + tint * mix;
+            float luma = tone.Luma(backdrop.RegionLuma(x - dot.radiusX, y - dot.radiusY, x + dot.radiusX, y + dot.radiusY));
             if (!m.darkDot && luma > 0.50f)
                 m.darkDot = true;
             else if (m.darkDot && luma < 0.42f)

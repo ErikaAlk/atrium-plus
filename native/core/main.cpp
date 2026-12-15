@@ -6,6 +6,7 @@
 #include "bar.h"
 #include "bar_edge.h"
 #include "render/capture.h"
+#include "render/glass_tone.h"
 #include "clock.h"
 #include "core_instance.h"
 #include "desktop_helpers.h"
@@ -559,6 +560,16 @@ void ApplyDesktopAndSystemSettings(const Settings& s, const std::vector<TaskItem
         if ((s.bar && (s.hideTaskbar || s.hideBanners)) || s.trayHost)
             EnsureGuard(g_app.guard);
     }
+}
+
+// The glass follows the Windows appearance of the taskbar and Start
+// (SystemUsesLightTheme), as macOS draws its Dock for the system appearance.
+void SyncGlassAppearance()
+{
+    DWORD light = 1, size = sizeof(light);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme",
+                 RRF_RT_REG_DWORD, nullptr, &light, &size);
+    SetGlassDark(light == 0);
 }
 
 // Applies settings to the bar and the task model.
@@ -1143,6 +1154,12 @@ LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_DISPLAYCHANGE:
     case WM_DPICHANGED: HandleDisplayChange(h); return 0;
     case WM_SETTINGCHANGE:
+        if (l && !wcscmp(reinterpret_cast<const wchar_t*>(l), L"ImmersiveColorSet")) {
+            const bool dark = GlassDark();
+            SyncGlassAppearance();
+            if (GlassDark() != dark)
+                ApplySettings(g_app.displaySettings);
+        }
         if (w == SPI_SETWORKAREA && g_app.displaysReady) {
             SyncDisplayBars(g_app.displaySettings, true, true);
             UpdateDesktopMonitor(false);
@@ -1421,6 +1438,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 
     auto& settings = initial->settings;
     SetLanguage(settings.language);
+    SyncGlassAppearance();
     std::thread startupThread = StartLogonUpdate(settings);
     if (!settings.pins) {
         settings.pins = TaskModel::ImportWindowsPins();

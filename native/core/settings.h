@@ -18,19 +18,21 @@ namespace atrium {
 inline constexpr const wchar_t* kControlModules[] = {L"stage", L"energysaver", L"darkmode", L"hotspot"};
 
 struct Settings {
-    static constexpr int kVersion = 2; // 2: Windows notifications on by default (v1 files are migrated)
+    // 2: Windows notifications on by default (v1 files are migrated).
+    // 3: the Liquid preset measured on the macOS 27 Dock (older files on that preset take it).
+    static constexpr int kVersion = 3;
 
-    // Material (presets change only these). Liquid follows macOS Liquid Glass:
-    // nearly clear centre, strong lensing over a wide rim, visible dispersion.
+    // Material (presets change only these). Liquid is the macOS 27 Dock's glass as
+    // measured: a quarter grey, a light blur, an 11 DIP lens rim, no dispersion.
     std::wstring preset = L"liquid"; // liquid | frosted | custom (informational)
-    double transparency = 0.95;      // 0 = fully tinted, 1 = clear glass
-    double blur = 0.50;              // 0 = sharp backdrop, 1 = fully frosted
-    double refraction = 30;          // max sample displacement at the rim
-    double edge = 24;                // width of the refracting rim
-    double dispersion = 0.30;        // relative channel spread of the refraction
-    double highlight = 0.80;
+    double transparency = 0.75;      // 0 = fully tinted, 1 = clear glass
+    double blur = 0.22;              // 0 = sharp backdrop, 1 = fully frosted (BlurSigmaDip)
+    double refraction = 20;          // max sample displacement at the rim
+    double edge = 11;                // width of the refracting rim
+    double dispersion = 0;           // relative channel spread of the refraction
+    double highlight = 1.0;
     double shadow = 0.30;
-    uint32_t tint = 0xFFFFFF;        // 0xRRGGBB
+    uint32_t tint = 0x979797;        // 0xRRGGBB
 
     // Layout and content.
     double cornerRadius = 30;        // clamped to half the bar height when drawn
@@ -167,6 +169,9 @@ std::wstring DataDirectory();
 std::wstring DataDirectoryArgs();
 void WriteDebugMessage(const wchar_t* message);
 // %LOCALAPPDATA%\Atrium\settings.json
+// The Gaussian blur of the glass, in DIP, for the blur setting.
+inline double BlurSigmaDip(double blur) { return 32 * blur * blur; }
+
 std::wstring SettingsPath();
 // UTF-8 text files (a BOM is skipped); the write replaces the file at once.
 std::wstring ReadTextFile(const std::wstring& path);

@@ -33,6 +33,24 @@ void ReadStringArrayJson(const json::JsonObject& o, const wchar_t* key, std::vec
     }
 }
 
+// The material of a preset: Liquid is the default, Frosted the macOS 27 menus' glass
+// as measured (BarSettings.Liquid() / Frosted() in the settings app).
+Settings PresetMaterial(const std::wstring& preset)
+{
+    Settings m;
+    if (preset == L"frosted") {
+        m.transparency = 0.46;
+        m.blur = 0.28;
+        m.refraction = 6;
+        m.edge = 10;
+        m.dispersion = 0;
+        m.highlight = 0.45;
+        m.shadow = 0.30;
+        m.tint = 0xFDFDFD;
+    }
+    return m;
+}
+
 void ReadBarSettingsJson(const json::JsonObject& o, Settings& s)
 {
     auto num = [&](const wchar_t* k, double& v) {
@@ -41,18 +59,34 @@ void ReadBarSettingsJson(const json::JsonObject& o, Settings& s)
     };
     if (o.HasKey(L"preset") && o.GetNamedValue(L"preset").ValueType() == json::JsonValueType::String)
         s.preset = std::wstring(o.GetNamedString(L"preset"));
-    num(L"transparency", s.transparency);
+    // Files before version 3 on the Liquid or Frosted preset hold its old material:
+    // they take the current one (input without a version, a partial update, is kept).
+    const bool oldPreset = (s.preset == L"liquid" || s.preset == L"frosted") && o.HasKey(L"version") &&
+        o.GetNamedValue(L"version").ValueType() == json::JsonValueType::Number && o.GetNamedNumber(L"version") < 3;
+    if (oldPreset) {
+        const Settings preset = PresetMaterial(s.preset);
+        s.transparency = preset.transparency;
+        s.blur = preset.blur;
+        s.refraction = preset.refraction;
+        s.edge = preset.edge;
+        s.dispersion = preset.dispersion;
+        s.highlight = preset.highlight;
+        s.shadow = preset.shadow;
+        s.tint = preset.tint;
+    } else {
+        num(L"transparency", s.transparency);
+        num(L"blur", s.blur);
+        num(L"refraction", s.refraction);
+        num(L"edge", s.edge);
+        num(L"dispersion", s.dispersion);
+        num(L"highlight", s.highlight);
+        num(L"shadow", s.shadow);
+    }
     num(L"cornerRadius", s.cornerRadius);
-    num(L"blur", s.blur);
-    num(L"refraction", s.refraction);
-    num(L"edge", s.edge);
-    num(L"dispersion", s.dispersion);
-    num(L"highlight", s.highlight);
-    num(L"shadow", s.shadow);
     num(L"width", s.width);
     num(L"height", s.height);
     num(L"margin", s.margin);
-    if (o.HasKey(L"tint") && o.GetNamedValue(L"tint").ValueType() == json::JsonValueType::String) {
+    if (!oldPreset && o.HasKey(L"tint") && o.GetNamedValue(L"tint").ValueType() == json::JsonValueType::String) {
         std::wstring t(o.GetNamedString(L"tint"));
         auto hex = [](wchar_t c) { return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F'); };
         if (t.size() == 7 && t[0] == L'#' && std::all_of(t.begin() + 1, t.end(), hex))

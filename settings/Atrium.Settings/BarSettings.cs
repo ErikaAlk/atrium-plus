@@ -19,18 +19,18 @@ internal sealed record PinnedApp(string Name, string Path, string Args, string A
 // Mirrors native/core/settings.h (same keys, ranges and presets). Lengths in DIP.
 internal sealed class BarSettings
 {
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 3;
 
     public string Preset { get; set; } = "liquid";
-    public double Transparency { get; set; } = 0.95;
+    public double Transparency { get; set; } = 0.75;
     public double CornerRadius { get; set; } = 30;
-    public double Blur { get; set; } = 0.50;
-    public double Refraction { get; set; } = 30;
-    public double Edge { get; set; } = 24;
-    public double Dispersion { get; set; } = 0.30;
-    public double Highlight { get; set; } = 0.80;
+    public double Blur { get; set; } = 0.22;
+    public double Refraction { get; set; } = 20;
+    public double Edge { get; set; } = 11;
+    public double Dispersion { get; set; }
+    public double Highlight { get; set; } = 1.0;
     public double Shadow { get; set; } = 0.30;
-    public uint Tint { get; set; } = 0xFFFFFF;
+    public uint Tint { get; set; } = 0x979797;
     public double Width { get; set; } = 1200;
     public double Height { get; set; } = 60;
     public double Margin { get; set; } = 10;
@@ -141,19 +141,22 @@ internal sealed class BarSettings
     // Null = the key was absent (never saved); the core then imports the Windows pins.
     public List<PinnedApp>? Pins { get; set; }
 
+    // The Gaussian blur of the glass, in DIP, for the blur setting (BlurSigmaDip in settings.h).
+    public static double BlurSigmaDip(double blur) => 32 * blur * blur;
+
     public static BarSettings Liquid() => new();
 
     public static BarSettings Frosted() => new()
     {
         Preset = "frosted",
-        Transparency = 0.80,
-        Blur = 1.0,
+        Transparency = 0.46,
+        Blur = 0.28,
         Refraction = 6,
         Edge = 10,
-        Dispersion = 0.04,
+        Dispersion = 0,
         Highlight = 0.45,
         Shadow = 0.30,
-        Tint = 0xF5F5FA,
+        Tint = 0xFDFDFD,
     };
 
     // Copies the material of `preset`, keeping layout and content options.
@@ -342,6 +345,12 @@ internal sealed class BarSettings
             uint.TryParse(ts.AsSpan(1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint tint))
         {
             s.Tint = tint & 0xFFFFFFu;
+        }
+        // Files before version 3 on the Liquid or Frosted preset hold its old material: they
+        // take the current one (input without a version, a partial update, is kept).
+        if (s.Preset is "liquid" or "frosted" && o?["version"] is JsonValue version && version.TryGetValue(out double number) && number < 3)
+        {
+            s.ApplyMaterial(s.Preset == "liquid" ? Liquid() : Frosted());
         }
 
         bool Flag(string k, bool d) => o?[k] is JsonValue v && v.TryGetValue(out bool b) ? b : d;

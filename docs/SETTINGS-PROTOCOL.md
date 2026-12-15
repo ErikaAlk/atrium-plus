@@ -8,16 +8,16 @@
 
 | 键 | 类型 | 范围 | 默认（液态，参照 macOS Liquid Glass） | 说明 |
 | --- | --- | --- | --- | --- |
-| `version` | number | 1–2 | 2 | 架构版本。2（v0.6）：读取版本 1 的文件时忽略其中的 `notifyListener`（版本 1 保存的是旧默认值“关”），即迁移为开启；没有 `version` 的输入（管道的部分更新）不迁移 |
+| `version` | number | 1–3 | 3 | 架构版本。2（v0.6）：读取版本 1 的文件时忽略其中的 `notifyListener`（版本 1 保存的是旧默认值“关”），即迁移为开启。3：版本 3 之前的文件若 `preset` 为 `liquid` 或 `frosted`，忽略其中的材质键，改用该预设当前的材质（布局与内容键照常读取）；`custom` 保留原值。没有 `version` 的输入（管道的部分更新）不迁移 |
 | `preset` | string | `liquid` / `frosted` / `custom` | `liquid` | 仅用于界面显示 |
-| `transparency` | number | 0–1 | 0.95 | 1 = 完全不染色；着色混合 = 1 − transparency |
-| `blur` | number | 0–1 | 0.50 | 模糊强度：主要决定 mip 级别（1 + 4.5 × blur），低值时与清晰采样混合 |
-| `refraction` | number | 0–60 DIP | 30 | 边缘最大采样偏移 |
-| `edge` | number | 1–80 DIP | 24 | 发生折射的边缘宽度 |
-| `dispersion` | number | 0–0.5 | 0.30 | 通道分离比例 |
-| `highlight` | number | 0–1 | 0.80 | 边缘高光与玻璃下内容的鲜艳度 |
+| `transparency` | number | 0–1 | 0.75 | 1 = 完全不染色；着色混合 = 1 − transparency，深色模式下为 0.457 ×（1 − transparency），见 DESIGN.md 5.1 |
+| `blur` | number | 0–1 | 0.22 | 模糊强度：高斯模糊的标准差为 32 × blur² DIP；着色器按它选取 mip 级别，标准差不足约 0.6 像素时与清晰采样混合 |
+| `refraction` | number | 0–60 DIP | 20 | 边缘最大采样偏移 |
+| `edge` | number | 1–80 DIP | 11 | 发生折射的边缘宽度 |
+| `dispersion` | number | 0–0.5 | 0 | 通道分离比例 |
+| `highlight` | number | 0–1 | 1.0 | 边缘高光：外缘 1 DIP 的亮线与边缘内的柔光 |
 | `shadow` | number | 0–1 | 0.30 | 投影浓度 |
-| `tint` | string | `#RRGGBB` | `#FFFFFF` | 染色 |
+| `tint` | string | `#RRGGBB` | `#979797` | 染色 |
 | `cornerRadius` | number | 0–200 DIP | 30 | 绘制时不超过高度的一半 |
 | `width` | number | 200–4000 DIP | 1200 | 最大宽度，不超过工作区；`autoWidth` 关闭时为固定宽度 |
 | `height` | number | 32–160 DIP | 60 | |
@@ -104,6 +104,7 @@
 | `imeBubble` | bool | | true | 输入法泡泡：`imeStatus` 开启时，任务栏收起期间切换输入语言，屏幕底部升起一个液态玻璃泡泡显示新状态后破裂；连续切换合并为一个；全屏窗口在前时不弹；关闭时已在屏幕上的泡泡立即收起 |
 | `imeStatus` | bool | | true | 任务栏在托盘与状态之间显示前台窗口的输入：中/あ/가（拉丁输入为 a/A，A 表示 CapsLock）。点击时，开着的输入法在中文和英文之间切换，否则切到下一种输入语言。探测由事件驱动（前台切换、输入法窗口的显示/隐藏、Shift/CapsLock/Win+Space/Ctrl+Space 按键），只在事件后读取一次，不轮询 |
 | `hideTaskbar` | bool | | true | Atrium 运行时隐藏系统任务栏（并设为自动隐藏）；新安装默认开启，没有这一项的旧设置文件按关闭读取，关闭或退出时恢复（D37）。隐藏期间另有一个看护进程（`Atrium.exe --guard <pid>`）：Atrium 无论怎样结束（崩溃、被结束进程），它都立刻还原任务栏、自动隐藏设置和请勿打扰；Atrium 约 15 秒无响应时先显示任务栏 |
+| `finder` | bool | | false | 访达：Atrium 自带的访达（`AtriumFinder.exe`）开启；文件夹的默认打开方式设为访达时，Win + E 也打开访达；访达工具栏使用同一种玻璃，关闭此项时已打开的访达窗口随之关闭 |
 | `windowPeek` | bool | | true | 速览窗口：指针停在任务栏窗口预览的某张画面上片刻，该窗口在原位置显示，同一显示器上的其他窗口被淡化；任务栏和预览留在上面，指针离开或点击后结束；最小化的窗口不速览 |
 | `genieMinimize` | bool | | false | 最小化的神奇效果：窗口最小化时像 macOS 一样“倒进”它在任务栏上的图标（两侧向图标弯曲、画面滑入）；开启时最前面的窗口不播放系统自己的最小化动画，恢复窗口仍是系统动画；台前调度接管的窗口不受影响 |
 | `hideBanners` | bool | | false | 打开“请勿打扰”（仅闹钟）去掉系统横幅，通知仍显示为 Atrium 卡片；Windows 已是“仅优先”等更宽松的勿扰模式时也改为“仅闹钟”；自动播放（AutoPlay）的 U 盘通知能穿透勿扰，另关掉它自己的横幅开关（通知仍在通知中心并成为 Atrium 卡片）；而“弹出成功”（可安全移除硬件）的系统提示在勿扰下被整体拦截（连通知中心都不进），Atrium 监听卷设备事件自己弹出拔出卡片（能确认弹出时与直接拔出的文案不同，不受本设置影响，`bar` 开着就有）。设备扫描与卷标读取在后台进行，也识别报告为固定介质的 USB 移动硬盘；失败的扫描不视作所有设备已拔出。关闭或退出时恢复原来的模式和开关（D37） |

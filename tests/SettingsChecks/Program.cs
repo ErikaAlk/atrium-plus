@@ -321,6 +321,10 @@ var cases = new List<(string Label, JsonObject? BaseObj, BarSettings BaseSetting
     ("empty:default", null, new(), new(), null), ("empty:alt", altBase, altBaseSettings, new(), null),
     ("v1:migration", null, new(), JsonNode.Parse("""{"version":1,"notifyListener":false}""")!.AsObject(), null),
     ("v2:no-migration", null, new(), JsonNode.Parse("""{"version":2,"notifyListener":false}""")!.AsObject(), null),
+    ("v2:liquid-migration", null, new(), JsonNode.Parse("""{"version":2,"preset":"liquid","transparency":0.95,"blur":0.5,"tint":"#FFFFFF","cornerRadius":23}""")!.AsObject(), null),
+    ("v2:frosted-migration", null, new(), JsonNode.Parse("""{"version":2,"preset":"frosted","transparency":0.8,"blur":1,"tint":"#F5F5FA"}""")!.AsObject(), null),
+    ("v2:custom-kept", null, new(), JsonNode.Parse("""{"version":2,"preset":"custom","transparency":0.8,"blur":1,"tint":"#F5F5FA"}""")!.AsObject(), null),
+    ("v3:liquid-kept", null, new(), JsonNode.Parse("""{"version":3,"preset":"liquid","transparency":0.95,"tint":"#FFFFFF"}""")!.AsObject(), null),
     ("malformed:json", null, new(), null, "{broken"),
 };
 foreach (var (k, node) in schemaKeys)
@@ -479,6 +483,27 @@ for (int i = 0; i < cases.Count; i++)
     if (label == "pins:65") Require(cs["pins"]!.AsArray().Count == 64, "Pins must cap at 64.");
     if (label == "v1:migration") Require(cs["notifyListener"]!.GetValue<bool>(), "v1 migration must keep notifyListener=true.");
     if (label == "v2:no-migration") Require(!cs["notifyListener"]!.GetValue<bool>(), "v2 must apply notifyListener=false.");
+    if (label == "v2:liquid-migration")
+    {
+        Require(cs["transparency"]!.GetValue<double>() == 0.75 && cs["blur"]!.GetValue<double>() == 0.22 &&
+                cs["tint"]!.GetValue<string>() == "#979797" && cs["cornerRadius"]!.GetValue<double>() == 23,
+            "v2 files on the Liquid preset must take the current Liquid material and keep the layout.");
+    }
+    if (label == "v2:frosted-migration")
+    {
+        Require(cs["transparency"]!.GetValue<double>() == 0.46 && cs["blur"]!.GetValue<double>() == 0.28 && cs["tint"]!.GetValue<string>() == "#FDFDFD",
+            "v2 files on the Frosted preset must take the current Frosted material.");
+    }
+    if (label == "v2:custom-kept")
+    {
+        Require(cs["transparency"]!.GetValue<double>() == 0.8 && cs["tint"]!.GetValue<string>() == "#F5F5FA",
+            "v2 files with a custom material must keep it.");
+    }
+    if (label == "v3:liquid-kept")
+    {
+        Require(cs["transparency"]!.GetValue<double>() == 0.95 && cs["tint"]!.GetValue<string>() == "#FFFFFF",
+            "v3 files must keep their material.");
+    }
 }
 
 string xamlCs = File.ReadAllText(Path.Combine(repoRoot!, "settings", "Atrium.Settings", "MainWindow.xaml.cs"));

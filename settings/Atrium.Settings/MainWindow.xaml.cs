@@ -1022,13 +1022,19 @@ public sealed partial class MainWindow : Window, IDisposable
         if (!_settingsLoaded) return;
         _session.MarkEdited();
         UpdateButtons();
+        RefreshMaterialPreviews();
+        SchedulePreview();
+    }
+
+    // Every picture of the glass, drawn again.
+    private void RefreshMaterialPreviews()
+    {
         UpdateHero();
         UpdateCustomSwatch();
         if (_page == 3) ShowNotifyPreview(false);
         if (_page == 5) StageRenderGlass(StageCanvas.Width, StageCanvas.Height); // the material changed
         if (_mains.Length > _page && _mains[_page] == MainFinder) ShowFinderPreview();
         if (IsModulePage(_page)) ShowModulePreview(_page);
-        SchedulePreview();
     }
 
     // Title-bar actions appear while there is something to save, and briefly after a save.

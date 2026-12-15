@@ -13,7 +13,11 @@ public sealed partial class MainWindow
 
     private void InitTheme()
     {
-        _colorsChanged = (_, _) => DispatcherQueue.TryEnqueue(FollowSystemTheme);
+        _colorsChanged = (_, _) => DispatcherQueue.TryEnqueue(() =>
+        {
+            FollowGlassAppearance();
+            FollowSystemTheme();
+        });
         _colors.ColorValuesChanged += _colorsChanged;
         FollowSystemTheme();
     }
@@ -23,6 +27,17 @@ public sealed partial class MainWindow
         if (_colorsChanged == null) return;
         _colors.ColorValuesChanged -= _colorsChanged;
         _colorsChanged = null;
+    }
+
+    // The previews' glass follows the taskbar's appearance, as the desktop's does.
+    private void FollowGlassAppearance()
+    {
+        bool dark = GlassTone.ReadSystemDark();
+        if (_updatesClosed || dark == GlassTone.SystemDark) return;
+        GlassTone.SystemDark = dark;
+        InvalidateGlassPreviews();
+        _fixedSwatchWorker?.Post(new SwatchPhoto(Photo.Generation, Photo.Capture()));
+        RefreshMaterialPreviews();
     }
 
     private void FollowSystemTheme()
