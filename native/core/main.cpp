@@ -108,6 +108,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 
     Settings settings = LoadSettings();
     SetLanguage(settings.language);
+    SyncGlassAppearance();
     std::thread startupThread = StartLogonUpdate(settings);
     if (!settings.pins) {
         settings.pins = TaskModel::ImportWindowsPins();

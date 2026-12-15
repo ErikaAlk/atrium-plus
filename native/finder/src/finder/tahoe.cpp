@@ -8,6 +8,7 @@
 // conteúdo D2D usa. Nada é gravado no sistema: tudo são atributos da própria janela.
 #include "finder.h"
 #include "../../material.h"
+#include "render/glass_tone.h"
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <wincodec.h>
@@ -129,8 +130,8 @@ void Dwm(HWND h, bool tahoe) {
     DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &pol, sizeof(pol));
 }
 
-// fundo da janela desfocado (16) e com a cor reforçada (1,65), como no Shell; sem o efeito, o fundo puro
-wuc::CompositionBrush Frost(float sigma) {
+// 窗口和工具栏共用饱和度和各通道的伽马曲线。
+wuc::CompositionBrush Frost(float sigma, const atrium::GlassTone& tone) {
     using winrt::Windows::Foundation::PropertyValue;
     try {
         auto blur = winrt::make_self<Fx>(L"fosco", CLSID_D2D1GaussianBlur, wuc::CompositionEffectSourceParameter(L"fundo"));
@@ -138,8 +139,22 @@ wuc::CompositionBrush Frost(float sigma) {
                         { D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED) },
                         { D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, PropertyValue::CreateUInt32(D2D1_BORDER_MODE_HARD) } };
         auto sat = winrt::make_self<Fx>(L"vibra", CLSID_D2D1Saturation, blur.as<IGraphicsEffectSource>());
-        sat->props = { { D2D1_SATURATION_PROP_SATURATION, PropertyValue::CreateSingle(1.f) } };
-        auto b = g_comp.CreateEffectFactory(sat.as<IGraphicsEffect>()).CreateBrush();
+        sat->props = { { D2D1_SATURATION_PROP_SATURATION, PropertyValue::CreateSingle(tone.vibrancy) } };
+        auto tom = winrt::make_self<Fx>(L"tom", CLSID_D2D1GammaTransfer, sat.as<IGraphicsEffectSource>());
+        for (int c = 0; c < 3; ++c) {
+            const auto t = tone.GammaTransfer(c);
+            const UINT base = UINT(c) * 4;
+            tom->props.push_back({ base, PropertyValue::CreateSingle(t.amplitude) });
+            tom->props.push_back({ base + 1, PropertyValue::CreateSingle(t.exponent) });
+            tom->props.push_back({ base + 2, PropertyValue::CreateSingle(t.offset) });
+            tom->props.push_back({ base + 3, PropertyValue::CreateBoolean(false) });
+        }
+        tom->props.push_back({ D2D1_GAMMATRANSFER_PROP_ALPHA_AMPLITUDE, PropertyValue::CreateSingle(1.f) });
+        tom->props.push_back({ D2D1_GAMMATRANSFER_PROP_ALPHA_EXPONENT, PropertyValue::CreateSingle(1.f) });
+        tom->props.push_back({ D2D1_GAMMATRANSFER_PROP_ALPHA_OFFSET, PropertyValue::CreateSingle(0.f) });
+        tom->props.push_back({ D2D1_GAMMATRANSFER_PROP_ALPHA_DISABLE, PropertyValue::CreateBoolean(true) });
+        tom->props.push_back({ D2D1_GAMMATRANSFER_PROP_CLAMP_OUTPUT, PropertyValue::CreateBoolean(true) });
+        auto b = g_comp.CreateEffectFactory(tom.as<IGraphicsEffect>()).CreateBrush();
         b.SetSourceParameter(L"fundo", g_comp.CreateHostBackdropBrush());
         return b;
     } catch (winrt::hresult_error const& e) {
@@ -264,7 +279,7 @@ void tahoe::Frame(HWND h, bool on) {
         auto blur = g_comp.CreateSpriteVisual();
         blur.RelativeSizeAdjustment({ 1, 1 });
         w.frost = blur;
-        blur.Brush(Frost(12.f));
+        blur.Brush(Frost(12.f, atrium::GlassTone{}));
         auto tint = g_comp.CreateSpriteVisual();
         tint.RelativeSizeAdjustment({ 1, 1 });
         w.tint = g_comp.CreateColorBrush();
@@ -291,10 +306,10 @@ void tahoe::Frame(HWND h, bool on) {
 }
 
 static bool g_darkTheme = false;
-void tahoe::Background(HWND h, float blur, float transparency, unsigned tint) {
+void tahoe::Background(HWND h, float sigmaDip, const atrium::GlassTone& tone) {
     auto& w = g_wins.at(h);
-    w.frost.Brush(Frost(blur * 32.f * GetDpiForWindow(h) / 96.f));
-    w.tint.Color(Col(D2D1::ColorF(tint, 1.f - transparency)));
+    w.frost.Brush(Frost(sigmaDip * GetDpiForWindow(h) / 96.f, tone));
+    w.tint.Color(Col(D2D1::ColorF(0, 0.f)));
 }
 void tahoe::ToolbarSurface(HWND h, IUnknown* swapChain, float width, float height) {
     auto& visual = g_wins.at(h).controls;

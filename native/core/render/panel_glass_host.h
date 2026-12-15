@@ -6,6 +6,7 @@
 #include "desktop_backdrop.h"
 #include "glass_panel.h"
 #include "glass_renderer.h"
+#include "glass_tone.h"
 #include "gpu.h"
 
 #include <windows.h>

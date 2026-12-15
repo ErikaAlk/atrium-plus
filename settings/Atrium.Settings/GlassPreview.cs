@@ -77,10 +77,41 @@ internal sealed class Backdrop
     }
 }
 
+// 桌面玻璃色调与 native/core/render/glass_tone.h 保持一致。
+internal readonly record struct GlassTone(float Vibrancy, float Mix, Vector3 Tint, float Shade, float RimScreen)
+{
+    public static bool SystemDark { get; set; } = ReadSystemDark();
+
+    public static bool ReadSystemDark() =>
+        Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "SystemUsesLightTheme", 1) is int light && light == 0;
+
+    public static GlassTone For(BarSettings s, bool dark)
+    {
+        float mix = (float)(1.0 - s.Transparency);
+        var tint = new Vector3(((s.Tint >> 16) & 0xFF) / 255f, ((s.Tint >> 8) & 0xFF) / 255f, (s.Tint & 0xFF) / 255f);
+        return dark ? new GlassTone(1.7f, 0.457f * mix, 0.75f * tint, 0.277f, 1)
+                    : new GlassTone(1.65f, mix, tint, 0, 0);
+    }
+
+    public float Channel(int c, float x)
+    {
+        float u = x * (1 - Mix) + Tint[c] * Mix;
+        return u - Shade * u * u;
+    }
+
+    public (float Amplitude, float Exponent, float Offset) GammaTransfer(int c)
+    {
+        float offset = Channel(c, 0), amplitude = Channel(c, 1) - offset, half = Channel(c, 0.5f) - offset;
+        return (amplitude, amplitude > 1e-4f && half > 1e-4f ? MathF.Log2(amplitude / half) : 1f, offset);
+    }
+}
+
 // GlassParams of glass.hlsl, in pixels of the target bitmap.
 internal readonly record struct GlassSpec(
     float Radius, float Edge, float Refract, float Dispersion, float BlurLod, float BlurMix,
-    float TintMix, Vector3 Tint, float Highlight, float Shadow, float Inset, float Rim = 1,
+    float TintMix, Vector3 Tint, float Highlight, float Shadow, float Inset, float Dip, float Vibrancy,
+    float Shade, float RimScreen, float Rim = 1,
     float WaveX = 0, float WaveWidth = 0, float WaveHeight = 0, bool FlatFace = false)
 {
     public const double InsetDip = 14; // kInsetDip in bar.cpp: room for the drop shadow
@@ -89,19 +120,24 @@ internal readonly record struct GlassSpec(
     // Mirror of ParamsFor() in bar.cpp. `scale` = target pixels per real DIP of the bar.
     public static GlassSpec For(BarSettings s, double scale)
     {
-        float tr = ((s.Tint >> 16) & 0xFF) / 255f, tg = ((s.Tint >> 8) & 0xFF) / 255f, tb = (s.Tint & 0xFF) / 255f;
+        var tone = GlassTone.For(s, GlassTone.SystemDark);
+        double sigma = BarSettings.BlurSigmaDip(s.Blur) * scale;
         return new GlassSpec(
             Radius: (float)(s.CornerRadius * scale),
             Edge: (float)(s.Edge * scale),
             Refract: (float)(s.Refraction * scale),
             Dispersion: (float)s.Dispersion,
-            BlurLod: Math.Max(0f, (float)(1.0 + 4.5 * s.Blur + Math.Log2(scale))),
-            BlurMix: (float)Math.Min(1.0, s.Blur * 4.0),
-            TintMix: (float)(1.0 - s.Transparency),
-            Tint: new Vector3(tr, tg, tb),
+            BlurLod: (float)Math.Max(0.0, 0.5 * Math.Log2((12 * sigma * sigma + 1) / 5)),
+            BlurMix: (float)Math.Min(1.0, sigma / 0.6),
+            TintMix: tone.Mix,
+            Tint: tone.Tint,
             Highlight: (float)s.Highlight,
             Shadow: (float)s.Shadow,
-            Inset: (float)Math.Round(InsetDip * scale));
+            Inset: (float)Math.Round(InsetDip * scale),
+            Dip: (float)scale,
+            Vibrancy: tone.Vibrancy,
+            Shade: tone.Shade,
+            RimScreen: tone.RimScreen);
     }
 }
 
@@ -130,7 +166,6 @@ internal static class GlassRenderer
         }
         return result;
     }
-    private static readonly Vector2 Light = new(-0.6f, -0.8f);
 
     public static float[] DrawTiles(Backdrop bg, byte[] pixels, BarSettings material, double scale, double rs,
                                     IReadOnlyList<GlassTile> tiles, GlassTile? bar)
@@ -186,9 +221,7 @@ internal static class GlassRenderer
         float shadowK = 1f / MathF.Max(inset * 0.35f, 1f);
         float edge = MathF.Max(p.Edge, 1f);
         float lod = Math.Clamp(p.BlurLod, 0, bg.Mips.Length - 1);
-        float sheenT = Sat(1 - (py - inset - p.RiseInset) / MathF.Max(2 * by, 1f));
         float faceLight = p.FlatFace ? 0 : 1;
-        float sheen = p.Highlight * 0.045f * sheenT * sheenT * faceLight;
         int xs = Math.Max(0, -winX), xe = Math.Min(winW, bg.Width - winX);
         int rowBase = (dstY + ly) * stride + dstX;
         bool needSharp = p.BlurMix < 1f, needSoft = p.BlurMix > 0f;
@@ -248,8 +281,7 @@ internal static class GlassRenderer
 
             float depth = MathF.Max(-d, 0);
             float t = Sat(1 - depth / edge);
-            float profile = 1 - MathF.Sqrt(Sat(1 - t * t)); // circular lens cross-section
-            float ox = -nx * p.Refract * profile, oy = -ny * p.Refract * profile;
+            float ox = -nx * p.Refract * t * t, oy = -ny * p.Refract * t * t;
 
             float ix = px + winX, iy = py + winY; // position in the backdrop
             Vector3 sharp = default, soft = default;
@@ -280,21 +312,23 @@ internal static class GlassRenderer
 
             // Vibrancy, then tint.
             float luma = Vector3.Dot(col, new Vector3(0.2126f, 0.7152f, 0.0722f));
-            col = (new Vector3(luma) + (col - new Vector3(luma)) * (1f + 0.22f * p.Highlight)) * (1f + 0.04f * p.Highlight);
+            col = Vector3.Clamp(new Vector3(luma) + (col - new Vector3(luma)) * p.Vibrancy, Vector3.Zero, Vector3.One);
             col += (p.Tint - col) * p.TintMix;
+            col -= p.Shade * col * col;
 
-            // Light: crisp rim line, soft glow inside it, faint sheen from the top.
-            float lit = Sat(nx * Light.X + ny * Light.Y);
-            float back = Sat(-(nx * Light.X + ny * Light.Y));
-            float rimLine = 1 - Smoothstep(0f, 1.6f, depth);
-            float glow = Sat(1 - depth / (edge * 1.6f));
-            float specular = p.Rim * rimLine * (0.22f + 0.78f * lit + 0.35f * back) + glow * glow * lit * 0.16f * faceLight;
-            col += (Vector3.One - Vector3.Clamp(col, Vector3.Zero, Vector3.One)) * (p.Highlight * specular * (0.32f + 0.68f * Sat(luma)));
-            col += new Vector3(sheen);
-
-            // Depth: a light shade where the lens bends the most.
-            float band = Smoothstep(0f, edge * 0.5f, depth) * (1 - Smoothstep(edge * 0.5f, edge * 1.3f, depth));
-            col *= 1 - 0.05f * band * (1 - lit) * faceLight;
+            float rimLine = 0.30f * Sat(1 - depth / MathF.Max(p.Dip, 1e-3f));
+            float t2 = t * t;
+            float light = p.Highlight * (p.Rim * rimLine + 0.082f * t2 * t2 * faceLight);
+            if (p.RimScreen > 0)
+            {
+                var room = Vector3.Clamp(Vector3.One - col, Vector3.Zero, Vector3.One);
+                var screen = 1.3f * new Vector3(MathF.Pow(room.X, 1.5f), MathF.Pow(room.Y, 1.5f), MathF.Pow(room.Z, 1.5f));
+                col += light * (Vector3.One + (screen - Vector3.One) * p.RimScreen);
+            }
+            else
+            {
+                col += new Vector3(light);
+            }
 
             col = Vector3.Clamp(col, Vector3.Zero, Vector3.One);
             float a = cov + (1 - cov) * shadowA;
@@ -363,13 +397,6 @@ internal static class GlassRenderer
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float Sat(float v) => v < 0 ? 0 : v > 1 ? 1 : v;
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float Smoothstep(float a, float b, float x)
-    {
-        float t = Sat((x - a) / (b - a));
-        return t * t * (3 - 2 * t);
-    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static byte To8(float v) => (byte)(Sat(v) * 255f + 0.5f);

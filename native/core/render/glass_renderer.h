@@ -25,7 +25,7 @@ struct GlassParams {
     float roiSizeX, roiSizeY, radius, edge;
     float refract, dispersion, blurLod, tintMix;
     float tintR, tintG, tintB, tintA;
-    float highlight, shadow, lightX, lightY;
+    float highlight, shadow, dip, vibrancy;
     float inset, blurMix, fade, rotate; // fade: 0 = as is, 1 = gone; rotate: radians, clockwise about the shape's centre
     // The shape in window px; all zero: the window minus `inset` on every side.
     float shapeL, shapeT, shapeR, shapeB;
@@ -38,7 +38,7 @@ struct GlassParams {
     float tailX, tailHalfWidth, tailHeight, tailInset; // optional Dock label pointer
     float waveX, waveWidth, waveHeight, wavePad; // optional upward Dock hover wave
     D2D1_MATRIX_3X2_F fromArea{1, 0, 0, 1, 0, 0}; // window px to layout px (EdgeFrame::FromAreaMatrix)
-    float fromAreaPad[2]{};
+    float shade, rimScreen;
 };
 static_assert(sizeof(GlassParams) == 528);
 constexpr int kMaxGlassParts = 10;

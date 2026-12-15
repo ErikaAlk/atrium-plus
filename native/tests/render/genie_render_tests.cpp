@@ -236,8 +236,8 @@ GlassParams MakeTestGlassParams()
     gp.tintA = 1.0f;
     gp.highlight = 0.35f;
     gp.shadow = 0.25f;
-    gp.lightX = 0.0f;
-    gp.lightY = -1.0f;
+    gp.dip = 1.0f;
+    gp.vibrancy = 1.0f;
     gp.inset = 8.0f;
     gp.blurMix = 1.0f;
     gp.shapeL = 8.0f;
