@@ -422,11 +422,11 @@ Require(new PinnedApp("Explorer", "", "", "Microsoft.Windows.Explorer").AllowsMu
     ownMaterial.Materials[(int)MaterialSurface.Start] = BarSettings.Frosted().GlobalMaterial;
     Require(BarSettings.FromJson(ownMaterial.ToJson(), new()).SameAs(ownMaterial) && !ownMaterial.SameAs(new BarSettings()),
         "A surface's own material must survive a round trip and count as an edit.");
-    Require(ownMaterial.ForSurface(MaterialSurface.Start).Blur == 1 && ownMaterial.ForSurface(MaterialSurface.Taskbar).Blur == 0.5 &&
+    Require(ownMaterial.ForSurface(MaterialSurface.Start).Blur == 0.28 && ownMaterial.ForSurface(MaterialSurface.Taskbar).Blur == 0.22 &&
             ownMaterial.ForSurface(MaterialSurface.Start).Width == ownMaterial.Width,
         "A surface's settings must carry its own material, or the global one, and nothing else of it.");
     Require(BarSettings.FromJson(JsonNode.Parse("""{"materialStart":null}""")!.AsObject(), ownMaterial).Materials[(int)MaterialSurface.Start] == null &&
-            BarSettings.FromJson(JsonNode.Parse("""{"blur":0.1}""")!.AsObject(), ownMaterial).Materials[(int)MaterialSurface.Start] is { Blur: 1 },
+            BarSettings.FromJson(JsonNode.Parse("""{"blur":0.1}""")!.AsObject(), ownMaterial).Materials[(int)MaterialSurface.Start] is { Blur: 0.28 },
         "null must return a surface to the global material; a patch without its key must keep it.");
     foreach (var edit in new Action<BarSettings>[]
     {
@@ -487,7 +487,7 @@ foreach (var (k, node) in schemaKeys)
         "stringArray" => new JsonArray("a.exe"),
         "pins" => new JsonArray(new JsonObject { ["name"] = "App", ["path"] = @"C:\app.exe", ["args"] = "--x", ["aumid"] = "", ["multipleWindows"] = true }),
         "material" => JsonNode.Parse("""
-            {"preset":"frosted","transparency":0.8,"blur":1,"refraction":6,"edge":10,"dispersion":0.04,"highlight":0.45,"shadow":0.3,"tint":"#F5F5FA"}
+            {"preset":"frosted","transparency":0.46,"blur":0.28,"refraction":6,"edge":10,"dispersion":0,"highlight":0.45,"shadow":0.3,"tint":"#FDFDFD"}
             """),
         _ => throw new InvalidOperationException($"Unknown schema type for {k}")
     };
@@ -500,6 +500,15 @@ var cases = new List<(string Label, JsonObject? BaseObj, BarSettings BaseSetting
     ("empty:default", null, new(), new(), null), ("empty:alt", altBase, altBaseSettings, new(), null),
     ("v1:migration", null, new(), JsonNode.Parse("""{"version":1,"notifyListener":false}""")!.AsObject(), null),
     ("v2:no-migration", null, new(), JsonNode.Parse("""{"version":2,"notifyListener":false}""")!.AsObject(), null),
+    ("v2:liquid-migration", null, new(), JsonNode.Parse("""{"version":2,"preset":"liquid","transparency":0.95,"blur":0.5,"tint":"#FFFFFF","cornerRadius":23}""")!.AsObject(), null),
+    ("v2:frosted-migration", null, new(), JsonNode.Parse("""{"version":2,"preset":"frosted","transparency":0.8,"blur":1,"tint":"#F5F5FA"}""")!.AsObject(), null),
+    ("v2:custom-kept", null, new(), JsonNode.Parse("""{"version":2,"preset":"custom","transparency":0.8,"blur":1,"tint":"#F5F5FA"}""")!.AsObject(), null),
+    ("v3:liquid-kept", null, new(), JsonNode.Parse("""{"version":3,"preset":"liquid","transparency":0.95,"tint":"#FFFFFF"}""")!.AsObject(), null),
+    ("v2:surfaces", null, new(), JsonNode.Parse("""
+        {"version":2,"preset":"liquid","materialStart":{"preset":"frosted","blur":1},
+         "materialTaskbar":{"preset":"custom","blur":0.7},"materialWidgets":null,"materialSpotlight":{"edge":17}}
+        """)!.AsObject(), null),
+    ("partial:glass", null, new(), JsonNode.Parse("""{"preset":"liquid","blur":0.4,"materialStart":{"preset":"frosted","blur":0.6}}""")!.AsObject(), null),
     ("malformed:json", null, new(), null, "{broken"),
 };
 foreach (var (k, node) in schemaKeys)
@@ -685,6 +694,39 @@ for (int i = 0; i < cases.Count; i++)
     if (label == "pins:65") Require(cs["pins"]!.AsArray().Count == 64, "Pins must cap at 64.");
     if (label == "v1:migration") Require(cs["notifyListener"]!.GetValue<bool>(), "v1 migration must keep notifyListener=true.");
     if (label == "v2:no-migration") Require(!cs["notifyListener"]!.GetValue<bool>(), "v2 must apply notifyListener=false.");
+    if (label == "v2:liquid-migration")
+    {
+        Require(cs["transparency"]!.GetValue<double>() == 0.75 && cs["blur"]!.GetValue<double>() == 0.22 &&
+                cs["tint"]!.GetValue<string>() == "#979797" && cs["cornerRadius"]!.GetValue<double>() == 23,
+            "版本 2 的液态预设应更新材质并保留布局。");
+    }
+    if (label == "v2:frosted-migration")
+    {
+        Require(cs["transparency"]!.GetValue<double>() == 0.46 && cs["blur"]!.GetValue<double>() == 0.28 && cs["tint"]!.GetValue<string>() == "#FDFDFD",
+            "版本 2 的磨砂预设应更新材质。");
+    }
+    if (label == "v2:custom-kept")
+    {
+        Require(cs["transparency"]!.GetValue<double>() == 0.8 && cs["blur"]!.GetValue<double>() == 1 && cs["tint"]!.GetValue<string>() == "#F5F5FA",
+            "版本 2 的自定义材质应保留原值。");
+    }
+    if (label == "v3:liquid-kept")
+    {
+        Require(cs["transparency"]!.GetValue<double>() == 0.95 && cs["tint"]!.GetValue<string>() == "#FFFFFF",
+            "版本 3 应保留已保存的材质参数。");
+    }
+    if (label == "v2:surfaces")
+    {
+        Require(cs["materialStart"]!["blur"]!.GetValue<double>() == 0.28 && cs["materialTaskbar"]!["blur"]!.GetValue<double>() == 0.7 &&
+                cs["materialWidgets"] is null && cs["materialSpotlight"]!["edge"]!.GetValue<double>() == 17 &&
+                cs["materialSpotlight"]!["blur"]!.GetValue<double>() == 0.22,
+            "分区应分别迁移预设、保留自定义值，并从迁移后的全局材质继承缺失项。");
+    }
+    if (label == "partial:glass")
+    {
+        Require(cs["blur"]!.GetValue<double>() == 0.4 && cs["materialStart"]!["blur"]!.GetValue<double>() == 0.6,
+            "未提供版本号的部分更新应保留指定参数。");
+    }
 }
 
 string xamlCs = File.ReadAllText(Path.Combine(repoRoot!, "settings", "Atrium.Settings", "MainWindow.xaml.cs"));

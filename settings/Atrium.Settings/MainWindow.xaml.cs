@@ -884,7 +884,11 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void InitTheme()
     {
-        _colorsChanged = (_, _) => DispatcherQueue.TryEnqueue(FollowSystemTheme);
+        _colorsChanged = (_, _) => DispatcherQueue.TryEnqueue(() =>
+        {
+            FollowGlassAppearance();
+            FollowSystemTheme();
+        });
         _colors.ColorValuesChanged += _colorsChanged;
         FollowSystemTheme();
     }
@@ -894,6 +898,17 @@ public sealed partial class MainWindow : Window, IDisposable
         if (_colorsChanged == null) return;
         _colors.ColorValuesChanged -= _colorsChanged;
         _colorsChanged = null;
+    }
+
+    private void FollowGlassAppearance()
+    {
+        bool dark = GlassTone.ReadSystemDark();
+        if (_session.Closed || dark == GlassTone.SystemDark) return;
+        GlassTone.SystemDark = dark;
+        _swatchSettings = null;
+        foreach (var preview in _galleryStages) preview.RenderedMaterial = null;
+        _fixedSwatchWorker?.Post(new SwatchPhoto(Photo.Generation, Photo.Capture()));
+        RefreshLoadedPreviews(true);
     }
 
     private void FollowSystemTheme()

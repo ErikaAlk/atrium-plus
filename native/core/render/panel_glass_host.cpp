@@ -144,31 +144,30 @@ GlassParams ParamsFor(const Settings& settings, float scale, float insetDip, Mat
     p.edge = float(s.edge * scale);
     p.refract = float(s.refraction * scale);
     p.dispersion = float(s.dispersion);
-    // Blur strength is mostly the mip level; mixing a sharp and a blurred sample
-    // only at the low end avoids double images at medium settings.
-    p.blurMix = float(std::min(1.0, s.blur * 4.0));
-    p.blurLod = float(1.0 + 4.5 * s.blur);
-    p.tintMix = float(1.0 - s.transparency);
-    p.tintR = float((s.tint >> 16) & 0xFF) / 255.f;
-    p.tintG = float((s.tint >> 8) & 0xFF) / 255.f;
-    p.tintB = float(s.tint & 0xFF) / 255.f;
+    // 三次 B 样条在第 L 层的方差为 (5 × 4^L − 1) / 12 平方像素。
+    const double sigma = BlurSigmaDip(s.blur) * scale;
+    p.blurMix = float(std::min(1.0, sigma / 0.6));
+    p.blurLod = float(std::max(0.0, 0.5 * std::log2((12 * sigma * sigma + 1) / 5)));
+    const GlassTone tone = ToneFor(s, GlassDark());
+    p.tintMix = tone.mix;
+    p.tintR = tone.tint[0];
+    p.tintG = tone.tint[1];
+    p.tintB = tone.tint[2];
     p.tintA = 1;
+    p.vibrancy = tone.vibrancy;
+    p.shade = tone.shade;
+    p.rimScreen = tone.rimScreen;
     p.highlight = float(s.highlight);
     p.shadow = float(s.shadow);
-    p.lightX = -0.6f;
-    p.lightY = -0.8f;
+    p.dip = scale;
     p.inset = insetDip * scale;
     return p;
 }
 
-// Luminance of what the glass shows (backdrop mixed with the tint), the
-// bar's rule for its ink.
+// 前景颜色使用与着色器相同的玻璃亮度曲线。
 float GlassLuma(const Settings& settings, float backdrop, MaterialSurface surface)
 {
-    const Material s = settings.MaterialFor(surface);
-    const float tm = float(1.0 - s.transparency);
-    const float tintLuma = (0.2126f * float((s.tint >> 16) & 0xFF) + 0.7152f * float((s.tint >> 8) & 0xFF) + 0.0722f * float(s.tint & 0xFF)) / 255.f;
-    return backdrop * (1 - tm) + tintLuma * tm;
+    return ToneFor(settings.MaterialFor(surface), GlassDark()).Luma(backdrop);
 }
 
 // The popups' glass: exactly the bar's material (D26), one set of parameters

@@ -15,7 +15,8 @@ cbuffer GlassParams : register(b0)
     float4 Tint;
     float Highlight;
     float Shadow;
-    float2 LightDir;    // unit vector pointing towards the light
+    float Dip;
+    float Vibrancy;
     float Inset;       // shadow room around the shape (sets the shadow's softness)
     float BlurMix;     // 0 = sharp backdrop, 1 = fully blurred
     float Fade;        // 0 = the glass as is, 1 = gone (a piece of glass fading out)
@@ -32,7 +33,8 @@ cbuffer GlassParams : register(b0)
     float4 Wave;        // Dock hover: centre x, support half width, upward height, unused (px)
     float4 FromArea;    // EdgeFrame::FromAreaMatrix: _11, _12, _21, _22
     float2 FromAreaOffset; // _31, _32
-    float2 Pad2;
+    float Shade;
+    float RimScreen;
 };
 
 Texture2D Bg : register(t0);
@@ -241,7 +243,7 @@ float4 PSImpl(VSOut i, bool basic)
     float2 px = i.uv * Size;
     float d = Dist(px, basic);
 
-    // Soft drop shadow outside the shape, fading smoothly to zero before the window inset boundary.
+    // Soft drop shadow outside the shape.
     float shadowA = 0;
     if (d >= 0) {
         float ds = Dist(px - float2(0, Inset * 0.16), basic);
@@ -269,8 +271,7 @@ float4 PSImpl(VSOut i, bool basic)
 
     float depth = max(-d, 0);
     float t = saturate(1 - depth / max(Edge, 1));
-    float profile = 1 - sqrt(saturate(1 - t * t)); // circular lens cross-section
-    float2 off = -n * Refract * profile;
+    float2 off = -n * Refract * t * t;
 
     // Press ripple: a ring of displacement running outwards from the point that
     // was pressed, as if the glass gave way under the finger and sprang back.
@@ -300,32 +301,15 @@ float4 PSImpl(VSOut i, bool basic)
             col = lerp(sharpBackdrop(px, off), col, BlurMix);
     }
 
-    // Vibrancy: content under the glass reads a little richer and brighter,
-    // as on macOS, before the tint is mixed in.
+    // 与 glass_tone.h 的深浅色曲线一致。
     float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
-    col = lerp(luma.xxx, col, 1.0 + 0.22 * Highlight) * (1.0 + 0.04 * Highlight);
-
+    col = saturate(lerp(luma.xxx, col, Vibrancy));
     col = lerp(col, Tint.rgb, TintMix);
+    col -= Shade * col * col;
 
-    // Light: a crisp specular line along the rim, strongest facing the light,
-    // a softer glow just inside it, and a faint sheen from the top.
-    float lit = saturate(dot(n, LightDir));
-    float back = saturate(dot(n, -LightDir));
-    float rimLine = 1 - smoothstep(0.0, 1.6, depth);
-    float glow = saturate(1 - depth / (Edge * 1.6));
-    float faceLight = 1 - FlatFace;
-    float specular = rimLine * (0.22 + 0.78 * lit + 0.35 * back) + glow * glow * lit * 0.16 * faceLight;
-    col += (1 - saturate(col)) * Highlight * specular * lerp(0.32, 1, saturate(luma));
-    float2 shapeA = toArea(Shape.xy), shapeB = toArea(Shape.zw);
-    float shapeTop = min(shapeA.y, shapeB.y), shapeBottom = max(shapeA.y, shapeB.y);
-    float sheen = saturate(1 - (px.y - shapeTop) / max(shapeBottom - shapeTop, 1));
-    col += Highlight * 0.045 * sheen * sheen * faceLight;
-
-    // Depth: subtle bevel shade on dark/translucent glass, faded out on light or high-tint panels to avoid a muddy rim.
-    float band = smoothstep(0.0, Edge * 0.5, depth) * (1 - smoothstep(Edge * 0.5, Edge * 1.3, depth));
-    float colLuma = dot(saturate(col), float3(0.2126, 0.7152, 0.0722));
-    float shadeWeight = 0.025 * (1 - smoothstep(0.50, 0.88, colLuma)) * (1 - 0.75 * TintMix);
-    col *= 1 - shadeWeight * band * (1 - lit) * faceLight;
+    float rimLine = 0.30 * saturate(1 - depth / max(Dip, 1e-3));
+    float glow = 0.082 * (t * t) * (t * t) * (1 - FlatFace);
+    col += Highlight * (rimLine + glow) * lerp(1, 1.3 * pow(saturate(1 - col), 1.5), RimScreen);
     col += ring * 0.10 * (0.4 + Highlight);
 
     float4 glass = float4(saturate(col) * cov, cov) * keep;

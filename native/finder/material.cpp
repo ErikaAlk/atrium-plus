@@ -1,4 +1,5 @@
 #include "material.h"
+#include "render/glass_tone.h"
 #include "render/panel_glass_host.h"
 #include "src/finder/finder.h"
 #include <d2d1effects.h>
@@ -11,7 +12,7 @@ namespace {
 // 为折射准备带边距的窗口底色。菜单已经能采集到下方的访达窗口。
 struct ToolbarBackdrop {
     winrt::com_ptr<ID2D1DeviceContext> dc;
-    winrt::com_ptr<ID2D1Effect> blur;
+    winrt::com_ptr<ID2D1Effect> blur, saturation, tone;
     winrt::com_ptr<ID2D1SolidColorBrush> brush;
     winrt::com_ptr<ID3D11Texture2D> input, output;
     winrt::com_ptr<ID2D1Bitmap1> source, target;
@@ -25,6 +26,13 @@ struct ToolbarBackdrop {
         winrt::check_hresult(device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,dc.put()));
         winrt::check_hresult(dc->CreateEffect(CLSID_D2D1GaussianBlur,blur.put()));
         winrt::check_hresult(blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,D2D1_BORDER_MODE_HARD));
+        // 与窗口背景（tahoe::Background）相同：饱和度之后按通道做伽马变换完成染色。
+        winrt::check_hresult(dc->CreateEffect(CLSID_D2D1Saturation,saturation.put()));
+        saturation->SetInputEffect(0,blur.get());
+        winrt::check_hresult(dc->CreateEffect(CLSID_D2D1GammaTransfer,tone.put()));
+        tone->SetInputEffect(0,saturation.get());
+        winrt::check_hresult(tone->SetValue(D2D1_GAMMATRANSFER_PROP_ALPHA_DISABLE,TRUE));
+        winrt::check_hresult(tone->SetValue(D2D1_GAMMATRANSFER_PROP_CLAMP_OUTPUT,TRUE));
         winrt::check_hresult(dc->CreateSolidColorBrush(D2D1::ColorF(0u),brush.put()));
     }
     void Resize(const atrium::Gpu& gpu,int w,int h) {
@@ -44,7 +52,7 @@ struct ToolbarBackdrop {
         dc->SetTarget(target.get());
     }
     void Update(const atrium::Gpu& gpu, atrium::GlassRenderer& glass, ID3D11Texture2D* frame,
-                int x,int y,float sigma,const atrium::Settings& settings,D2D1_COLOR_F face) {
+                int x,int y,float sigma,const atrium::GlassTone& glassTone,D2D1_COLOR_F face) {
         D3D11_TEXTURE2D_DESC desc{};
         frame->GetDesc(&desc);
         const int margin=atrium::GlassRenderer::kPad+int(std::ceil(3*sigma));
@@ -55,11 +63,20 @@ struct ToolbarBackdrop {
         D3D11_BOX box{UINT(roi.left),UINT(roi.top),0,UINT(roi.right),UINT(roi.bottom),1};
         gpu.context->CopySubresourceRegion(input.get(),0,0,0,0,frame,0,&box);
         winrt::check_hresult(blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,sigma));
+        winrt::check_hresult(saturation->SetValue(D2D1_SATURATION_PROP_SATURATION,glassTone.vibrancy));
+        const D2D1_GAMMATRANSFER_PROP props[3][3]{
+            {D2D1_GAMMATRANSFER_PROP_RED_AMPLITUDE,D2D1_GAMMATRANSFER_PROP_RED_EXPONENT,D2D1_GAMMATRANSFER_PROP_RED_OFFSET},
+            {D2D1_GAMMATRANSFER_PROP_GREEN_AMPLITUDE,D2D1_GAMMATRANSFER_PROP_GREEN_EXPONENT,D2D1_GAMMATRANSFER_PROP_GREEN_OFFSET},
+            {D2D1_GAMMATRANSFER_PROP_BLUE_AMPLITUDE,D2D1_GAMMATRANSFER_PROP_BLUE_EXPONENT,D2D1_GAMMATRANSFER_PROP_BLUE_OFFSET}};
+        for (int c=0;c<3;++c) {
+            const auto t=glassTone.GammaTransfer(c);
+            winrt::check_hresult(tone->SetValue(props[c][0],t.amplitude));
+            winrt::check_hresult(tone->SetValue(props[c][1],t.exponent));
+            winrt::check_hresult(tone->SetValue(props[c][2],t.offset));
+        }
         dc->BeginDraw();
-        dc->DrawImage(blur.get(),D2D1_INTERPOLATION_MODE_LINEAR,D2D1_COMPOSITE_MODE_SOURCE_COPY);
+        dc->DrawImage(tone.get(),D2D1_INTERPOLATION_MODE_LINEAR,D2D1_COMPOSITE_MODE_SOURCE_COPY);
         const auto bounds=D2D1::RectF(0,0,float(width),float(height));
-        brush->SetColor(D2D1::ColorF(settings.tint,float(1-settings.transparency)));
-        dc->FillRectangle(bounds,brush.get());
         brush->SetColor(face);
         dc->FillRectangle(bounds,brush.get());
         winrt::check_hresult(dc->EndDraw());
@@ -119,6 +136,12 @@ void Close() { surface.reset(); }
 
 void Update(HWND window, std::unique_ptr<Surface>& slot, bool toolbar, int margin, float radius) {
     const auto now = GetTickCount64();
+    if (toolbar && tahoe::IsDarkTheme() != atrium::GlassDark()) {
+        // 玻璃跟随访达窗口的深浅色；重新读取设置以更新窗口背景。
+        atrium::SetGlassDark(tahoe::IsDarkTheme());
+        modified = {};
+        checkAt = 0;
+    }
     if (toolbar && now >= checkAt) {
         checkAt = now + 250;
         WIN32_FILE_ATTRIBUTE_DATA file{};
@@ -126,7 +149,7 @@ void Update(HWND window, std::unique_ptr<Surface>& slot, bool toolbar, int margi
             CompareFileTime(&modified, &file.ftLastWriteTime)) {
             modified = file.ftLastWriteTime;
             settings = atrium::LoadSettings();
-            tahoe::Background(window, float(settings.blur), float(settings.transparency), settings.tint);
+            tahoe::Background(window, float(atrium::BlurSigmaDip(settings.blur)), atrium::ToneFor(settings, atrium::GlassDark()));
             if (!settings.finder) { PostMessageW(window, WM_CLOSE, 0, 0); return; }
             if (surface) surface->dirty = true;
             InvalidateRect(window, nullptr, FALSE);
@@ -171,7 +194,7 @@ void Update(HWND window, std::unique_ptr<Surface>& slot, bool toolbar, int margi
         MONITORINFO info{sizeof(info)};
         GetMonitorInfoW(display, &info);
         const int x=rect.left-info.rcMonitor.left, y=rect.top-info.rcMonitor.top;
-        if (toolbar) s.backdrop->Update(s.gpu,s.glass,frame,x,y,float(settings.blur)*32.f*scale,settings,contentColor);
+        if (toolbar) s.backdrop->Update(s.gpu,s.glass,frame,x,y,float(atrium::BlurSigmaDip(settings.blur))*scale,atrium::ToneFor(settings,atrium::GlassDark()),contentColor);
         else s.glass.UpdateBackdrop(frame,x,y);
         s.source->Release();
         s.dirty |= !EqualRect(&s.previous, &rect);
@@ -182,8 +205,10 @@ void Update(HWND window, std::unique_ptr<Surface>& slot, bool toolbar, int margi
     auto params = atrium::ParamsFor(settings, scale, 0.f);
     std::vector<atrium::GlassParams> shapes;
     if (toolbar) {
-        // 底层已经带有窗口染色，按钮只需少量额外染色和窄边反光。
+        // 底层已经带有窗口的饱和度与染色，按钮只需少量额外染色和窄边反光。
         params.flatFace = 1.f;
+        params.vibrancy = 1.f;
+        params.shade = 0.f;
         params.tintMix *= 0.40f;
         params.highlight *= 0.76f;
         params.shadow *= 0.5f;

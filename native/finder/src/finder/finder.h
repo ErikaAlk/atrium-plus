@@ -95,6 +95,8 @@ void SetRadius(float dip);  // cantos da janela (0 = retângulo, como no Sequoia
 }
 
 // ---- tahoe.cpp: tema macOS Tahoe (Liquid Glass) quando liquid_glass=1 no ajustes.txt do Shell.
+namespace atrium { struct GlassTone; }
+
 namespace tahoe {
 float WindowR();               // cantos das janelas: 26 pt no Tahoe, 16 pt no Golden Gate (um raio só para todas)
 int FolderColor();             // Aparência > Cor das pastas (índice de pastacor::colors; -1 = automática)
@@ -106,7 +108,7 @@ D2D1_COLOR_F Tint(D2D1_COLOR_F base);  // 10 % da cor do papel de parede (tingir
 D2D1_COLOR_F Accent(bool dark);        // a cor de destaque escolhida no Ajustes (destaque=)
 bool Reload();                 // relê o ajustes.txt se mudou; true quando On() mudou
 void Frame(HWND h, bool on);   // janela de cantos grandes com o vidro da Composição (ou de volta ao DWM)
-void Background(HWND h, float blur, float transparency, unsigned tint);
+void Background(HWND h, float sigmaDip, const atrium::GlassTone& tone);
 void ContentBackground(HWND h, float left, D2D1_COLOR_F color);
 void ToolbarSurface(HWND h, IUnknown* swapChain, float width, float height);
 void Size(HWND h, float wpx, float hpx, bool dark);  // acompanha o tamanho (WM_SIZE) e o tema

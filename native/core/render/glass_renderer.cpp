@@ -322,8 +322,8 @@ void GlassRenderer::CreateSizeDependent()
     gridMip_ = 0;
     while (gridMip_ + 1 < created.MipLevels && (rw >> gridMip_) > 96)
         ++gridMip_;
-    const UINT lastLevel = std::min(created.MipLevels - 1, std::max(6u, gridMip_));
-    for (UINT level = 1; level <= lastLevel; ++level) {
+    // 模糊半径随显示缩放比例变化，较高的缩放比例会读取第六层之后的图像。
+    for (UINT level = 1; level < created.MipLevels; ++level) {
         auto& pass = reductionLevels_.emplace_back();
         D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
         sd.Format = td.Format;

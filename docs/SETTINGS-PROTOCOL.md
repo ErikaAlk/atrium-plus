@@ -8,16 +8,16 @@
 
 | 键 | 类型 | 范围 | 默认（液态，参照 macOS Liquid Glass） | 说明 |
 | --- | --- | --- | --- | --- |
-| `version` | number | 1–2 | 2 | 架构版本。2（v0.6）：读取版本 1 的文件时忽略其中的 `notifyListener`（版本 1 保存的是旧默认值“关”），即迁移为开启；没有 `version` 的输入（管道的部分更新）不迁移 |
-| `preset` | string | `liquid` / `frosted` / `custom` | `liquid` | 仅用于界面显示 |
-| `transparency` | number | 0–1 | 0.95 | 1 = 完全不染色；着色混合 = 1 − transparency |
-| `blur` | number | 0–1 | 0.50 | 模糊强度：主要决定 mip 级别（1 + 4.5 × blur），低值时与清晰采样混合 |
-| `refraction` | number | 0–60 DIP | 30 | 边缘最大采样偏移 |
-| `edge` | number | 1–80 DIP | 24 | 发生折射的边缘宽度 |
-| `dispersion` | number | 0–0.5 | 0.30 | 通道分离比例 |
-| `highlight` | number | 0–1 | 0.80 | 边缘高光与玻璃下内容的鲜艳度 |
+| `version` | number | 1–3 | 3 | 读取版本 1 时将 `notifyListener` 迁移为开启。版本 1、2 的全局材质和明确指定预设的分区材质按各自的 `preset` 迁移，保留布局和内容。未提供版本号的部分更新跳过迁移 |
+| `preset` | string | `liquid` / `frosted` / `custom` | `liquid` | 迁移时，液态和磨砂使用当前预设值，自定义材质保留原值 |
+| `transparency` | number | 0–1 | 0.75 | 浅色染色比例为 1 − transparency，深色为 0.457 ×（1 − transparency） |
+| `blur` | number | 0–1 | 0.22 | 高斯模糊标准差为 32 × blur² DIP |
+| `refraction` | number | 0–60 DIP | 20 | 边缘最大采样偏移 |
+| `edge` | number | 1–80 DIP | 11 | 发生折射的边缘宽度 |
+| `dispersion` | number | 0–0.5 | 0 | 通道分离比例 |
+| `highlight` | number | 0–1 | 1.0 | 控制外缘约 1 DIP 的亮线和向内延伸的柔光 |
 | `shadow` | number | 0–1 | 0.30 | 投影浓度 |
-| `tint` | string | `#RRGGBB` | `#FFFFFF` | 染色 |
+| `tint` | string | `#RRGGBB` | `#979797` | 染色 |
 | `materialTaskbar` | object / null | 见说明 | null | 任务栏自己的材质。对象含 `preset`、`transparency`、`blur`、`refraction`、`edge`、`dispersion`、`highlight`、`shadow`、`tint` 九项，键名、范围与上面的全局材质相同，缺少的项取全局材质的值；`null` 表示跟随全局材质（设置中心“材质”页选“全局”时调节的就是上面那组）。其他类型的值忽略。保存时总是写出这一键。没有单独列出的弹窗（通知、控制中心、托盘、日历、菜单等）始终使用全局材质 |
 | `materialStart` | object / null | 同 `materialTaskbar` | null | 开始菜单自己的材质，格式同 `materialTaskbar` |
 | `materialLaunchpad` | object / null | 同 `materialTaskbar` | null | 启动台自己的材质，格式同 `materialTaskbar` |

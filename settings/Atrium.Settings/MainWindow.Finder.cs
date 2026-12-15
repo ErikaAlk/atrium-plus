@@ -88,27 +88,44 @@ public sealed partial class MainWindow
         var device = CanvasDevice.GetSharedDevice();
         using var source = CanvasBitmap.CreateFromBytes(device, _finderPhotoPixels!, FinderWidth, FinderHeight, DirectXPixelFormat.B8G8R8A8UIntNormalized);
         using var output = new CanvasRenderTarget(device, FinderWidth, FinderHeight, 96);
-        using var frost = new GaussianBlurEffect { Source = source, BlurAmount = (float)settings.Blur * 32 * FinderScale, BorderMode = EffectBorderMode.Hard };
+        using var frost = new GaussianBlurEffect { Source = source, BlurAmount = (float)BarSettings.BlurSigmaDip(settings.Blur) * FinderScale, BorderMode = EffectBorderMode.Hard };
+        // 与原生访达相同，饱和度之后按通道做伽马变换完成染色。预览画的是深色访达。
+        var tone = GlassTone.For(settings, true);
+        using var vivid = new SaturationEffect { Source = frost, Saturation = tone.Vibrancy };
+        var (ra, re, ro) = tone.GammaTransfer(0);
+        var (ga, ge, go) = tone.GammaTransfer(1);
+        var (ba, be, bo) = tone.GammaTransfer(2);
+        using var glass = new GammaTransferEffect
+        {
+            Source = vivid,
+            RedAmplitude = ra,
+            RedExponent = re,
+            RedOffset = ro,
+            GreenAmplitude = ga,
+            GreenExponent = ge,
+            GreenOffset = go,
+            BlueAmplitude = ba,
+            BlueExponent = be,
+            BlueOffset = bo,
+            AlphaDisable = true,
+            ClampOutput = true,
+        };
         float radius = (float)settings.CornerRadius * FinderScale;
         using var window = CanvasGeometry.CreateRoundedRectangle(device, FinderMargin, FinderMargin, FinderWidth - 2 * FinderMargin, FinderHeight - 2 * FinderMargin, radius, radius);
-        var tint = TintColor(settings.Tint);
-        tint.A = (byte)Math.Round(255 * (1 - settings.Transparency));
         // Golden Gate 的深色文件区覆盖 80% 底色，侧栏底色随原生前景一起绘制。
         var content = Windows.UI.Color.FromArgb(204, 30, 30, 30);
         using (var draw = output.CreateDrawingSession())
         {
             draw.DrawImage(source);
             using var clip = draw.CreateLayer(1, window);
-            draw.DrawImage(frost);
-            draw.FillRectangle(0, 0, FinderWidth, FinderHeight, tint);
+            draw.DrawImage(glass);
             draw.FillRectangle(FinderMargin + 315, FinderMargin, 1035, 740, content);
         }
         byte[] pixels = output.GetPixelBytes();
         // 原生工具栏采样窗口底色，采样范围延伸到窗口边界之外。
         using (var draw = output.CreateDrawingSession())
         {
-            draw.DrawImage(frost);
-            draw.FillRectangle(0, 0, FinderWidth, FinderHeight, tint);
+            draw.DrawImage(glass);
             draw.FillRectangle(0, 0, FinderWidth, FinderHeight, content);
         }
         // 按钮均在前 112 行；保留折射、模糊采样所需的上下边距。
@@ -120,8 +137,11 @@ public sealed partial class MainWindow
             Radius = 27,
             Inset = 0,
             FlatFace = true,
-            BlurLod = 1 + 4.5f * (float)settings.Blur,
-            TintMix = spec.TintMix * 0.4f,
+            Vibrancy = 1,
+            Shade = 0,
+            RimScreen = tone.RimScreen,
+            Tint = tone.Tint,
+            TintMix = tone.Mix * 0.4f,
             Highlight = spec.Highlight * 0.76f,
             Shadow = spec.Shadow * 0.5f
         };

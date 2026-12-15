@@ -1,4 +1,5 @@
 #include "app_handlers.h"
+#include "render/glass_tone.h"
 #include <shlobj.h>
 
 #include "app_launch.h"
@@ -44,6 +45,14 @@
 #include <tuple>
 
 namespace atrium {
+
+void SyncGlassAppearance()
+{
+    DWORD light = 1, size = sizeof(light);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme",
+                 RRF_RT_REG_DWORD, nullptr, &light, &size);
+    SetGlassDark(light == 0);
+}
 
 namespace {
 
@@ -973,7 +982,15 @@ bool HandleSystemAndLifecycleMessage(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT
     case WM_TIMER: return HandleHostTimer(h, w);
     case WM_DISPLAYCHANGE:
     case WM_DPICHANGED: HandleDisplayOrDpiMessage(h); return true;
-    case WM_SETTINGCHANGE: HandleSettingChangeMessage(w); return true;
+    case WM_SETTINGCHANGE:
+        if (l && !wcscmp(reinterpret_cast<const wchar_t*>(l), L"ImmersiveColorSet")) {
+            const bool dark = GlassDark();
+            SyncGlassAppearance();
+            if (GlassDark() != dark && g_app.server)
+                ApplySettings(g_app.server->Current());
+        }
+        HandleSettingChangeMessage(w);
+        return true;
     case WM_CLOSE: HandleCloseMessage(h); return true;
     case WM_ENDSESSION: HandleEndSessionMessage(w); return true;
     case WM_DESTROY: HandleDestroyMessage(); return true;
