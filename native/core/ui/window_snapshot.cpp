@@ -136,6 +136,7 @@ WindowPicture Finish(std::vector<uint8_t> pixels, int w, int h, float radius, bo
     p.image.height = h + 2 * kPicturePad;
     p.image.bgra.assign(size_t(p.image.width) * p.image.height * 4, 0);
     radius = std::clamp(radius, 0.f, float(std::min(w, h)) * 0.5f);
+    p.corner = radius;
     const int edge = radius > 0.5f ? int(std::ceil(radius)) : 0;
     for (int y = 0; y < h; ++y) {
         const auto* src = &pixels[size_t(y) * w * 4];
@@ -364,7 +365,6 @@ WindowPicture Capture(HWND window, int maxWidth, int maxHeight, float radius, in
                 const int lw = std::max(1, int(std::lround(pw * g))), lh = std::max(1, int(std::lround(ph * g)));
                 const float corner = CornerRadius(window) * g;
                 *large = Finish(Shrink(src, pw, ph, ww * 4, lw, lh), lw, lh, corner, false);
-                large->corner = corner;
             }
         }
     }
@@ -384,7 +384,8 @@ WindowPicture Smaller(const WindowPicture& picture, int largeMax)
     const int w = std::max(1, int(std::lround(picture.width * g))), h = std::max(1, int(std::lround(picture.height * g)));
     const int stride = picture.image.width * 4;
     const uint8_t* src = picture.image.bgra.data() + size_t(kPicturePad) * stride + size_t(kPicturePad) * 4;
-    WindowPicture out = Finish(Shrink(src, picture.width, picture.height, stride, w, h), w, h, picture.corner * g, false);
+    // 原图已经裁过圆角。透明度同颜色一起取平均，保留边缘的覆盖比例。
+    WindowPicture out = Finish(Shrink(src, picture.width, picture.height, stride, w, h, SnapshotAlpha::Premultiplied), w, h, 0, false);
     out.corner = picture.corner * g;
     return out;
 }

@@ -56,11 +56,31 @@ bool CheckCorners()
     return tiny.image.bgra.at((size_t(kPicturePad) * tiny.image.width + kPicturePad) * 4 + 3) == 255;
 }
 
+bool CheckReducedCorners()
+{
+    const auto src = PlaceholderPicture({}, 192, 120, false);
+    const auto reduced = Smaller(src, 96);
+    if (!reduced.ok || reduced.width != 96 || reduced.height != 60 || reduced.corner != src.corner * .5f)
+        return false;
+    for (int y = 0; y < reduced.height; ++y)
+        for (int x = 0; x < reduced.width; ++x) {
+            const auto index = size_t(y + kPicturePad) * reduced.image.width + x + kPicturePad;
+            const auto origin = size_t(2 * y + kPicturePad) * src.image.width + 2 * x + kPicturePad;
+            for (int c = 0; c < 4; ++c) {
+                const auto* pixel = src.image.bgra.data() + 4 * origin + c;
+                const auto* below = pixel + 4 * src.image.width;
+                if (reduced.image.bgra[4 * index + c] != (pixel[0] + pixel[4] + below[0] + below[4]) / 4)
+                    return false;
+            }
+        }
+    return true;
+}
+
 } // namespace
 
 int main()
 {
-    if (!CheckAverage() || !CheckCorners()) {
+    if (!CheckAverage() || !CheckCorners() || !CheckReducedCorners()) {
         std::cerr << "窗口缩略图的颜色、边距或圆角异常。\n";
         return 1;
     }
