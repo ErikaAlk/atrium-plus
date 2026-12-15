@@ -1,8 +1,12 @@
 #include "shell/games.h"
 
+#include "win32_path.h"
+
 #include <shellapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
+#include <cwchar>
 #include <atomic>
 #include <condition_variable>
 #include <cwctype>
@@ -19,6 +23,13 @@ constexpr const wchar_t* kStoreFolders[] = {L"\\steamapps\\common\\", L"\\epic g
                                             L"\\riot games\\",        L"\\gog games\\",       L"\\gog galaxy\\games\\",
                                             L"\\wegameapps\\",        L"\\hoyoplay\\games\\", L"\\ubisoft game launcher\\games\\",
                                             L"\\ea games\\"};
+// Not games, though installed under a game store folder: launchers and utilities like any other app.
+constexpr const wchar_t* kStoreApps[] = {L"\\steamapps\\common\\wallpaper_engine\\",
+                                         L"\\steamapps\\common\\steamworks shared\\",
+                                         L"\\epic games\\launcher\\",
+                                         L"\\epic games\\epic online services\\",
+                                         L"\\epic games\\directxredist\\",
+                                         L"\\riot games\\riot client\\"};
 constexpr ULONGLONG kStoreReadMs = 30000;   // Game Bar's list, refreshed asynchronously at most this often
 constexpr ULONGLONG kPidHitTtlMs = 2000;    // short TTL on PID hits so recycled PIDs expire promptly
 constexpr ULONGLONG kPidMissTtlMs = 1500;   // short TTL on negative/empty lookups
@@ -129,28 +140,29 @@ void RequestStoreRefresh()
     w.cv.notify_one();
 }
 
+bool IsExcludedStoreAppFolded(std::wstring_view foldedPath)
+{
+    return !foldedPath.empty() && std::ranges::any_of(kStoreApps, [&](const wchar_t* f) { return foldedPath.find(f) != std::wstring_view::npos; });
+}
+
+bool IsStoreGameFolded(std::wstring_view foldedPath)
+{
+    if (foldedPath.empty() || IsExcludedStoreAppFolded(foldedPath))
+        return false;
+    return std::ranges::any_of(kStoreFolders, [&](const wchar_t* f) { return foldedPath.find(f) != std::wstring_view::npos; });
+}
+
 bool IsGamePath(const std::wstring& path)
 {
-    if (path.empty())
+    if (path.empty() || IsExcludedStoreAppFolded(path))
         return false;
-    if (std::ranges::any_of(kStoreFolders, [&](const wchar_t* f) { return path.find(f) != std::wstring::npos; }))
+    if (IsStoreGameFolded(path))
         return true;
     auto matches = [&](const std::wstring& entry) { return entry.ends_with(L'\\') ? path.starts_with(entry) : path == entry; };
     return std::ranges::any_of(g_known, matches) || std::ranges::any_of(g_user, matches);
 }
 
-std::wstring ProgramOf(DWORD pid)
-{
-    std::wstring path;
-    if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
-        wchar_t buffer[MAX_PATH * 2] = {};
-        DWORD size = MAX_PATH * 2;
-        if (QueryFullProcessImageNameW(process, 0, buffer, &size))
-            path = Fold(buffer);
-        CloseHandle(process);
-    }
-    return path;
-}
+std::wstring ProgramOf(DWORD pid) { return Fold(BestEffortProcessImagePath(pid)); }
 
 bool Exclusive()
 {
@@ -213,6 +225,31 @@ bool IsGameWindow(HWND window)
     return isGame;
 }
 
+std::wstring GameListEntry(HWND window)
+{
+    DWORD pid = 0;
+    if (!window || !GetWindowThreadProcessId(window, &pid) || pid == GetCurrentProcessId() || !IsGameWindow(window))
+        return {};
+    std::wstring raw = BestEffortProcessImagePath(pid);
+    const std::wstring path = Fold(raw); // same length: positions in it are positions in raw
+    if (path.empty())
+        return {};
+    {
+        std::lock_guard g(g_lock);
+        if (std::ranges::any_of(g_user, [&](const std::wstring& e) { return e.ends_with(L'\\') ? path.starts_with(e) : path == e; }))
+            return {};
+    }
+    for (const wchar_t* f : kStoreFolders)
+        if (const size_t at = path.find(f); at != std::wstring::npos)
+            if (const size_t end = path.find(L'\\', at + std::wcslen(f)); end != std::wstring::npos)
+                return raw.substr(0, end + 1);
+    return raw;
+}
+
+bool IsExcludedStoreAppPath(std::wstring_view path) { return IsExcludedStoreAppFolded(Fold(std::wstring(path))); }
+
+bool IsStoreGamePath(std::wstring_view path) { return IsStoreGameFolded(Fold(std::wstring(path))); }
+
 bool GameInFront(HMONITOR monitor)
 {
     HWND fg = GetForegroundWindow();
@@ -232,6 +269,73 @@ bool GameInFront(HMONITOR monitor)
         return false;
     const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(root, GWL_STYLE));
     return IsFullscreenGameBounds(r, mi.rcMonitor, style, IsZoomed(root) != FALSE);
+}
+
+std::uint32_t FindRunningGamePid(const std::vector<HWND>& windows)
+{
+    if (HWND fg = GetForegroundWindow()) {
+        HWND root = GetAncestor(fg, GA_ROOT);
+        if (root && !IsIconic(root)) {
+            DWORD pid = 0;
+            if (GetWindowThreadProcessId(root, &pid) && pid != 0 && pid != GetCurrentProcessId()) {
+                if (Exclusive() || IsGameWindow(root))
+                    return static_cast<std::uint32_t>(pid);
+            }
+        }
+    }
+    for (HWND hwnd : windows) {
+        if (!hwnd || !IsWindow(hwnd))
+            continue;
+        HWND root = GetAncestor(hwnd, GA_ROOT);
+        if (!root)
+            root = hwnd;
+        DWORD pid = 0;
+        if (!GetWindowThreadProcessId(root, &pid) || pid == 0 || pid == GetCurrentProcessId())
+            continue;
+        if (IsGameWindow(root))
+            return static_cast<std::uint32_t>(pid);
+    }
+    return 0;
+}
+
+bool IsProcessAlive(std::uint32_t pid, HANDLE processHandle)
+{
+    if (pid == 0)
+        return false;
+    if (processHandle) {
+        const DWORD wait = WaitForSingleObject(processHandle, 0);
+        if (wait == WAIT_TIMEOUT)
+            return true;
+        if (wait == WAIT_OBJECT_0)
+            return false;
+        DWORD code = 0;
+        return GetExitCodeProcess(processHandle, &code) && code == STILL_ACTIVE;
+    }
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (h) {
+        const DWORD wait = WaitForSingleObject(h, 0);
+        CloseHandle(h);
+        if (wait == WAIT_TIMEOUT)
+            return true;
+        if (wait == WAIT_OBJECT_0)
+            return false;
+    }
+    if (GetLastError() == ERROR_ACCESS_DENIED) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE)
+            return true;
+        PROCESSENTRY32W pe{sizeof(pe)};
+        bool found = false;
+        for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+            if (pe.th32ProcessID == static_cast<DWORD>(pid)) {
+                found = true;
+                break;
+            }
+        }
+        CloseHandle(snap);
+        return found;
+    }
+    return false;
 }
 
 } // namespace atrium

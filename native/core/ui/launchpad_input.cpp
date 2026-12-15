@@ -3,9 +3,14 @@
 #include "ui/launchpad.h"
 
 #include "clock.h"
+#include "localization.h"
+#include "shell/launchpad_categories.h"
 
+#include <shlobj.h>
+#include <shobjidl.h>
 #include <windowsx.h>
 #include <imm.h>
+#include <winrt/base.h>
 
 #include <algorithm>
 #include <cmath>
@@ -23,16 +28,24 @@ bool Launchpad::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
 {
     const POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
     switch (m) {
+    case kOutsideClickMsg:
+        OutsideMouseDown(POINT{GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+        result = 0;
+        return true;
+    case kAddAppMsg:
+        AddCustomAppFromExplorer();
+        result = 0;
+        return true;
     case WM_TIMER:
         if (w == kCloseTimer)
             Finish();
-        else if (w == kCaretTimer && searchFocused_)
+        else if (w == kCaretTimer && (searchFocused_ || inlineEdit_ != InlineEdit::None))
             surface_.Invalidate(); // the caret blinks
-        else if (w == kEdgeTimer)
-            TurnAtEdge();
-        return w == kCloseTimer || w == kCaretTimer || w == kEdgeTimer;
+        else if (w == kDragTimer)
+            DragTick();
+        return w == kCloseTimer || w == kCaretTimer || w == kDragTimer;
     case WM_ACTIVATE:
-        if (LOWORD(w) == WA_INACTIVE && !menuOpen_)
+        if (LOWORD(w) == WA_INACTIVE && !menuOpen_ && !DialogOpen())
             Close(false);
         return false;
     case WM_MOUSEMOVE: {
@@ -46,16 +59,20 @@ bool Launchpad::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
         }
         const int h = closing_ ? kGlass : HitAt(pt);
         const int tile = h >= 0 ? h : -1;
-        if (tile != hover_) {
+        if (tile != hover_ || h != hoverHit_) {
             hover_ = tile;
+            hoverHit_ = h;
             surface_.Invalidate();
         }
         return true;
     }
     case WM_MOUSELEAVE:
         tracking_ = false;
-        if (hover_ != -1) {
+        if (hover_ != -1 || hoverHit_ != kGlass) {
             hover_ = -1;
+            hoverHit_ = kGlass;
+            tipText_.clear();
+            tipRect_ = {};
             surface_.Invalidate();
         }
         return true;
@@ -70,17 +87,26 @@ bool Launchpad::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
             ReleaseCapture();
         return true;
     case WM_CAPTURECHANGED:
-        if (reinterpret_cast<HWND>(l) != surface_.Hwnd() && (down_ || dragging_ || pressed_ != -1)) {
-            DropLifted();
-            down_ = dragging_ = false;
-            pressed_ = -1;
-            page_ = std::clamp(int(std::lround(pageShown_)), 0, Pages() - 1);
-            surface_.Invalidate();
-        }
+        if (reinterpret_cast<HWND>(l) != surface_.Hwnd())
+            AbortActiveDrag();
         return true;
+    case WM_CANCELMODE:
+        if (GetCapture() == surface_.Hwnd())
+            ReleaseCapture();
+        AbortActiveDrag();
+        return false;
     case WM_RBUTTONUP: AppMenu(pt); return true;
-    case WM_MOUSEWHEEL: Wheel(GET_WHEEL_DELTA_WPARAM(w)); return true;
-    case WM_MOUSEHWHEEL: Wheel(-GET_WHEEL_DELTA_WPARAM(w)); return true;
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL: {
+        const int delta = m == WM_MOUSEWHEEL ? GET_WHEEL_DELTA_WPARAM(w) : -GET_WHEEL_DELTA_WPARAM(w);
+        const POINT contentPt = surface_.ScreenToContent(pt);
+        const float s = surface_.Scale();
+        const float cx = float(contentPt.x) / s, cy = float(contentPt.y) / s;
+        if (!closing_ && cx >= catBarRect_.left && cx < catBarRect_.right && cy >= catBarRect_.top && cy < catBarRect_.bottom && ScrollCategories(delta))
+            return true;
+        Wheel(delta);
+        return true;
+    }
     case WM_KEYDOWN: return Key(w);
     case WM_CHAR:
         Type(wchar_t(w));
@@ -99,7 +125,7 @@ bool Launchpad::ImeMessage(UINT m, WPARAM w, LPARAM l, LRESULT& result)
     switch (m) {
     case WM_IME_SETCONTEXT: result = DefWindowProcW(surface_.Hwnd(), m, w, l & ~LPARAM(ISC_SHOWUICOMPOSITIONWINDOW)); return true;
     case WM_IME_STARTCOMPOSITION:
-        searchFocused_ = true;
+        searchFocused_ = inlineEdit_ == InlineEdit::None;
         surface_.Invalidate();
         PlaceIme();
         result = 0;
@@ -115,7 +141,7 @@ bool Launchpad::ImeMessage(UINT m, WPARAM w, LPARAM l, LRESULT& result)
                 }
                 ImmReleaseContext(surface_.Hwnd(), imc);
             }
-            searchFocused_ = searchFocused_ || !composition_.empty();
+            searchFocused_ = inlineEdit_ == InlineEdit::None && (searchFocused_ || !composition_.empty());
         } else if (l == 0 || (l & GCS_RESULTSTR)) {
             composition_.clear();
         }
@@ -139,6 +165,18 @@ bool Launchpad::Key(WPARAM key)
 {
     if (closing_)
         return false;
+    if (inlineEdit_ != InlineEdit::None) {
+        if (key == VK_ESCAPE)
+            FinishInlineEdit(false);
+        else if (key == VK_RETURN)
+            FinishInlineEdit(true);
+        else if (key == VK_BACK && !nameDraft_.empty()) {
+            nameDraft_.pop_back();
+            PlaceIme();
+            surface_.Invalidate();
+        }
+        return true;
+    }
     const int n = int(Shown().size());
     auto move = [&](int dx, int dy) {
         int page = page_;
@@ -152,12 +190,15 @@ bool Launchpad::Key(WPARAM key)
             composition_.clear();
             searchFocused_ = false;
             Filter();
-        } else if (folderOpen_) {
-            ShowFolder(false);
+        } else if (!openFolder_.empty()) {
+            ShowFolder({});
+        } else if (Picking()) {
+            FinishPicking(false); // picking apps goes before Launchpad
         } else {
             Close(false);
         }
         break;
+    case VK_F2: StartFolderNaming(); return true;
     case VK_LEFT: move(-1, 0); break;
     case VK_RIGHT: move(1, 0); break;
     case VK_UP: move(0, -1); break;
@@ -179,10 +220,20 @@ bool Launchpad::Key(WPARAM key)
     return true;
 }
 
-// Typing goes to the search, wherever the pointer is (the IME's text arrives here too).
+// Typing goes to the active inline editor (folder or category name), otherwise to the search.
 void Launchpad::Type(wchar_t ch)
 {
-    if (closing_ || ch < 32 || ch == 127 || query_.size() >= 64)
+    if (closing_ || ch < 32 || ch == 127)
+        return;
+    if (inlineEdit_ != InlineEdit::None) {
+        if (nameDraft_.size() < 40) {
+            nameDraft_ += ch;
+            PlaceIme();
+            surface_.Invalidate();
+        }
+        return;
+    }
+    if (query_.size() >= 64)
         return;
     searchFocused_ = true;
     query_ += ch;
@@ -191,19 +242,38 @@ void Launchpad::Type(wchar_t ch)
     PlaceIme();
 }
 
+void Launchpad::AbortActiveDrag()
+{
+    if (!down_ && !dragging_ && pressed_ == -1 && lifted_ < 0)
+        return;
+    CancelDrag();
+    down_ = dragging_ = false;
+    touchPress_ = false;
+    pressed_ = -1;
+    SetPage(int(std::lround(pageShown_)));
+}
+
 void Launchpad::Press(POINT pt)
 {
     if (closing_)
         return;
     down_ = true;
     dragging_ = false;
+    touchPress_ = surface_.TouchDown();
     downPt_ = pt;
     dragFrom_ = pageShown_;
     dragSpeed_ = 0;
     dragMs_ = ClockMs();
     lastDragX_ = float(pt.x) / surface_.Scale();
     pressed_ = HitAt(pt);
-    searchFocused_ = pressed_ == kSearch;
+    if (inlineEdit_ != InlineEdit::None) {
+        const bool insideEdit = (inlineEdit_ == InlineEdit::Folder && pressed_ == kFolderTitle) ||
+                                (inlineEdit_ == InlineEdit::NewCategory && pressed_ == kCatEditBox) ||
+                                (inlineEdit_ == InlineEdit::RenameCategory && pressed_ == EditCategoryHitId());
+        if (!insideEdit)
+            FinishInlineEdit(true);
+    }
+    searchFocused_ = inlineEdit_ == InlineEdit::None && (pressed_ == kSearch || pressed_ == kSearchClear);
     surface_.Invalidate();
 }
 
@@ -213,10 +283,12 @@ void Launchpad::Drag(POINT pt)
         MoveLifted(pt);
         return;
     }
-    // An app pressed and moved past the system's drag distance lifts at once, as a start menu tile.
-    if (!dragging_ && pressed_ >= 0 && Arranging()) {
+    // A finger dragging on an icon turns pages; only mouse drag reorders icons.
+    if (!touchPress_ && !dragging_ && pressed_ >= 0 && Arranging()) {
         if (std::abs(pt.x - downPt_.x) > GetSystemMetrics(SM_CXDRAG) || std::abs(pt.y - downPt_.y) > GetSystemMetrics(SM_CYDRAG)) {
             Lift();
+            tipText_.clear();
+            tipRect_ = {};
             if (lifted_ >= 0)
                 MoveLifted(pt);
         }
@@ -228,6 +300,10 @@ void Launchpad::Drag(POINT pt)
     if (!dragging_) {
         dragging_ = true;
         pressed_ = -1; // a drag launches nothing and closes nothing
+        hover_ = -1;
+        hoverHit_ = kGlass;
+        tipText_.clear();
+        tipRect_ = {};
     }
     // The sheet follows the pointer; past the ends it gives only a little, as a rubber band.
     const float raw = dragFrom_ - dx / w_, end = float(Pages() - 1);
@@ -248,6 +324,7 @@ void Launchpad::Release(POINT pt)
     if (!down_)
         return;
     down_ = false;
+    touchPress_ = false;
     if (lifted_ >= 0) {
         DropLifted();
         return;
@@ -258,45 +335,207 @@ void Launchpad::Release(POINT pt)
         dragging_ = false;
         const float moved = float(pt.x - downPt_.x) / surface_.Scale() / w_;
         const int basePage = std::clamp(int(std::lround(dragFrom_)), 0, Pages() - 1);
-        page_ = SettlePageDrag(basePage, Pages(), moved, ClockMs() - dragMs_ > 120 ? 0.f : dragSpeed_);
+        SetPage(SettlePageDrag(basePage, Pages(), moved, ClockMs() - dragMs_ > 120 ? 0.f : dragSpeed_));
         pageSpeed_ = -dragSpeed_; // the glide goes on from the drag's pace
-        surface_.Invalidate();
         return;
     }
     const int at = HitAt(pt);
     if (was >= 0 && at == was)
         Launch(was);
-    else if (was <= -2 && was != kGlass && at == was)
+    else if (was == kSearchClear && at == kSearchClear) {
+        query_.clear();
+        composition_.clear();
+        Filter();
+    } else if (was == kFolderTitle && at == kFolderTitle && IsCustomFolder(openFolder_))
+        StartFolderNaming();
+    else if (was == kCatAdd && at == kCatAdd)
+        StartCategoryEdit(InlineEdit::NewCategory, {});
+    else if (was == kAddApps && at == kAddApps) {
+        if (activeCategory_ == kAllCategoryId)
+            PostAddCustomAppDialog();
+        else
+            StartPicking();
+    } else if ((was == kPickDone || was == kPickCancel) && at == was)
+        FinishPicking(was == kPickDone);
+    else if (was <= kCatBase && was > kCatEditBox && at == was) {
+        const int pillIdx = kCatBase - was;
+        if (pillIdx == 0)
+            ShowCategory(kAllCategoryId);
+        else if (pillIdx - 1 >= 0 && pillIdx - 1 < int(layout_.categories.size()))
+            ShowCategory(layout_.categories[size_t(pillIdx - 1)].id);
+    } else if (was <= -2 && was > kCatAdd && at == was)
         SetPage(-2 - was);
-    else if (was == kGlass && at == kGlass && folderOpen_ && query_.empty())
-        ShowFolder(false); // the empty glass around a folder's apps closes the folder
+    else if (was == kGlass && at == kGlass && !openFolder_.empty() && query_.empty())
+        ShowFolder({}); // the empty glass around a folder's apps closes the folder
     else if (was == kGlass && at == kGlass && full_)
         Close(false); // all of the screen: its empty glass is the outside
     surface_.Invalidate();
 }
 
-void Launchpad::AppMenu(POINT pt)
+void Launchpad::OutsideMouseDown(POINT screen)
 {
-    const int at = closing_ || down_ || lifted_ >= 0 ? kGlass : HitAt(pt);
-    if (at < 0 || size_t(at) >= Shown().size() || Shown()[size_t(at)].id == kFolderId || !onAppMenu)
+    // A menu of Launchpad's (an app's, a category's) closes itself; the press is for it.
+    if (!surface_.Visible() || closing_ || menuOpen_ || DialogOpen())
+        return;
+    const POINT p = surface_.ScreenToContent(screen);
+    const float s = surface_.Scale(), x = float(p.x) / s, y = float(p.y) / s;
+    if (x >= 0 && y >= 0 && x < w_ && y < h_)
+        return;
+    previous_ = nullptr; // the press puts the focus where it landed: do not take it back on close
+    Close(false);
+}
+
+void Launchpad::RestoreFocusAfterMenu()
+{
+    menuOpen_ = false;
+    if (!surface_.Visible() || closing_ || DialogOpen())
+        return;
+    DWORD pid = 0;
+    const HWND fg = GetForegroundWindow();
+    if (fg)
+        GetWindowThreadProcessId(fg, &pid);
+    if (!fg || pid == GetCurrentProcessId())
+        SetForegroundWindow(surface_.Hwnd());
+    else
+        Close(false);
+}
+
+void Launchpad::OpenFolderMenu(const std::wstring& folderId, POINT screen)
+{
+    if (!menu || !IsCustomFolder(folderId))
         return;
     menuOpen_ = true;
     hover_ = -1;
+    hoverHit_ = kGlass;
+    tipText_.clear();
+    tipRect_ = {};
     surface_.Invalidate();
-    onAppMenu(Shown()[size_t(at)], surface_.ContentToScreen(pt), [this](bool picked) {
-        menuOpen_ = false;
-        if (!surface_.Visible() || closing_)
-            return;
-        // Back to Launchpad, unless a row was picked or the click that closed the menu went elsewhere.
-        DWORD pid = 0;
-        const HWND fg = GetForegroundWindow();
-        if (fg)
-            GetWindowThreadProcessId(fg, &pid);
-        if (!picked && (!fg || pid == GetCurrentProcessId()))
-            SetForegroundWindow(surface_.Hwnd());
-        else
-            Close(false);
-    });
+    std::vector<MenuEntry> entries = {{Tr(L"Open"), 1}, {Tr(L"Rename"), 2}, {}, {Tr(L"Ungroup folder"), 3}};
+    menu->Open(
+        std::move(entries), screen, MenuPlace::Below,
+        [this, folderId](int cmd) {
+            if (cmd == 1)
+                ShowFolder(folderId);
+            else if (cmd == 2) {
+                ShowFolder(folderId);
+                StartFolderNaming();
+            } else if (cmd == 3)
+                UngroupFolder(folderId);
+        },
+        [this] { RestoreFocusAfterMenu(); });
+}
+
+void Launchpad::OpenBackgroundMenu(POINT screen)
+{
+    if (!menu)
+        return;
+    menuOpen_ = true;
+    hover_ = -1;
+    hoverHit_ = kGlass;
+    tipText_.clear();
+    tipRect_ = {};
+    surface_.Invalidate();
+    std::vector<MenuEntry> entries = {{Tr(L"Add app…"), 4}, {}, {Tr(L"New category"), 2}, {Tr(L"Reset default categories"), 3}};
+    std::vector<std::wstring> hiddenIds;
+    if (!layout_.hidden.empty()) {
+        entries.push_back({});
+        entries.push_back({Tr(L"Removed from Launchpad"), 0, false, false, true});
+        const size_t limit = std::min<size_t>(12, layout_.hidden.size());
+        for (size_t i = 0; i < limit; ++i) {
+            const std::wstring& id = layout_.hidden[i];
+            auto it = std::ranges::find(apps_, id, &CatalogApp::id);
+            hiddenIds.push_back(id);
+            entries.push_back({it != apps_.end() ? it->name : id, 100 + int(i)});
+        }
+        entries.push_back({});
+        entries.push_back({Tr(L"Restore all removed apps"), 1});
+    }
+    menu->Open(
+        std::move(entries), screen, MenuPlace::Below,
+        [this, hiddenIds = std::move(hiddenIds)](int cmd) {
+            if (cmd == 1)
+                RestoreAllHidden();
+            else if (cmd == 2)
+                StartCategoryEdit(InlineEdit::NewCategory, {});
+            else if (cmd == 3)
+                ResetDefaultCategories();
+            else if (cmd == 4)
+                PostAddCustomAppDialog();
+            else if (cmd >= 100 && size_t(cmd - 100) < hiddenIds.size())
+                RestoreApp(hiddenIds[size_t(cmd - 100)]);
+        },
+        [this] { RestoreFocusAfterMenu(); });
+}
+
+void Launchpad::AppMenu(POINT pt)
+{
+    if (Picking())
+        return; // choosing apps: a press ticks, nothing else
+    const int at = closing_ || down_ || lifted_ >= 0 ? kGlass : HitAt(pt);
+    const POINT screen = surface_.ContentToScreen(pt);
+    if (at <= kCatBase && at > kCatEditBox) {
+        if (!closing_ && !down_ && lifted_ < 0 && query_.empty() && openFolder_.empty()) {
+            const int pillIdx = kCatBase - at;
+            if (pillIdx == 0)
+                OpenCategoryMenu(-1, screen);
+            else if (pillIdx - 1 >= 0 && pillIdx - 1 < int(layout_.categories.size()))
+                OpenCategoryMenu(pillIdx - 1, screen);
+        }
+        return;
+    }
+    if (at == kGlass) {
+        if (!closing_ && !down_ && lifted_ < 0 && query_.empty() && openFolder_.empty())
+            OpenBackgroundMenu(screen);
+        return;
+    }
+    if (at < 0 || size_t(at) >= Shown().size())
+        return;
+    const CatalogApp app = Shown()[size_t(at)];
+    if (IsCustomFolder(app.id)) {
+        OpenFolderMenu(app.id, screen);
+        return;
+    }
+    if (FolderApps(app.id) != nullptr || !onAppMenu)
+        return;
+    std::vector<AppMenuExtra> extras;
+    if (IsCustomFolder(openFolder_))
+        extras.push_back({Tr(L"Remove from folder"), [this, f = openFolder_, id = app.id] { RemoveAppFromFolder(f, id); }, true, true});
+    if (activeCategory_ != kAllCategoryId)
+        extras.push_back(
+            {Tr(L"Remove from this category"), [this, cid = activeCategory_, id = app.id] { RemoveAppFromCategory(cid, id); }, extras.empty(), true});
+    bool addedCatHeaderSep = false;
+    for (const LaunchpadCategory& cat : layout_.categories) {
+        if (cat.id == activeCategory_ || AppInLaunchpadCategory(app, StartFolderFor(app.id), cat))
+            continue;
+        const std::wstring catTitle = CategoryTitle(cat);
+        const bool sep = !addedCatHeaderSep && (extras.empty() || activeCategory_ != kAllCategoryId || IsCustomFolder(openFolder_));
+        addedCatHeaderSep = true;
+        extras.push_back({TrFormat(L"Add to %s", catTitle.c_str()), [this, cid = cat.id, id = app.id] { AddAppToCategory(cid, id); }, sep, true});
+    }
+    extras.push_back({Tr(L"Remove from Launchpad"), [this, app] { HideApp(app); }, true, true});
+    menuOpen_ = true;
+    hover_ = -1;
+    hoverHit_ = kGlass;
+    tipText_.clear();
+    tipRect_ = {};
+    surface_.Invalidate();
+    onAppMenu(
+        app, screen,
+        [this](bool picked) {
+            menuOpen_ = false;
+            if (!surface_.Visible() || closing_)
+                return;
+            // Back to Launchpad, unless a row was picked or the click that closed the menu went elsewhere.
+            DWORD pid = 0;
+            const HWND fg = GetForegroundWindow();
+            if (fg)
+                GetWindowThreadProcessId(fg, &pid);
+            if (!picked && (!fg || pid == GetCurrentProcessId()))
+                SetForegroundWindow(surface_.Hwnd());
+            else
+                Close(false);
+        },
+        std::move(extras));
 }
 
 void Launchpad::Wheel(int delta)
@@ -307,11 +546,23 @@ void Launchpad::Wheel(int delta)
     // A notch is a page; precision touchpads add up to one.
     while (wheel_ >= WHEEL_DELTA) {
         wheel_ -= WHEEL_DELTA;
+        hover_ = -1;
+        hoverHit_ = kGlass;
+        tipText_.clear();
+        tipRect_ = {};
         SetPage(page_ - 1);
+        if (lifted_ >= 0)
+            UpdateDragTarget();
     }
     while (wheel_ <= -WHEEL_DELTA) {
         wheel_ += WHEEL_DELTA;
+        hover_ = -1;
+        hoverHit_ = kGlass;
+        tipText_.clear();
+        tipRect_ = {};
         SetPage(page_ + 1);
+        if (lifted_ >= 0)
+            UpdateDragTarget();
     }
 }
 
@@ -327,7 +578,16 @@ int Launchpad::HitAt(POINT pt) const
 
 void Launchpad::SetPage(int page)
 {
-    page_ = std::clamp(page, 0, Pages() - 1);
+    const int next = std::clamp(page, 0, Pages() - 1);
+    if (next != page_) {
+        page_ = next;
+        sel_ = SelectionOnPage(sel_, Shown().size(), page_, grid_.perPage);
+        hover_ = -1;
+        hoverHit_ = kGlass;
+        tipText_.clear();
+        tipRect_ = {};
+        UpdatePageTargets(true);
+    }
     surface_.Invalidate();
 }
 
@@ -336,8 +596,12 @@ void Launchpad::Launch(int index)
     if (index < 0 || size_t(index) >= Shown().size())
         return;
     const CatalogApp app = Shown()[size_t(index)];
-    if (app.id == kFolderId) {
-        ShowFolder(true);
+    if (FolderApps(app.id) != nullptr) {
+        ShowFolder(app.id);
+        return;
+    }
+    if (Picking()) {
+        TogglePicked(app.id);
         return;
     }
     Close(true);
@@ -352,8 +616,11 @@ void Launchpad::PlaceIme()
         RECT win{};
         GetWindowRect(hwnd, &win);
         const RECT content = surface_.Rect();
-        const D2D1_RECT_F field = SearchRect();
-        const float s = surface_.Scale(), x = caretX_ > 0 ? caretX_ : field.left + 36, y = field.bottom + 4;
+        const bool editing = inlineEdit_ != InlineEdit::None;
+        const D2D1_RECT_F field = inlineEdit_ == InlineEdit::Folder ? folderTitleRect_ : editing ? catEditRect_ : SearchRect();
+        const float s = surface_.Scale();
+        const float x = editing ? (field.left + field.right) * 0.5f : caretX_ > 0 ? caretX_ : field.left + 36;
+        const float y = field.bottom + 4;
         const POINT pos{content.left - win.left + LONG(x * s), content.top - win.top + LONG(y * s)};
         COMPOSITIONFORM cf{};
         cf.dwStyle = CFS_POINT;
@@ -363,6 +630,157 @@ void Launchpad::PlaceIme()
         ImmSetCandidateWindow(imc, &cand);
         ImmReleaseContext(hwnd, imc);
     }
+}
+
+void Launchpad::PostAddCustomAppDialog()
+{
+    if (surface_.Hwnd())
+        PostMessageW(surface_.Hwnd(), kAddAppMsg, 0, 0);
+}
+
+std::vector<std::wstring> Launchpad::BrowseCustomAppPaths(bool& foreignForeground)
+{
+    foreignForeground = false;
+    struct DialogScope {
+        std::shared_ptr<bool> open;
+        std::shared_ptr<bool> alive;
+        HWND hwnd;
+        bool& foreign;
+        explicit DialogScope(std::shared_ptr<bool> o, std::shared_ptr<bool> a, HWND h, bool& f) : open(std::move(o)), alive(std::move(a)), hwnd(h), foreign(f)
+        {
+            if (open)
+                *open = true;
+            if (hwnd && IsWindow(hwnd))
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        ~DialogScope()
+        {
+            if (open)
+                *open = false;
+            if (!alive || !*alive || !hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd))
+                return;
+            DWORD fgPid = 0;
+            const HWND fg = GetForegroundWindow();
+            if (fg)
+                GetWindowThreadProcessId(fg, &fgPid);
+            if (fg && fgPid != GetCurrentProcessId()) {
+                foreign = true;
+                return;
+            }
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (!SetForegroundWindow(hwnd) || GetForegroundWindow() != hwnd)
+                SwitchToThisWindow(hwnd, TRUE);
+        }
+        DialogScope(const DialogScope&) = delete;
+        DialogScope& operator=(const DialogScope&) = delete;
+    };
+
+    std::vector<std::wstring> selectedPaths;
+    const DialogScope guard{dialogState_, alive_, surface_.Hwnd(), foreignForeground};
+    winrt::com_ptr<IFileOpenDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(dialog.put()))))
+        return selectedPaths;
+    FILEOPENDIALOGOPTIONS opts = 0;
+    dialog->GetOptions(&opts);
+    dialog->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS | FOS_NOCHANGEDIR | FOS_ALLOWMULTISELECT);
+    dialog->SetTitle(Tr(L"Add apps"));
+    const COMDLG_FILTERSPEC filters[] = {{Tr(L"Apps"), L"*.exe;*.lnk;*.bat;*.cmd;*.msc;*.appref-ms"}};
+    dialog->SetFileTypes(1, filters);
+    if (FAILED(dialog->Show(surface_.Hwnd())))
+        return selectedPaths;
+    winrt::com_ptr<IShellItemArray> items;
+    DWORD count = 0;
+    if (FAILED(dialog->GetResults(items.put())) || !items || FAILED(items->GetCount(&count)))
+        return selectedPaths;
+    for (DWORD i = 0; i < count; ++i) {
+        winrt::com_ptr<IShellItem> item;
+        PWSTR path = nullptr;
+        if (SUCCEEDED(items->GetItemAt(i, item.put())) && item && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path && *path)
+            selectedPaths.emplace_back(path);
+        if (path)
+            CoTaskMemFree(path);
+    }
+    return selectedPaths;
+}
+
+void Launchpad::CommitCustomApps(const std::vector<std::wstring>& selectedPaths)
+{
+    std::vector<CatalogApp> launchableCatalog = catalog_.Apps();
+    std::erase_if(launchableCatalog, [](const CatalogApp& a) { return !AppCatalog::IsLaunchable(a); });
+    std::wstring lastAddedId;
+    bool changed = false;
+    bool categoryChanged = false;
+    for (const std::wstring& path : selectedPaths) {
+        const DWORD attrs = GetFileAttributesW(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
+            continue;
+        changed |= std::erase_if(layout_.hidden, [&](const std::wstring& hiddenId) { return SameLaunchpadId(hiddenId, path); }) > 0;
+        std::wstring appId = path;
+        const auto existingCatalog = std::ranges::find_if(launchableCatalog, [&](const CatalogApp& a) { return SameLaunchpadId(a.id, path); });
+        const auto existingCustom = std::ranges::find_if(layout_.customApps, [&](const LaunchpadCustomApp& c) { return SameLaunchpadId(c.path, path); });
+        if (existingCatalog != launchableCatalog.end()) {
+            appId = existingCatalog->id;
+        } else if (existingCustom != layout_.customApps.end()) {
+            appId = existingCustom->path;
+        } else {
+            if (layout_.customApps.size() >= 256)
+                break;
+            const CatalogApp custom = BuildCustomCatalogApp(path);
+            const std::wstring savedTarget = (!custom.target.empty() && !SameLaunchpadId(custom.target, custom.id)) ? custom.target : std::wstring{};
+            layout_.customApps.push_back({custom.id, custom.name, savedTarget, custom.args, custom.aumid, custom.workDir});
+            appId = custom.id;
+            changed = true;
+        }
+        if (activeCategory_ != kAllCategoryId && ActiveCategory()) {
+            AddAppToCategory(activeCategory_, appId, false);
+            categoryChanged = changed = true;
+        }
+        const bool inFolders = std::ranges::any_of(layout_.folders, [&](const LaunchpadFolder& f) {
+            return std::ranges::any_of(f.apps, [&](const std::wstring& id) { return SameLaunchpadId(id, appId); });
+        });
+        if (!layout_.order.empty() && !inFolders && std::ranges::none_of(layout_.order, [&](const std::wstring& id) { return SameLaunchpadId(id, appId); })) {
+            layout_.order.push_back(appId);
+            changed = true;
+        }
+        lastAddedId = std::move(appId);
+    }
+    if (!changed && lastAddedId.empty())
+        return;
+    if (changed) {
+        SaveLayout(categoryChanged);
+        apps_ = LaunchableApps();
+        Split();
+        if (!openFolder_.empty() && (!FolderApps(openFolder_) || FolderApps(openFolder_)->empty()))
+            openFolder_.clear();
+        if (!query_.empty())
+            Filter();
+    }
+    if (!lastAddedId.empty() && query_.empty() && openFolder_.empty()) {
+        const auto it = std::ranges::find_if(tiles_, [&](const CatalogApp& a) { return SameLaunchpadId(a.id, lastAddedId); });
+        if (it != tiles_.end())
+            page_ = std::clamp(int(it - tiles_.begin()) / std::max(1, grid_.perPage), 0, Pages() - 1);
+    } else {
+        page_ = std::clamp(page_, 0, Pages() - 1);
+    }
+    pageShown_ = float(page_);
+    pageSpeed_ = 0;
+    UpdatePageTargets(true);
+    surface_.Invalidate();
+}
+
+void Launchpad::AddCustomAppFromExplorer()
+{
+    if (closing_ || DialogOpen() || !surface_.Visible())
+        return;
+    const std::shared_ptr<bool> alive = alive_;
+    bool foreignForeground = false;
+    const std::vector<std::wstring> selectedPaths = BrowseCustomAppPaths(foreignForeground);
+    if (!*alive)
+        return;
+    if (!selectedPaths.empty() && surface_.Visible() && !closing_)
+        CommitCustomApps(selectedPaths);
+    if (foreignForeground && surface_.Visible() && !closing_)
+        Close(false);
 }
 
 } // namespace atrium

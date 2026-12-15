@@ -1,6 +1,8 @@
 // A notification as every source delivers it and the cards show it.
 #pragma once
 
+#include "icon_image.h"
+
 #include <windows.h>
 
 #include <cstdint>
@@ -21,6 +23,11 @@ struct Notice {
     ULONGLONG time = 0;      // GetTickCount64 of the latest update
     int count = 1;           // merged notices
     bool unread = true;
+    bool countUnread = true; // false for transient status/error toasts that should not bump the bell badge
+    bool popupSuppressed = false;
+    DWORD pid = 0;                 // sender process id when known (multi-instance isolation)
+    std::wstring trayHostKey;      // hosted tray icon key when originated from a tray flash
+    IconImage icon;                // resolved app logo for the notification card (empty = text-only)
 };
 
 } // namespace atrium

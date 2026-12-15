@@ -1,10 +1,10 @@
 // Bar layout: monitor/DPI/edge resolution, geometry and overflow fitting,
 // scene/hit-target building with icon caching, and window/AppBar placement.
 #include "bar.h"
-#include "bar_entries.h"
 
 #include "clock.h"
 #include "render/ui_font.h"
+#include "shell/shell_taskbar.h"
 
 #include <shellscalingapi.h>
 
@@ -178,7 +178,7 @@ bool Bar::ResolveLayoutTarget(RelayoutTarget& out)
     return true;
 }
 
-void Bar::FitAppStrip(LayoutMetrics& m, float scale, int screenW, int maxW, int rightPlates, int statusExtra)
+void Bar::FitAppStrip(LayoutMetrics& m, float scale, int screenW, int maxW, int rightPlates, int statusSlots)
 {
     const Settings& st = settings_;
     const int total = int(items_.size());
@@ -187,10 +187,12 @@ void Bar::FitAppStrip(LayoutMetrics& m, float scale, int screenW, int maxW, int 
     auto padFor = [&](int p) { return (m.barH - p) / 2 + Px(4, scale); }; // ends: plate gap plus a little air
     auto contentWidth = [&](int count, int p, int g, bool overflow) {
         int slots = count + (overflow ? 1 : 0);
-        int w = 2 * padFor(p) + p + 2 * g + (st.showLaunchpad ? p + g : 0); // logo (and Launchpad) and the air after it
+        const int leftCount = int(st.showStart) + int(st.LaunchpadOnTaskbar()) + int(st.SpotlightOnTaskbar());
+        const int prefix = leftCount > 0 ? leftCount * p + (leftCount + 1) * g : 0;
+        int w = 2 * padFor(p) + prefix;                                    // logo / Launchpad and the air after
         w += slots ? slots * p + (slots - 1) * g : 0;                      // apps
         if (m.rightCount)
-            w += 2 * m.sepGap + p * rightPlates + (m.showStatus ? statusExtra : 0) + m.clockW + m.deskW + (m.rightCount - 1) * g;
+            w += 2 * m.sepGap + p * rightPlates + (m.showStatus ? statusSlots * (p + g) : 0) + m.clockW + m.deskW + (m.rightCount - 1) * g;
         return std::max(w, m.barH * 2);
     };
     // Too many apps: tighten the gaps, then the plates; what still does not fit
@@ -239,7 +241,9 @@ Bar::LayoutMetrics Bar::ComputeLayoutMetrics(const RelayoutTarget& target)
     m.barH = Px(st.height, s);
     m.icon = std::clamp(Px(st.iconSize, s), Px(12, s), m.barH - Px(16, s));
     m.plate = std::max(m.icon + Px(4, s), std::min(m.barH - Px(12, s), int(std::lround(m.icon * 1.55))));
-    m.gap = std::max(Px(4, s), int(std::lround(m.icon * 0.18)));
+    // The gap between plates is the user's (two to forty DIP); a bar with too many
+    // apps still tightens it before the plates, and only then overflows.
+    m.gap = std::max(Px(2, s), Px(st.iconSpacing, s));
     m.sepGap = Px(8, s);
     m.mag = float(std::clamp(st.magnify, 1.0, 2.0));
 
@@ -250,8 +254,9 @@ Bar::LayoutMetrics Bar::ComputeLayoutMetrics(const RelayoutTarget& target)
         m.clockW = MeasureClockBlockWidth(dwrite_.get(), target.edge, s, m.timePx, m.datePx, st.showClockSeconds, ClockStrings);
 
     // Left to right: [logo] [apps ... (overflow)] | [tray] [input method] [status] [clock] [bell].
-    // The status entry as three icons (statusStyle) is wider than a plate by about an icon.
-    const int statusExtra = st.statusStyle == L"icons" ? int(std::lround(m.icon * 1.3f)) : 0;
+    // The status entry as icons (statusStyle): one entry, as wide as its icons would be as apps
+    // (a plate each, the bar's gap between): the network, and the speaker and the battery where there are.
+    const int statusSlots = st.statusStyle == L"icons" ? int(status_.audio) + int(status_.battery) : 0;
     // Show Desktop: a narrow slot at the bar's right end, a thin line in it, as the system taskbar's.
     m.deskW = m.showDesktop ? std::max(Px(10, s), int(std::lround(m.icon * 0.45))) : 0;
     const int rightPlates = int(m.showStacks) + int(m.showTray) + int(m.showIme) + int(m.showStatus) + int(m.showMusic) + int(m.showNotifications);
@@ -260,9 +265,10 @@ Bar::LayoutMetrics Bar::ComputeLayoutMetrics(const RelayoutTarget& target)
 
     const EdgeFrame wa{target.edge, target.mi.rcWork};
     const int screenW = int(wa.Along()) - 2 * m.inset;
-    const int maxW = std::max(m.barH * 2, std::min(Px(st.width, s), screenW - StretchForMagnify(m.mag, m.plate, m.gap)));
-    FitAppStrip(m, s, screenW, maxW, rightPlates, statusExtra);
-    m.statusW = m.plate + statusExtra;
+    const int displayMaxW = std::max(m.barH * 2, screenW - StretchForMagnify(m.mag, m.plate, m.gap));
+    const int maxW = st.autoWidth ? displayMaxW : std::max(m.barH * 2, std::min(Px(st.width, s), displayMaxW));
+    FitAppStrip(m, s, screenW, maxW, rightPlates, statusSlots);
+    m.statusW = m.plate + statusSlots * (m.plate + m.gap);
     m.v = (m.barH - m.plate) / 2;
     m.pitch = m.plate + m.gap;
     m.radius = std::min(Px(st.cornerRadius, s), std::min(m.barW, m.barH) / 2);
@@ -271,8 +277,19 @@ Bar::LayoutMetrics Bar::ComputeLayoutMetrics(const RelayoutTarget& target)
     // sides half of the magnified stretch; above, the raised glass and magnified or hopping icons.
     m.range = float(m.pitch) * 2.3f;
     const int stretch = StretchForMagnify(m.mag, m.plate, m.gap);
-    // The window keeps the width of the widest bar the settings allow, and the bar sits centred in it.
-    const int roomW = std::max(m.barW, maxW);
+    // Keep room around the bar (stepped hysteresis when autoWidth is on, fixed maxW otherwise), centred in the window.
+    if (target.monitorChanged || target.edge != edge_ || st.autoWidth != lastAutoWidth_)
+        roomW_ = 0;
+    lastAutoWidth_ = st.autoWidth;
+    int roomW = 0;
+    if (!st.autoWidth) {
+        roomW = std::max(m.barW, maxW);
+        roomW_ = roomW;
+    } else {
+        const int step = std::max(m.pitch * 4, Px(320, s));
+        roomW = ChooseAutoBarRoomWidth(roomW_, m.barW, maxW, step);
+        roomW_ = roomW;
+    }
     const int side = m.inset + (stretch + 1) / 2 + (stretch ? Px(2, s) : 0);
     m.insetX = side + (roomW - m.barW) / 2;
     const int lift = std::max(int(std::ceil(float(m.icon) * (m.mag - 1))), int(std::ceil(float(m.icon) * 0.55f)));
@@ -284,11 +301,11 @@ Bar::LayoutMetrics Bar::ComputeLayoutMetrics(const RelayoutTarget& target)
     m.insetTop = std::max(m.inset + glassRise, m.rise);
 
     m.winW = roomW + 2 * side;
-    m.winH = m.barH + m.insetTop + m.inset;
     const int margin = Px(st.margin, s);
+    m.winH = BarWindowHeight(m.barH, m.insetTop, m.inset, margin);
     // "Always shown": the bar keeps its strip of the screen as an app bar.
-    m.reserve = visible_ && st.bar && st.autoHide == L"never" && st.barReserve ? margin + m.barH : 0;
-    const int ownReserve = appBar_ && appBarMonitor_ == target.mon && appBarEdge_ == target.edge ? appBarReserved_ : 0;
+    m.reserve = visible_ && st.bar && st.autoHide == L"never" && st.barReserve ? BarReservePx(m.barH, margin) : 0;
+    const int ownReserve = appBar_.ReservedOn(target.mon, target.edge);
     m.win = PlaceBarWindow({target.edge, target.mi.rcMonitor, target.mi.rcWork, m.winW, m.winH, m.barH, margin, m.insetTop, st.hideTaskbar, ownReserve});
     return m;
 }
@@ -346,6 +363,37 @@ void Bar::ResolveTaskIcon(const TaskItem& t, int iconPx, std::map<std::wstring, 
     }
 }
 
+// The right-hand group on the scene: each entry a plate (the status entry and Show Desktop as wide as
+// they are), its hit cell splitting the gaps; the last one reaches to the bar's very end.
+void Bar::PlaceRight(BarScene& scene, const std::array<RightEntry, 8>& right, const EntryMetrics& m, float timePx, float datePx)
+{
+    const RightEntry* last = nullptr;
+    for (const auto& e : right)
+        last = e.shown && !last ? &e : last;
+    for (const auto& e : right) {
+        if (!e.shown)
+            continue;
+        hits_.push_back({e.key, RECT{e.left - m.gap / 2, m.hitTop, &e == last ? m.barEnd : e.left + e.width + m.gap / 2, m.hitBottom}});
+        const D2D1_RECT_F plate = D2D1::RectF(float(e.left), m.plateTop, float(e.left + e.width), m.plateTop + float(m.plate));
+        if (e.key == kClockKey) {
+            scene.clock = plate;
+            scene.timePx = timePx;
+            scene.datePx = datePx;
+            continue;
+        }
+        SceneItem it;
+        it.key = e.key;
+        it.symbol = e.symbol;
+        it.plate = plate;
+        // The icon's square centred on the plate; a wider entry draws across its slot.
+        const bool square = e.width == m.plate;
+        const float il = square ? float(e.left) + float(m.plate - m.icon) / 2 : float(e.left), iw = square ? float(m.icon) : float(e.width);
+        it.icon = D2D1::RectF(il, m.iconTop, il + iw, m.iconTop + float(m.icon));
+        it.badge = e.key == kNotifyKey ? unread_ : 0;
+        scene.extras.push_back(std::move(it));
+    }
+}
+
 void Bar::BuildLayoutScene(const RelayoutTarget& target, const LayoutMetrics& m)
 {
     int dragIndex = -1;
@@ -362,13 +410,13 @@ void Bar::BuildLayoutScene(const RelayoutTarget& target, const LayoutMetrics& m)
     const int hitTop = 0, hitBottom = m.insetTop + m.barH;
     const float plateTop = float(m.insetTop + m.v);
     const float iconTop = float(m.insetTop) + float(m.barH - m.icon) / 2;
-    auto entry = [&](const wchar_t* key, int left, const wchar_t* glyph) {
+    auto entry = [&](const wchar_t* key, int left, std::optional<Icon> symbol) {
         SceneItem it;
         it.key = key;
         it.plate = D2D1::RectF(float(left), plateTop, float(left + m.plate), plateTop + float(m.plate));
         float il = float(left) + float(m.plate - m.icon) / 2;
         it.icon = D2D1::RectF(il, iconTop, il + float(m.icon), iconTop + float(m.icon));
-        it.glyph = glyph;
+        it.symbol = symbol;
         return it;
     };
     const int startLeft = m.insetX + m.pad;
@@ -381,28 +429,34 @@ void Bar::BuildLayoutScene(const RelayoutTarget& target, const LayoutMetrics& m)
         cursor -= m.gap;
         return left;
     };
-    std::array<RightEntry, 8> right{{{kDesktopKey, m.deskW, L"", m.showDesktop},
-                                     {kNotifyKey, m.plate, L"\uEA8F", m.showNotifications},
-                                     {kClockKey, m.clockW, L"", m.clockW != 0},
-                                     {kMusicKey, m.plate, L"", m.showMusic},
-                                     {kStatusKey, m.statusW, L"", m.showStatus},
-                                     {kImeKey, m.plate, L"", m.showIme},
-                                     {kTrayKey, m.plate, L"\uE70E", m.showTray},
-                                     {kStacksKey, m.plate, L"", m.showStacks}}};
+    std::array<RightEntry, 8> right{{{kDesktopKey, m.deskW, std::nullopt, m.showDesktop},
+                                     {kNotifyKey, m.plate, dnd_ ? Icon::BellOff : Icon::Bell, m.showNotifications},
+                                     {kClockKey, m.clockW, std::nullopt, m.clockW != 0},
+                                     {kMusicKey, m.plate, std::nullopt, m.showMusic},
+                                     {kStatusKey, m.statusW, std::nullopt, m.showStatus},
+                                     {kImeKey, m.plate, std::nullopt, m.showIme},
+                                     {kTrayKey, m.plate, Icon::ChevronUp, m.showTray},
+                                     {kStacksKey, m.plate, std::nullopt, m.showStacks}}};
     for (auto& e : right)
         e.left = rightSlot(e.width, e.shown);
     const int rightLeft = m.rightCount ? cursor + m.gap : m.insetX + m.barW - m.pad;
-    const int launchLeft = startLeft + m.plate + m.gap; // Launchpad, one slot right of the logo
-    const int appsMin = (settings_.showLaunchpad ? launchLeft : startLeft) + m.plate + 2 * m.gap;
+    const int leftCount = int(settings_.showStart) + int(settings_.LaunchpadOnTaskbar()) + int(settings_.SpotlightOnTaskbar());
+    const int appsMin = leftCount > 0 ? startLeft + leftCount * m.plate + (leftCount + 1) * m.gap : startLeft;
     const int slots = m.shownApps + (m.overflow ? 1 : 0);
     const int appsW = slots ? slots * m.plate + (slots - 1) * m.gap : 0;
     // Apps are centred in the space between the logo and the separator (matters when autoWidth is off).
     const int appsLeft = appsMin + std::max(0, (rightLeft - 2 * m.groupGap - appsMin - appsW) / 2);
-    scene.extras.push_back(entry(kStartKey, startLeft, L""));
-    hits_.push_back({kStartKey, RECT{m.insetX, hitTop, (settings_.showLaunchpad ? launchLeft : appsMin) - m.gap / 2, hitBottom}});
-    if (settings_.showLaunchpad) {
-        scene.extras.push_back(entry(kLaunchpadKey, launchLeft, L""));
-        hits_.push_back({kLaunchpadKey, RECT{launchLeft - m.gap / 2, hitTop, appsMin - m.gap / 2, hitBottom}});
+    int leftIdx = 0;
+    for (auto [key, enabled] : {std::pair{kStartKey, settings_.showStart}, std::pair{kLaunchpadKey, settings_.LaunchpadOnTaskbar()},
+                                std::pair{kSpotlightKey, settings_.SpotlightOnTaskbar()}}) {
+        if (!enabled)
+            continue;
+        const int left = startLeft + leftIdx * (m.plate + m.gap);
+        scene.extras.push_back(entry(key, left, std::nullopt));
+        const int hitL = leftIdx == 0 ? m.insetX : left - m.gap / 2;
+        const int hitR = (leftIdx + 1 == leftCount) ? appsMin - m.gap / 2 : left + m.plate + m.gap - m.gap / 2;
+        hits_.push_back({key, RECT{hitL, hitTop, hitR, hitBottom}});
+        ++leftIdx;
     }
     // Icons are rendered for their magnified size, so they stay sharp when they grow.
     const int iconPx = int(std::lround(float(m.icon) * m.mag));
@@ -432,7 +486,7 @@ void Bar::BuildLayoutScene(const RelayoutTarget& target, const LayoutMetrics& m)
     }
     if (m.overflow) {
         int left = appsLeft + m.shownApps * m.pitch;
-        scene.extras.push_back(entry(kMoreKey, left, L"\uE712"));
+        scene.extras.push_back(entry(kMoreKey, left, Icon::Dots));
         hits_.push_back({kMoreKey, RECT{left - m.gap / 2, hitTop, left + m.plate + m.gap / 2, hitBottom}});
     }
     icons_ = std::move(keep);
@@ -443,6 +497,7 @@ void Bar::BuildLayoutScene(const RelayoutTarget& target, const LayoutMetrics& m)
     scene.separatorX = m.rightCount ? float(rightLeft - m.sepGap) : -1;
     scene.status = status_;
     scene.statusIcons = settings_.statusStyle == L"icons";
+    scene.statusPitch = float(m.pitch);
     PlaceRight(scene, right, EntryMetrics{m.plate, m.gap, m.icon, hitTop, hitBottom, m.insetX + m.barW, plateTop, iconTop}, m.timePx, m.datePx);
     if (!scene.hoverKey.empty() && std::ranges::none_of(hits_, [&](const Hit& h) { return h.key == scene.hoverKey; }))
         scene.hoverKey.clear(); // the hovered app went away
@@ -455,25 +510,40 @@ void Bar::BuildLayoutScene(const RelayoutTarget& target, const LayoutMetrics& m)
 
 void Bar::ApplyLayout(const RelayoutTarget& target, const LayoutMetrics& m)
 {
-    // The window only changes when the bar's size does (not on every drag move).
-    const bool shown = visible_ && !slidOut_;
-    if (!dragging_ || !EqualRect(&m.win, &applied_) || shown != appliedVisible_)
-        PlaceWindows(m.win, shown);
+    const bool settleBeforeShow = !appliedVisible_ && visible_ && !slidOut_;
     window_ = m.win;
     monitor_ = target.mi.rcMonitor;
     hmonitor_ = target.mon;
-    UpdateAppBar(target.mon, target.mi.rcMonitor, m.reserve);
     scale_ = target.scale;
     insetX_ = m.insetX;
     insetTop_ = m.insetTop;
     rise_ = m.rise;
     radius_ = m.radius;
+    if (settleBeforeShow) {
+        // Settle fullscreen/game auto-hide before showing any window or publishing the first render snapshot.
+        UpdateCover();
+    }
+    // The window only changes when the bar's size does (not on every drag move).
+    const bool shown = visible_ && !slidOut_;
+    if ((shown || appliedVisible_) && (!dragging_ || !EqualRect(&m.win, &applied_) || shown != appliedVisible_))
+        PlaceWindows(m.win, shown);
+    UpdateAppBar(target.mon, target.mi.rcMonitor, m.reserve);
+    if (shown && !belowTray_ && (GetWindowLongPtrW(visual_, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+        const bool allowFs = revealed_ || (settings_.autoHide == L"never" && !settings_.barFullscreenHide);
+        if (!ScanAboveVisual(m.win, ShellTaskbar(), allowFs).ignoredCover)
+            Raise();
+    }
     SetRegion(regionExtended_);
     UpdateTooltips();
     Publish();
+    if (visible_ && settings_.barDodge && settings_.autoHide != L"always" && !coverPending_ && input_) {
+        coverPending_ = true;
+        SetTimer(input_, kCoverTimer, kCoverMs, nullptr);
+    }
     if (target.monitorChanged)
         onMonitorChanged();
     onItemsChanged();
+    onDropLayoutChanged();
 }
 
 void Bar::Relayout()

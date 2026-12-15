@@ -2,32 +2,16 @@
 
 #include "log.h"
 #include "shell/keyboard_hook.h"
+#include "shell/process_integrity.h"
+
+#include <dwmapi.h>
+#include <winrt/base.h>
+
+#include <iterator>
 
 namespace atrium {
 
 namespace {
-
-// The window in front runs elevated: keys Atrium sends would not reach it.
-bool ForegroundElevated()
-{
-    DWORD pid = 0;
-    HWND fg = GetForegroundWindow();
-    if (!fg || !GetWindowThreadProcessId(fg, &pid) || !pid)
-        return false;
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process)
-        return true;
-    bool elevated = true; // its token closed to us: elevated (or protected)
-    HANDLE token = nullptr;
-    if (OpenProcessToken(process, TOKEN_QUERY, &token)) {
-        TOKEN_ELEVATION e{};
-        DWORD size = 0;
-        elevated = GetTokenInformation(token, TokenElevation, &e, sizeof(e), &size) && e.TokenIsElevated;
-        CloseHandle(token);
-    }
-    CloseHandle(process);
-    return elevated;
-}
 
 INPUT Key(DWORD vk, DWORD scan, bool extended)
 {
@@ -42,6 +26,30 @@ INPUT Key(DWORD vk, DWORD scan, bool extended)
 
 } // namespace
 
+bool IsSystemStartMenuWindow(HWND window)
+{
+    if (!window || !IsWindowVisible(window))
+        return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0)
+        return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (!pid || pid == GetCurrentProcessId())
+        return false;
+    winrt::handle proc{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
+    if (!proc)
+        return false;
+    wchar_t path[MAX_PATH * 4];
+    DWORD len = DWORD(std::size(path));
+    if (!QueryFullProcessImageNameW(proc.get(), 0, path, &len) || len == 0)
+        return false;
+    std::wstring_view full(path, len);
+    const size_t slash = full.find_last_of(L"\\/");
+    const std::wstring_view base = slash == std::wstring_view::npos ? full : full.substr(slash + 1);
+    return IsSystemStartMenuProcessName(base);
+}
+
 WinKey::WinKey(HWND notify, UINT msg, bool alone, bool numbers, bool finder)
     : notify_(notify),
       msg_(msg),
@@ -55,39 +63,42 @@ WinKey::WinKey(HWND notify, UINT msg, bool alone, bool numbers, bool finder)
 
 WinKey::~WinKey() { KeyboardHook::Instance().Remove(keyToken_); }
 
-bool WinKey::OnKey(void* context, DWORD vk, DWORD scan, bool extended, bool down, bool /*injected*/, ULONG_PTR extraInfo)
+void WinKey::SetStartMenuOpen(bool open) { startMenuOpen_.store(open, std::memory_order_release); }
+
+bool WinKey::OnKey(void* context, DWORD vk, DWORD scan, bool extended, bool down, bool injected, ULONG_PTR extraInfo)
 {
-    WinKey* self = static_cast<WinKey*>(context);
-    if (!self || extraInfo == kAtriumSyntheticKey)
-        return false; // Atrium's own replay: let it through
-    WinKeyState& s = self->state_;
-    const bool win = vk == VK_LWIN || vk == VK_RWIN;
-    const bool winAsync = s.held && s.passed && (vk != s.key || down) && (GetAsyncKeyState(int(s.key)) & 0x8000) != 0;
-    const ULONGLONG now = GetTickCount64();
-    const bool willReset = s.held && s.passed && (vk != s.key || down) && !winAsync;
-    const bool freshWin = win && down && (!s.held || willReset || (!s.passed && now - s.lastDownMs > 2000));
-    const bool elevated = freshWin ? ForegroundElevated() : false;
-    const bool mod =
-        !win && down && s.held && !s.passed && ((GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_MENU)) & 0x8000) != 0;
+    auto* self = static_cast<WinKey*>(context);
+    if (!self || extraInfo == kAtriumSyntheticKey || (injected && IsWindowsKey(vk)))
+        return false;
+    WinKeyState& state = self->state_;
+    const bool winAsync = state.key != 0 && (vk != state.key || down) && (GetAsyncKeyState(int(state.key)) & 0x8000) != 0;
+    const bool freshWin = IsWindowsKey(vk) && down && (!state.key || LostWindowsKey(state, vk, down, winAsync));
+    const bool startOpen = self->startMenuOpen_.load(std::memory_order_acquire);
+    const HWND fg = (freshWin && !startOpen) ? GetForegroundWindow() : nullptr;
+    const bool passThrough = fg != nullptr && (WindowHasHigherIntegrity(fg) || IsSystemStartMenuWindow(fg));
+    const bool modified = (freshWin || (down && state.key && ((vk >= '0' && vk <= '9') || vk == 'E'))) &&
+                          ((GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_MENU)) & 0x8000) != 0;
     bool openFinder = false;
-    if (self->finder_ && s.held && !s.passed && vk == 'E' && down && !mod) {
+    if (self->finder_ && state.key && state.use != WinKeyUse::Forwarded && vk == 'E' && down && !modified && !injected) {
         wchar_t verb[64]{};
         DWORD size = sizeof(verb);
         openFinder = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", nullptr, RRF_RT_REG_SZ, nullptr, verb, &size) == ERROR_SUCCESS &&
                      !_wcsicmp(verb, L"Atrium.Finder");
     }
-    const WinKeyAction action = StepWinKey(s, vk, scan, extended, down, now, winAsync, elevated, mod, self->alone_, self->numbers_, openFinder);
+    const WinKeyAction action = StepWinKey(state, vk, down, winAsync, passThrough, modified, injected, self->alone_, self->numbers_, openFinder);
+    if (action.maskRelease) {
+        // Keep the placeholder and release in a single batch. If Windows blocks
+        // SendInput (for example after a focus change), pass the physical release.
+        constexpr DWORD kMenuMaskKey = 0xE8;
+        INPUT keys[] = {Key(kMenuMaskKey, 0, false), Key(kMenuMaskKey, 0, false), Key(vk, scan, extended)};
+        keys[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+        keys[2].ki.dwFlags |= KEYEVENTF_KEYUP;
+        if (SendInput(3, keys, sizeof(INPUT)) != 3)
+            return false;
+    }
     if (action.notify)
         PostMessageW(self->notify_, self->msg_, action.notifyParam, 0);
-    if (action.replayAlone) {
-        INPUT keys[2] = {Key(action.winVk, action.winScan, action.winExtended), Key(action.winVk, action.winScan, action.winExtended)};
-        keys[1].ki.dwFlags |= KEYEVENTF_KEYUP;
-        SendInput(2, keys, sizeof(INPUT));
-    } else if (action.replayCombo) {
-        INPUT keys[2] = {Key(action.winVk, action.winScan, action.winExtended), Key(vk, scan, extended)};
-        SendInput(2, keys, sizeof(INPUT));
-    }
-    return action.swallow;
+    return action.swallow || action.maskRelease;
 }
 
 } // namespace atrium

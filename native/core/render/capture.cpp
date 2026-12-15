@@ -10,6 +10,7 @@
 #include <windows.graphics.directx.direct3d11.interop.h>
 
 #include <utility>
+#include <vector>
 
 namespace wgc = winrt::Windows::Graphics::Capture;
 namespace wgd = winrt::Windows::Graphics::DirectX;
@@ -19,6 +20,7 @@ namespace atrium {
 namespace {
 
 constexpr int kBuffers = 1;
+constexpr ULONGLONG kColorRefreshIntervalMs = 1000;
 
 // SetWindowCompositionAttribute: documented, not recommended, no header.
 // WCA_EXCLUDED_FROM_DDA (Windows 10 1709): the window is left out of
@@ -37,7 +39,69 @@ SetCompositionFn SetComposition()
     return fn;
 }
 
+bool RefreshCaptureColorInfo(HMONITOR monitor, bool baselineAdvancedColor, float& sdrWhiteScale, ULONGLONG& colorCheckedMs, bool& lost)
+{
+    if (!monitor)
+        return true;
+    const ULONGLONG now = GetTickCount64();
+    if (now - colorCheckedMs < kColorRefreshIntervalMs)
+        return true;
+    colorCheckedMs = now;
+    const MonitorColorInfo info = QueryMonitorColorInfo(monitor);
+    sdrWhiteScale = info.sdrWhiteScale;
+    if (info.advancedColor != baselineAdvancedColor) {
+        lost = true;
+        Log(L"capture: monitor color mode changed (advancedColor %d -> %d); restarting capture", baselineAdvancedColor ? 1 : 0, info.advancedColor ? 1 : 0);
+        return false;
+    }
+    return true;
+}
+
 } // namespace
+
+MonitorColorInfo QueryMonitorColorInfo(HMONITOR monitor)
+{
+    if (!monitor)
+        return {};
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(monitor, &mi))
+        return {};
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0)
+        return {};
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS)
+        return {};
+    for (UINT32 i = 0; i < pathCount; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = paths[i].sourceInfo.adapterId;
+        source.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS || wcscmp(source.viewGdiDeviceName, mi.szDevice) != 0)
+            continue;
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO adv{};
+        adv.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        adv.header.size = sizeof(adv);
+        adv.header.adapterId = paths[i].targetInfo.adapterId;
+        adv.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&adv.header) != ERROR_SUCCESS)
+            return {};
+        if (adv.advancedColorEnabled && !adv.wideColorEnforced) {
+            DISPLAYCONFIG_SDR_WHITE_LEVEL whiteLevel{};
+            whiteLevel.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            whiteLevel.header.size = sizeof(whiteLevel);
+            whiteLevel.header.adapterId = paths[i].targetInfo.adapterId;
+            whiteLevel.header.id = paths[i].targetInfo.id;
+            const ULONG raw = DisplayConfigGetDeviceInfo(&whiteLevel.header) == ERROR_SUCCESS ? whiteLevel.SDRWhiteLevel : 0;
+            return ResolveMonitorColorInfo(true, false, raw);
+        }
+        return ResolveMonitorColorInfo(adv.advancedColorEnabled != 0, adv.wideColorEnforced != 0, 0);
+    }
+    return {};
+}
 
 bool PreferPowerSavingGpu()
 {
@@ -61,7 +125,8 @@ void ClearCaptureExclusion(HWND hwnd)
 {
     BOOL excluded = FALSE;
     CompositionData data{kExcludedFromDda, &excluded, sizeof(excluded)};
-    if (SetComposition()) SetComposition()(hwnd, &data);
+    if (const auto set = SetComposition())
+        set(hwnd, &data);
     SetWindowDisplayAffinity(hwnd, WDA_NONE);
 }
 bool RemoteVisible() { return g_remoteVisible; }
@@ -90,58 +155,76 @@ MonitorCapture::~MonitorCapture() { Stop(); }
 
 bool MonitorCapture::Start(bool throwOnError)
 {
-    auto interop = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
-    wgc::GraphicsCaptureItem item{nullptr};
-    HRESULT hr = interop->CreateForMonitor(monitor_, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(item));
-    if (FAILED(hr) || !item) {
-        if (throwOnError)
-            winrt::check_hresult(FAILED(hr) ? hr : E_FAIL);
-        Log(L"capture: CreateForMonitor failed on resume (0x%08X)", static_cast<unsigned>(hr));
-        lost_ = true;
-        return false;
-    }
-
-    auto dxgi = gpu_.device.as<IDXGIDevice>();
-    winrt::com_ptr<::IInspectable> inspectable;
-    hr = CreateDirect3D11DeviceFromDXGIDevice(dxgi.get(), inspectable.put());
-    if (FAILED(hr)) {
-        if (throwOnError)
-            winrt::check_hresult(hr);
-        Log(L"capture: CreateDirect3D11DeviceFromDXGIDevice failed on resume (0x%08X)", static_cast<unsigned>(hr));
-        lost_ = true;
-        return false;
-    }
-    device_ = inspectable.as<wgd::Direct3D11::IDirect3DDevice>();
-
-    size_ = item.Size();
-    if (!throwOnError && (size_.Width <= 0 || size_.Height <= 0)) {
-        device_ = nullptr;
-        lost_ = true;
-        return false;
-    }
-    // One buffer: each frame is closed right after its ROI is copied, and a
-    // full-monitor buffer costs 4 bytes per pixel (25 MB at 3200x2000).
-    pool_ = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(device_, wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized, kBuffers, size_);
-    active_ = std::make_shared<std::atomic<bool>>(true);
-    token_ = pool_.FrameArrived([active = active_, frameEvent = frameEvent_](auto&&, auto&&) {
-        if (active->load(std::memory_order_acquire))
-            SetEvent(frameEvent);
-    });
-    session_ = pool_.CreateCaptureSession(item);
-    if (excludedWindow_) {
-        ABI::Windows::UI::WindowId id{};
-        winrt::check_hresult(GetWindowIdFromWindow(excludedWindow_, &id));
-        session_.as<wgc::IDisplayGraphicsCaptureSession>().SetWindowExclusionList({winrt::Windows::UI::WindowId{id.Value}});
-    }
-    session_.IsCursorCaptureEnabled(false);
     try {
-        session_.IsBorderRequired(false); // no yellow border
+        auto interop = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        wgc::GraphicsCaptureItem item{nullptr};
+        HRESULT hr = interop->CreateForMonitor(monitor_, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(item));
+        if (FAILED(hr) || !item) {
+            if (throwOnError)
+                winrt::check_hresult(FAILED(hr) ? hr : E_FAIL);
+            Log(L"capture: CreateForMonitor failed on resume (0x%08X)", static_cast<unsigned>(hr));
+            lost_ = true;
+            return false;
+        }
+
+        auto dxgi = gpu_.device.as<IDXGIDevice>();
+        winrt::com_ptr<::IInspectable> inspectable;
+        hr = CreateDirect3D11DeviceFromDXGIDevice(dxgi.get(), inspectable.put());
+        if (FAILED(hr)) {
+            if (throwOnError)
+                winrt::check_hresult(hr);
+            Log(L"capture: CreateDirect3D11DeviceFromDXGIDevice failed on resume (0x%08X)", static_cast<unsigned>(hr));
+            lost_ = true;
+            return false;
+        }
+        device_ = inspectable.as<wgd::Direct3D11::IDirect3DDevice>();
+
+        size_ = item.Size();
+        if (size_.Width <= 0 || size_.Height <= 0) {
+            device_ = nullptr;
+            lost_ = true;
+            if (throwOnError)
+                winrt::check_hresult(E_FAIL);
+            return false;
+        }
+        const MonitorColorInfo color = QueryMonitorColorInfo(monitor_);
+        baselineAdvancedColor_ = color.advancedColor;
+        advancedColor_ = color.advancedColor;
+        sdrWhiteScale_ = color.sdrWhiteScale;
+        colorCheckedMs_ = GetTickCount64();
+        const auto format = advancedColor_ ? wgd::DirectXPixelFormat::R16G16B16A16Float : wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+        // One buffer: each frame is closed right after its ROI is copied, and a
+        // full-monitor buffer costs 4 bytes per pixel (8 bytes under FP16 HDR).
+        pool_ = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(device_, format, kBuffers, size_);
+        active_ = std::make_shared<std::atomic<bool>>(true);
+        token_ = pool_.FrameArrived([active = active_, frameEvent = frameEvent_](auto&&, auto&&) {
+            if (active->load(std::memory_order_acquire) && frameEvent)
+                SetEvent(frameEvent);
+        });
+        session_ = pool_.CreateCaptureSession(item);
+        if (excludedWindow_) {
+            ABI::Windows::UI::WindowId id{};
+            winrt::check_hresult(GetWindowIdFromWindow(excludedWindow_, &id));
+            session_.as<wgc::IDisplayGraphicsCaptureSession>().SetWindowExclusionList({winrt::Windows::UI::WindowId{id.Value}});
+        }
+        session_.IsCursorCaptureEnabled(false);
+        try {
+            session_.IsBorderRequired(false); // no yellow border
+        } catch (const winrt::hresult_error& e) {
+            Log(L"capture: IsBorderRequired(false) rejected: 0x%08X", static_cast<unsigned>(e.code()));
+        }
+        session_.StartCapture();
+        Log(L"capture: monitor %dx%d started (Windows.Graphics.Capture, %s, hdr %d, sdrWhiteScale %.2f)", size_.Width, size_.Height,
+            advancedColor_ ? L"R16G16B16A16F" : L"B8G8R8A8", color.hdr ? 1 : 0, sdrWhiteScale_);
+        return true;
     } catch (const winrt::hresult_error& e) {
-        Log(L"capture: IsBorderRequired(false) rejected: 0x%08X", static_cast<unsigned>(e.code()));
+        Stop();
+        lost_ = true;
+        if (throwOnError)
+            throw;
+        Log(L"capture: MonitorCapture start failed: 0x%08X", static_cast<unsigned>(e.code()));
+        return false;
     }
-    session_.StartCapture();
-    Log(L"capture: monitor %dx%d started (Windows.Graphics.Capture)", size_.Width, size_.Height);
-    return true;
 }
 
 void MonitorCapture::Stop()
@@ -149,12 +232,15 @@ void MonitorCapture::Stop()
     if (active_)
         active_->store(false, std::memory_order_release);
     MonitorCapture::Release();
-    if (pool_)
-        pool_.FrameArrived(token_);
-    if (session_)
-        session_.Close();
-    if (pool_)
-        pool_.Close();
+    try {
+        if (pool_)
+            pool_.FrameArrived(token_);
+        if (session_)
+            session_.Close();
+        if (pool_)
+            pool_.Close();
+    } catch (const winrt::hresult_error&) {
+    }
     session_ = nullptr;
     pool_ = nullptr;
     device_ = nullptr;
@@ -182,28 +268,41 @@ ID3D11Texture2D* MonitorCapture::Acquire()
     if (paused_ || !pool_)
         return nullptr;
     wgc::Direct3D11CaptureFrame latest{nullptr};
-    while (auto f = pool_.TryGetNextFrame()) {
+    try {
+        while (auto f = pool_.TryGetNextFrame()) {
+            if (latest)
+                latest.Close();
+            latest = f;
+        }
+        if (!latest)
+            return nullptr;
+        if (!RefreshCaptureColorInfo(monitor_, baselineAdvancedColor_, sdrWhiteScale_, colorCheckedMs_, lost_)) {
+            latest.Close();
+            return nullptr;
+        }
+        auto cs = latest.ContentSize();
+        if (cs.Width <= 0 || cs.Height <= 0) {
+            latest.Close();
+            return nullptr;
+        }
+        if (cs.Width != size_.Width || cs.Height != size_.Height) {
+            // Resolution changed: later frames come at the new size.
+            size_ = cs;
+            const auto format = advancedColor_ ? wgd::DirectXPixelFormat::R16G16B16A16Float : wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+            pool_.Recreate(device_, format, kBuffers, size_);
+            Log(L"capture: monitor resized to %dx%d", size_.Width, size_.Height);
+        }
+        frame_ = latest;
+        auto access = frame_.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+        winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(texture_.put())));
+        return texture_.get();
+    } catch (const winrt::hresult_error&) {
         if (latest)
             latest.Close();
-        latest = f;
-    }
-    if (!latest)
-        return nullptr;
-    auto cs = latest.ContentSize();
-    if (cs.Width <= 0 || cs.Height <= 0) {
-        latest.Close();
+        Release();
+        lost_ = true;
         return nullptr;
     }
-    if (cs.Width != size_.Width || cs.Height != size_.Height) {
-        // Resolution changed: later frames come at the new size.
-        size_ = cs;
-        pool_.Recreate(device_, wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized, kBuffers, size_);
-        Log(L"capture: monitor resized to %dx%d", size_.Width, size_.Height);
-    }
-    frame_ = latest;
-    auto access = frame_.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-    winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(texture_.put())));
-    return texture_.get();
 }
 
 void MonitorCapture::Release()
@@ -223,7 +322,7 @@ bool DuplicationCapture::Temporary(HRESULT why)
     return why == E_ACCESSDENIED || why == DXGI_ERROR_SESSION_DISCONNECTED || why == DXGI_ERROR_ACCESS_LOST;
 }
 
-std::unique_ptr<DuplicationCapture> DuplicationCapture::Create(const Gpu& gpu, HMONITOR monitor, HANDLE frameEvent, HRESULT& why, bool& elsewhere)
+std::unique_ptr<DuplicationCapture> DuplicationCapture::Create(const Gpu& gpu, HMONITOR monitor, HRESULT& why, bool& elsewhere)
 {
     why = DXGI_ERROR_NOT_FOUND;
     elsewhere = false;
@@ -262,12 +361,31 @@ std::unique_ptr<DuplicationCapture> DuplicationCapture::Create(const Gpu& gpu, H
         why = DXGI_ERROR_NOT_FOUND;
         return nullptr;
     }
-    // Plain 8-bit BGRA, as the glass reads Windows.Graphics.Capture's frames
-    // (an HDR desktop is converted by DXGI).
+    MonitorColorInfo color = QueryMonitorColorInfo(monitor);
+    const bool baselineAdvancedColor = color.advancedColor;
+    if (auto o6 = output.try_as<IDXGIOutput6>()) {
+        DXGI_OUTPUT_DESC1 d1{};
+        if (SUCCEEDED(o6->GetDesc1(&d1))) {
+            if (d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+                color.advancedColor = true;
+                color.hdr = true;
+            } else if (d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+                color.advancedColor = true;
+            }
+        }
+    }
+    // Capture FP16 linear scRGB on HDR / Advanced Color displays so Desktop
+    // Duplication does not hard-clip highlights or apply uncalibrated SDR scaling;
+    // keep plain SDR displays on 8-bit BGRA.
     winrt::com_ptr<IDXGIOutputDuplication> dup;
     if (auto o5 = output.try_as<IDXGIOutput5>()) {
-        const DXGI_FORMAT formats[] = {DXGI_FORMAT_B8G8R8A8_UNORM};
-        why = o5->DuplicateOutput1(gpu.device.get(), 0, 1, formats, dup.put());
+        if (color.advancedColor) {
+            const DXGI_FORMAT formats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM};
+            why = o5->DuplicateOutput1(gpu.device.get(), 0, static_cast<UINT>(std::size(formats)), formats, dup.put());
+        } else {
+            const DXGI_FORMAT formats[] = {DXGI_FORMAT_B8G8R8A8_UNORM};
+            why = o5->DuplicateOutput1(gpu.device.get(), 0, 1, formats, dup.put());
+        }
     } else {
         why = output.as<IDXGIOutput1>()->DuplicateOutput(gpu.device.get(), dup.put());
     }
@@ -279,133 +397,84 @@ std::unique_ptr<DuplicationCapture> DuplicationCapture::Create(const Gpu& gpu, H
         why = DXGI_ERROR_UNSUPPORTED; // a rotated screen comes unrotated; the capture's frames fit the glass as they are
         return nullptr;
     }
-    // The waiting thread and the render thread both use the device.
-    if (auto mt = gpu.context.try_as<ID3D11Multithread>())
-        mt->SetMultithreadProtected(TRUE);
     auto c = std::make_unique<DuplicationCapture>(Tag{});
-    c->device_ = gpu.device;
-    c->context_ = gpu.context;
-    c->dup_ = dup;
-    c->frameEvent_ = frameEvent;
-    c->released_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    c->stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    c->resume_ = CreateEventW(nullptr, TRUE, TRUE, nullptr);
-    c->thread_ = std::thread([p = c.get()] { p->Pump(); });
-    Log(L"capture: monitor %ux%u started (DXGI Desktop Duplication)", desc.ModeDesc.Width, desc.ModeDesc.Height);
+    c->dup_ = std::move(dup);
+    c->monitor_ = monitor;
+    c->baselineAdvancedColor_ = baselineAdvancedColor;
+    c->sdrWhiteScale_ = color.sdrWhiteScale;
+    c->colorCheckedMs_ = GetTickCount64();
+    const wchar_t* fmtName = desc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? L"R16G16B16A16F" : L"B8G8R8A8";
+    Log(L"capture: monitor %ux%u started (DXGI Desktop Duplication, %s, hdr %d, sdrWhiteScale %.2f)", desc.ModeDesc.Width, desc.ModeDesc.Height, fmtName,
+        color.hdr ? 1 : 0, c->sdrWhiteScale_);
     why = S_OK;
     return c;
 }
 
-DuplicationCapture::~DuplicationCapture()
-{
-    SetEvent(stop_);
-    if (thread_.joinable())
-        thread_.join();
-    if (ready_) {
-        texture_ = nullptr;
-        held_ = nullptr;
-        dup_->ReleaseFrame();
-    }
-    CloseHandle(released_);
-    CloseHandle(stop_);
-    CloseHandle(resume_);
-}
+DuplicationCapture::~DuplicationCapture() { DuplicationCapture::Release(); }
 
 void DuplicationCapture::SetPaused(bool paused)
 {
-    if (paused == paused_.load())
+    if (paused == paused_)
         return;
-    if (!paused) {
-        paused_ = false;
-        SetEvent(resume_);
+    paused_ = paused;
+    if (paused_) {
+        Release();
+        if (dup_) {
+            dup_ = nullptr;
+            Log(L"capture: paused (DXGI Desktop Duplication)");
+        }
+        lost_ = false;
         return;
     }
-    ResetEvent(resume_);
-    paused_ = true;
-    std::lock_guard g(mu_);
-    if (ready_) {
-        texture_ = nullptr;
-        held_ = nullptr;
-        ready_ = false;
-        dup_->ReleaseFrame();
-        SetEvent(released_);
-    }
+    if (!dup_)
+        lost_ = true;
 }
 
-void DuplicationCapture::Pump()
-{
-    while (WaitForSingleObject(stop_, 0) == WAIT_TIMEOUT) {
-        while (paused_) {
-            HANDLE wait[] = {stop_, resume_};
-            if (WaitForMultipleObjects(2, wait, FALSE, INFINITE) == WAIT_OBJECT_0)
-                return;
-        }
-        DXGI_OUTDUPL_FRAME_INFO info{};
-        winrt::com_ptr<IDXGIResource> res;
-        // No waiting inside: the device is shared with the render thread
-        // (multithread-protected), and a wait in AcquireNextFrame would hold
-        // it there, stalling the bar's frames for as long.
-        HRESULT hr = dup_->AcquireNextFrame(0, &info, res.put());
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-            if (WaitForSingleObject(stop_, 5) != WAIT_TIMEOUT)
-                return;
-            continue;
-        }
-        if (FAILED(hr)) {
-            Log(L"capture: duplication stopped (0x%08X)", static_cast<unsigned>(hr));
-            lost_ = true;
-            SetEvent(frameEvent_);
-            return;
-        }
-        if (info.LastPresentTime.QuadPart == 0) {
-            dup_->ReleaseFrame(); // only the pointer moved
-            continue;
-        }
-        {
-            std::lock_guard g(mu_);
-            if (paused_) {
-                dup_->ReleaseFrame();
-                continue;
-            }
-            held_ = res;
-            ready_ = true;
-        }
-        SetEvent(frameEvent_);
-        // Holds the frame until the render thread has copied it.
-        HANDLE wait[] = {stop_, released_};
-        if (WaitForMultipleObjects(2, wait, FALSE, INFINITE) == WAIT_OBJECT_0)
-            return;
-    }
-}
-
-// The acquired frame itself, as Windows.Graphics.Capture's: the glass copies
-// only its regions (the bar, the popups); released after them.
 ID3D11Texture2D* DuplicationCapture::Acquire()
 {
-    Release(); // the frame handed out last time
-    std::lock_guard g(mu_);
-    if (!ready_)
+    Release();
+    if (paused_ || lost_ || !dup_)
         return nullptr;
-    texture_ = held_.try_as<ID3D11Texture2D>();
+
+    DXGI_OUTDUPL_FRAME_INFO info{};
+    winrt::com_ptr<IDXGIResource> resource;
+    // Keep acquisition and release on the thread that presents with this device.
+    HRESULT hr = dup_->AcquireNextFrame(0, &info, resource.put());
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+        return nullptr;
+    if (FAILED(hr)) {
+        lost_ = true;
+        Log(L"capture: duplication stopped (0x%08X)", static_cast<unsigned>(hr));
+        return nullptr;
+    }
+
+    acquired_ = true;
+    if (info.LastPresentTime.QuadPart != 0)
+        texture_ = resource.try_as<ID3D11Texture2D>();
     if (!texture_) {
-        held_ = nullptr;
-        ready_ = false;
-        dup_->ReleaseFrame();
-        SetEvent(released_);
+        Release(); // Pointer-only updates also own a frame.
+        return nullptr;
+    }
+    if (!RefreshCaptureColorInfo(monitor_, baselineAdvancedColor_, sdrWhiteScale_, colorCheckedMs_, lost_)) {
+        Release();
+        return nullptr;
     }
     return texture_.get();
 }
 
 void DuplicationCapture::Release()
 {
-    std::lock_guard g(mu_);
-    if (!texture_)
-        return; // nothing handed out (a frame may be waiting: it stays)
+    if (!acquired_)
+        return;
     texture_ = nullptr;
-    held_ = nullptr;
-    ready_ = false;
-    dup_->ReleaseFrame();
-    SetEvent(released_);
+    acquired_ = false;
+    if (!dup_)
+        return;
+    HRESULT hr = dup_->ReleaseFrame();
+    if (FAILED(hr)) {
+        lost_ = true;
+        Log(L"capture: duplication release failed (0x%08X)", static_cast<unsigned>(hr));
+    }
 }
 
 } // namespace atrium

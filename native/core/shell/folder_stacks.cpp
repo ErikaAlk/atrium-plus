@@ -5,6 +5,7 @@
 
 #include "shell/jump_list.h"
 #include "shell/shell_icon.h"
+#include "shell/shell_launch.h"
 #include "shell/shell_taskbar.h"
 #include "win32_path.h"
 
@@ -12,7 +13,6 @@
 #include <ole2.h>
 #include <shlobj.h>
 #include <shobjidl.h>
-#include <shellapi.h>
 #include <ocidl.h>
 #include <exdisp.h>
 #include <servprov.h>
@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <string_view>
 #include <unordered_set>
 
 namespace atrium {
@@ -31,6 +32,31 @@ bool IsWhitespace(wchar_t ch) { return ch == L' ' || ch == L'\t' || ch == L'\r' 
 
 bool IsSlash(wchar_t ch) { return ch == L'\\' || ch == L'/'; }
 
+bool IsExtendedNamespacePath(std::wstring_view path) { return path.starts_with(L"\\\\?\\") || path.starts_with(L"\\\\.\\"); }
+
+bool HasTrailingDotOrSpaceComponent(std::wstring_view path)
+{
+    size_t start = 0;
+    while (start < path.size()) {
+        const size_t slash = path.find(L'\\', start);
+        const size_t end = slash == std::wstring_view::npos ? path.size() : slash;
+        if (end > start) {
+            const wchar_t last = path[end - 1];
+            if (last == L'.' || last == L' ')
+                return true;
+        }
+        if (slash == std::wstring_view::npos)
+            break;
+        start = slash + 1;
+    }
+    return false;
+}
+
+bool CanStripExtendedPrefix(std::wstring_view candidate)
+{
+    return !candidate.empty() && candidate.size() < MAX_PATH && !HasTrailingDotOrSpaceComponent(candidate);
+}
+
 bool IsRootSlash(const std::wstring& path)
 {
     if (path.size() == 1)
@@ -39,28 +65,31 @@ bool IsRootSlash(const std::wstring& path)
         return path[0] == L'\\' && path[1] == L'\\';
     if (path.size() == 3)
         return std::iswalpha(static_cast<wint_t>(path[0])) != 0 && path[1] == L':' && IsSlash(path[2]);
-    if (path.size() == 7 && (path.starts_with(L"\\\\?\\") || path.starts_with(L"\\\\.\\")))
-        return std::iswalpha(static_cast<wint_t>(path[4])) != 0 && path[5] == L':' && IsSlash(path[6]);
+    if (path.size() == 7 && IsExtendedNamespacePath(path))
+        return std::iswalpha(static_cast<wint_t>(path[4])) != 0 && path[5] == L':' && path[6] == L'\\';
     return false;
 }
 
 std::wstring DedupeKey(std::wstring path)
 {
-    for (wchar_t& ch : path) {
-        if (ch == L'/')
-            ch = L'\\';
+    if (!IsExtendedNamespacePath(path)) {
+        for (wchar_t& ch : path) {
+            if (ch == L'/')
+                ch = L'\\';
+        }
     }
     return FoldCase(path);
 }
 
 std::wstring FallbackFolderName(const std::wstring& path)
 {
+    const bool extended = IsExtendedNamespacePath(path);
     size_t end = path.size();
-    while (end > 0 && IsSlash(path[end - 1]))
+    while (end > 0 && (path[end - 1] == L'\\' || (!extended && path[end - 1] == L'/')))
         --end;
     if (end == 0)
         return path;
-    const size_t slash = path.find_last_of(L"\\/", end - 1);
+    const size_t slash = path.find_last_of(extended ? L"\\" : L"\\/", end - 1);
     if (slash == std::wstring::npos || slash + 1 >= end)
         return path;
     return path.substr(slash + 1, end - (slash + 1));
@@ -88,6 +117,13 @@ std::wstring TrimAscii(std::wstring path)
     return path;
 }
 
+std::wstring NormalizeEntryPath(std::wstring path, bool isFolder)
+{
+    if (isFolder)
+        return NormalizeFolderPath(std::move(path));
+    return IsExtendedNamespacePath(path) ? path : TrimAscii(std::move(path));
+}
+
 std::vector<std::wstring> DedupePaths(std::vector<std::wstring> paths, size_t maxCount, bool isFolder)
 {
     std::vector<std::wstring> out;
@@ -96,7 +132,7 @@ std::vector<std::wstring> DedupePaths(std::vector<std::wstring> paths, size_t ma
     out.reserve(std::min(paths.size(), maxCount));
     std::unordered_set<std::wstring> seen;
     for (auto& raw : paths) {
-        std::wstring norm = isFolder ? NormalizeFolderPath(std::move(raw)) : TrimAscii(std::move(raw));
+        std::wstring norm = NormalizeEntryPath(std::move(raw), isFolder);
         if (norm.empty())
             continue;
         if (seen.insert(DedupeKey(norm)).second) {
@@ -146,28 +182,30 @@ StackFolder ResolveEntry(const std::wstring& path, int iconPx, bool isFile)
 {
     StackFolder entry;
     entry.path = path;
-    if (IsRemotePath(path)) {
+    const std::wstring friendly = ShellFriendlyPath(path);
+    const std::wstring& target = friendly.empty() ? path : friendly;
+    if (IsRemotePath(target)) {
         entry.isFile = isFile;
-        const std::wstring fallback = isFile ? FileNameStem(path) : FallbackFolderName(path);
-        entry.name = fallback.empty() ? path : fallback;
+        const std::wstring fallback = isFile ? FileNameStem(target) : FallbackFolderName(target);
+        entry.name = fallback.empty() ? target : fallback;
         return entry;
     }
 
-    const DWORD attrs = GetFileAttributesW(path.c_str());
+    const DWORD attrs = GetFileAttributesW(target.c_str());
     if (attrs != INVALID_FILE_ATTRIBUTES)
         isFile = (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
     entry.isFile = isFile;
-    const std::wstring fallback = isFile ? FileNameStem(path) : FallbackFolderName(path);
+    const std::wstring fallback = isFile ? FileNameStem(target) : FallbackFolderName(target);
 
     winrt::com_ptr<IShellItem> item;
-    if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(item.put()))) || !item) {
-        entry.name = fallback.empty() ? path : fallback;
+    if (FAILED(SHCreateItemFromParsingName(target.c_str(), nullptr, IID_PPV_ARGS(item.put()))) || !item) {
+        entry.name = fallback.empty() ? target : fallback;
         entry.missing = true;
         return entry;
     }
 
     if (isFile) {
-        entry.name = fallback.empty() ? FallbackFolderName(path) : fallback;
+        entry.name = fallback.empty() ? FallbackFolderName(target) : fallback;
     } else {
         PWSTR display = nullptr;
         if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &display)) && display && *display)
@@ -177,17 +215,18 @@ StackFolder ResolveEntry(const std::wstring& path, int iconPx, bool isFile)
         CoTaskMemFree(display);
     }
 
-    if (!isFile || !IsImageFile(path) || !LoadShellImage(path, iconPx, entry.icon, true))
-        LoadShellImage(path, iconPx, entry.icon, false);
+    if (!isFile || !IsImageFile(target) || !LoadShellImage(target, iconPx, entry.icon, true))
+        LoadShellImage(target, iconPx, entry.icon, false);
     return entry;
 }
 
 bool TryFocusOpenExplorer(const std::wstring& path)
 {
-    if (IsRemotePath(path))
+    const std::wstring targetPath = ShellFriendlyPath(path);
+    if (targetPath.empty() || IsRemotePath(targetPath))
         return false;
     PIDLIST_ABSOLUTE rawTarget = nullptr;
-    if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &rawTarget, 0, nullptr)) || !rawTarget)
+    if (FAILED(SHParseDisplayName(targetPath.c_str(), nullptr, &rawTarget, 0, nullptr)) || !rawTarget)
         return false;
     const ScopedPidl target(rawTarget);
 
@@ -247,40 +286,77 @@ bool TryFocusOpenExplorer(const std::wstring& path)
 // folder to the running shell and leaves.
 void LaunchExplorer(const std::wstring& path)
 {
-    wchar_t windows[MAX_PATH] = {};
-    const UINT n = GetWindowsDirectoryW(windows, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH)
+    const std::wstring arg = FormatExplorerFolderArg(path);
+    if (arg.empty())
         return;
-    const std::wstring exe = std::wstring(windows, n) + L"\\explorer.exe";
-    // A root's trailing backslash would escape the closing quote; doubled, it reads as one.
-    const std::wstring arg = path.ends_with(L'\\') ? path + L'\\' : path;
-    std::wstring cmd = L"\"" + exe + L"\" \"" + arg + L"\"";
-    STARTUPINFOW si{sizeof(si)};
-    PROCESS_INFORMATION pi{};
-    if (CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
+    LaunchRequest req;
+    req.target = L"explorer.exe";
+    req.parameters = arg;
+    req.verb = L"open";
+    req.kind = LaunchTargetKind::Folder;
+    req.privilege = LaunchPrivilege::ShellDefault;
+    ShellLaunch(req);
 }
 
 void OpenFile(const std::wstring& path)
 {
-    SHELLEXECUTEINFOW sei{sizeof(sei)};
-    sei.fMask = SEE_MASK_FLAG_NO_UI | (IsRemotePath(path) ? 0UL : SEE_MASK_NOASYNC);
-    sei.lpVerb = L"open";
-    sei.lpFile = path.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    ShellExecuteExW(&sei);
+    LaunchRequest req;
+    req.target = path;
+    req.verb = L"open";
+    req.kind = LaunchTargetKind::Document;
+    req.privilege = LaunchPrivilege::ShellDefault;
+    req.noAsync = !IsRemotePath(path);
+    ShellLaunch(req);
 }
 
 } // namespace
 
 std::wstring NormalizeFolderPath(std::wstring path)
 {
+    if (IsExtendedNamespacePath(path)) {
+        while (!path.empty() && path.back() == L'\\' && !IsRootSlash(path))
+            path.pop_back();
+        return path;
+    }
     path = TrimAscii(std::move(path));
     while (!path.empty() && IsSlash(path.back()) && !IsRootSlash(path))
         path.pop_back();
     return path;
+}
+
+std::wstring ShellFriendlyPath(const std::wstring& path)
+{
+    std::wstring out = NormalizeFolderPath(path);
+    if (out.empty())
+        return {};
+    if (!IsExtendedNamespacePath(out)) {
+        for (wchar_t& ch : out) {
+            if (ch == L'/')
+                ch = L'\\';
+        }
+    }
+    if (out.size() >= 7 && out.starts_with(L"\\\\?\\") && std::iswalpha(static_cast<wint_t>(out[4])) != 0 && out[5] == L':' && out[6] == L'\\') {
+        const std::wstring candidate = out.substr(4);
+        return CanStripExtendedPrefix(candidate) ? candidate : out;
+    }
+    if (out.size() > 8 && out.starts_with(L"\\\\?\\") && _wcsnicmp(out.c_str() + 4, L"UNC\\", 4) == 0 && out[8] != L'\\' &&
+        out.find(L'\\', 8) != std::wstring::npos) {
+        const std::wstring candidate = L"\\\\" + out.substr(8);
+        return CanStripExtendedPrefix(candidate) ? candidate : out;
+    }
+    return out;
+}
+
+std::wstring FormatExplorerFolderArg(const std::wstring& path)
+{
+    std::wstring friendly = ShellFriendlyPath(path);
+    if (friendly.empty())
+        return {};
+    // Explorer treats doubled root backslashes ("D:\\") as invalid and falls back to Documents;
+    // drive roots have no spaces or commas, so pass them unquoted (D:\).
+    if (friendly.back() == L'\\' && !std::ranges::any_of(friendly, [](wchar_t c) { return IsWhitespace(c) || c == L'"' || c == L','; }))
+        return friendly;
+    return L"\"" + friendly + L"\"";
 }
 
 std::vector<std::wstring> DedupeFolders(std::vector<std::wstring> paths, size_t maxCount) { return DedupePaths(std::move(paths), maxCount, true); }
@@ -321,7 +397,7 @@ std::vector<StackFolder> FolderStackModel::Snapshot() const
 
 void FolderStackModel::OpenFolder(const std::wstring& path, bool forceNewWindow, bool isFile)
 {
-    std::wstring norm = isFile ? TrimAscii(path) : NormalizeFolderPath(path);
+    std::wstring norm = NormalizeEntryPath(path, !isFile);
     if (norm.empty())
         return;
     {

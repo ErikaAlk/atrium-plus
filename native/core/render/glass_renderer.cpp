@@ -7,6 +7,7 @@
 #include "glass_basic_ps.h"
 #include "glass_vs.h"
 #include "backdrop_edge_ps.h"
+#include "backdrop_hdr_ps.h"
 #include "backdrop_reduce_ps.h"
 #include "../motion.h"
 
@@ -20,6 +21,16 @@ namespace atrium {
 namespace {
 
 constexpr UINT kCompareGroup = 16;
+
+struct HdrBackdropParams {
+    int dstX;
+    int dstY;
+    int srcW;
+    int srcH;
+    float sdrWhiteScale;
+    float pad[3];
+};
+static_assert(sizeof(HdrBackdropParams) == 32);
 
 void Check(HRESULT hr) { winrt::check_hresult(hr); }
 
@@ -109,18 +120,21 @@ void PopVisual(IDCompositionDevice* device, IDCompositionVisual* visual, bool op
     device->Commit();
 }
 
-GlassRenderer::GlassRenderer(Gpu gpu, HWND hwnd, int width, int height, bool topmost, bool overlay, bool alignedBackdrop)
-    : gpu_(std::move(gpu)),
-      w_(width),
-      h_(height),
-      alignedBackdrop_(alignedBackdrop),
-      sync_(overlay ? 1 : 0) // the bar draws its content over the glass; a popup's content is its own
+void GlassRenderer::Pop(bool open, float cx, float cy)
+{
+    if (!dcomp_ || !visual_)
+        return;
+    PopVisual(dcomp_.get(), visual_.get(), open, cx, cy);
+}
+
+void GlassRenderer::InitPipeline(bool overlay)
 {
     auto* dev = gpu_.device.get();
     Check(dev->CreateVertexShader(g_GlassVS, sizeof(g_GlassVS), nullptr, vs_.put()));
     Check(dev->CreatePixelShader(g_GlassPS, sizeof(g_GlassPS), nullptr, ps_.put()));
     Check(dev->CreatePixelShader(g_GlassBasicPS, sizeof(g_GlassBasicPS), nullptr, basicPs_.put()));
     Check(dev->CreatePixelShader(g_BackdropEdgePS, sizeof(g_BackdropEdgePS), nullptr, edgePs_.put()));
+    Check(dev->CreatePixelShader(g_BackdropHdrPS, sizeof(g_BackdropHdrPS), nullptr, hdrPs_.put()));
     Check(dev->CreatePixelShader(g_BackdropReducePS, sizeof(g_BackdropReducePS), nullptr, reducePs_.put()));
     Check(dev->CreateComputeShader(g_CompareCS, sizeof(g_CompareCS), nullptr, cs_.put()));
 
@@ -129,6 +143,8 @@ GlassRenderer::GlassRenderer(Gpu gpu, HWND hwnd, int width, int height, bool top
     D3D11_BUFFER_DESC ccbd{16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
     Check(dev->CreateBuffer(&ccbd, nullptr, cmpCb_.put()));
     Check(dev->CreateBuffer(&ccbd, nullptr, edgeCb_.put()));
+    D3D11_BUFFER_DESC hcbd{sizeof(HdrBackdropParams), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
+    Check(dev->CreateBuffer(&hcbd, nullptr, hdrCb_.put()));
     // Out[0] changed pixels, Out[1] max difference (per-tile slots unused here).
     D3D11_BUFFER_DESC ob{4 * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
     Check(dev->CreateBuffer(&ob, nullptr, cmpOut_.put()));
@@ -162,6 +178,40 @@ GlassRenderer::GlassRenderer(Gpu gpu, HWND hwnd, int width, int height, bool top
     rd.ScissorEnable = TRUE;
     Check(dev->CreateRasterizerState(&rd, scissor_.put()));
 
+    if (overlay) {
+        auto dxgi = gpu_.device.as<IDXGIDevice>();
+        D2D1_FACTORY_OPTIONS fo{};
+        Check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory3), &fo, d2dFactory_.put_void()));
+        Check(d2dFactory_->CreateDevice(dxgi.get(), d2dDevice_.put()));
+        Check(d2dDevice_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, d2d_.put()));
+        Check(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory3), reinterpret_cast<IUnknown**>(dwrite_.put())));
+    }
+}
+
+void GlassRenderer::CreateOffscreenTarget()
+{
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = UINT(w_);
+    td.Height = UINT(h_);
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc = {1, 0};
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    offscreenBack_ = nullptr;
+    Check(gpu_.device->CreateTexture2D(&td, nullptr, offscreenBack_.put()));
+}
+
+GlassRenderer::GlassRenderer(Gpu gpu, HWND hwnd, int width, int height, bool topmost, bool overlay, bool alignedBackdrop)
+    : gpu_(std::move(gpu)),
+      w_(std::max(1, width)),
+      h_(std::max(1, height)),
+      alignedBackdrop_(alignedBackdrop),
+      sync_(0) // composition swap chains sync to DWM vblank without blocking in Present(1, 0)
+{
+    InitPipeline(overlay);
+
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = UINT(w_);
     desc.Height = UINT(h_);
@@ -173,29 +223,41 @@ GlassRenderer::GlassRenderer(Gpu gpu, HWND hwnd, int width, int height, bool top
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
     desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    Check(gpu_.factory->CreateSwapChainForComposition(dev, &desc, nullptr, swap_.put()));
+    Check(gpu_.factory->CreateSwapChainForComposition(gpu_.device.get(), &desc, nullptr, swap_.put()));
     auto paced = swap_.as<IDXGISwapChain2>();
     Check(paced->SetMaximumFrameLatency(1));
     waitable_ = paced->GetFrameLatencyWaitableObject(); // NOLINT(cppcoreguidelines-prefer-member-initializer): made with the swap chain
 
-    auto dxgi = gpu_.device.as<IDXGIDevice>();
-    if (hwnd) {
-        Check(DCompositionCreateDevice(dxgi.get(), IID_PPV_ARGS(dcomp_.put())));
-        Check(dcomp_->CreateTargetForHwnd(hwnd, topmost, target_.put()));
-        Check(dcomp_->CreateVisual(visual_.put()));
-        Check(visual_->SetContent(swap_.get()));
-        Check(target_->SetRoot(visual_.get()));
-        Check(dcomp_->Commit());
-    }
+    try {
+        if (hwnd) {
+            auto dxgi = gpu_.device.as<IDXGIDevice>();
+            Check(DCompositionCreateDevice(dxgi.get(), IID_PPV_ARGS(dcomp_.put())));
+            Check(dcomp_->CreateTargetForHwnd(hwnd, topmost, target_.put()));
+            Check(dcomp_->CreateVisual(visual_.put()));
+            Check(visual_->SetContent(swap_.get()));
+            Check(target_->SetRoot(visual_.get()));
+            Check(dcomp_->Commit());
+        }
 
-    if (overlay) {
-        D2D1_FACTORY_OPTIONS fo{};
-        Check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory3), &fo, d2dFactory_.put_void()));
-        Check(d2dFactory_->CreateDevice(dxgi.get(), d2dDevice_.put()));
-        Check(d2dDevice_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, d2d_.put()));
-        Check(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory3), reinterpret_cast<IUnknown**>(dwrite_.put())));
+        CreateSizeDependent();
+    } catch (const winrt::hresult_error&) {
+        if (waitable_) {
+            CloseHandle(waitable_);
+            waitable_ = nullptr;
+        }
+        throw;
     }
+}
 
+GlassRenderer::GlassRenderer(Offscreen, Gpu gpu, int width, int height, bool overlay, bool alignedBackdrop)
+    : gpu_(std::move(gpu)),
+      w_(std::max(1, width)),
+      h_(std::max(1, height)),
+      alignedBackdrop_(alignedBackdrop),
+      sync_(0)
+{
+    InitPipeline(overlay);
+    CreateOffscreenTarget();
     CreateSizeDependent();
 }
 
@@ -208,6 +270,8 @@ GlassRenderer::~GlassRenderer()
 
 bool GlassRenderer::Ready()
 {
+    if (!waitable_)
+        return true;
     if (!ready_)
         ready_ = WaitForSingleObject(waitable_, 0) == WAIT_OBJECT_0;
     return ready_;
@@ -215,6 +279,8 @@ bool GlassRenderer::Ready()
 
 void GlassRenderer::SetOffset(POINT offset)
 {
+    if (!swap_)
+        return;
     // DXGI applies this translation with the next pixel buffer, not as an
     // independently committed DirectComposition visual property.
     const DXGI_MATRIX_3X2_F matrix{1, 0, 0, 1, float(offset.x), float(offset.y)};
@@ -242,6 +308,8 @@ void GlassRenderer::CreateSizeDependent()
     roiRtv_ = nullptr;
     edgeSourceSrv_ = nullptr;
     edgeSource_ = nullptr;
+    hdrSourceSrv_ = nullptr;
+    hdrSource_ = nullptr;
     Check(dev->CreateTexture2D(&td, nullptr, roi_.put()));
     Check(dev->CreateShaderResourceView(roi_.get(), nullptr, roiSrv_.put()));
     D3D11_RENDER_TARGET_VIEW_DESC rd{};
@@ -254,8 +322,7 @@ void GlassRenderer::CreateSizeDependent()
     gridMip_ = 0;
     while (gridMip_ + 1 < created.MipLevels && (rw >> gridMip_) > 96)
         ++gridMip_;
-    // 玻璃最多读取第六级；亮度网格在超宽屏上可能需要更小的层级。
-    UINT lastLevel = std::min(created.MipLevels - 1, std::max(6u, gridMip_));
+    const UINT lastLevel = std::min(created.MipLevels - 1, std::max(6u, gridMip_));
     for (UINT level = 1; level <= lastLevel; ++level) {
         auto& pass = reductionLevels_.emplace_back();
         D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
@@ -299,6 +366,8 @@ void GlassRenderer::CreateSizeDependent()
 
 void GlassRenderer::Resize(int width, int height)
 {
+    width = std::max(1, width);
+    height = std::max(1, height);
     if (width == w_ && height == h_)
         return;
     w_ = width;
@@ -307,34 +376,93 @@ void GlassRenderer::Resize(int width, int height)
         d2d_->SetTarget(nullptr);
     rtv_ = nullptr;
     overlayTarget_ = nullptr;
-    Check(swap_->ResizeBuffers(2, UINT(w_), UINT(h_), DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT));
+    if (swap_) {
+        Check(swap_->ResizeBuffers(2, UINT(w_), UINT(h_), DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT));
+    } else {
+        offscreenBack_ = nullptr;
+        CreateOffscreenTarget();
+    }
     CreateSizeDependent();
+    Commit();
 }
 
-void GlassRenderer::UpdateBackdrop(ID3D11Texture2D* frame, int x, int y)
+void GlassRenderer::Commit()
+{
+    if (dcomp_)
+        dcomp_->Commit();
+}
+
+void GlassRenderer::UpdateBackdrop(ID3D11Texture2D* frame, int x, int y, float sdrWhiteScale)
 {
     D3D11_TEXTURE2D_DESC fd{};
     frame->GetDesc(&fd);
+    if (!fd.Width || !fd.Height)
+        return;
     int x0 = x - kPad, y0 = y - kPad;
     if (alignedBackdrop_) {
         x0 = int(std::floor(double(x0) / 64)) * 64;
         y0 = int(std::floor(double(y0) / 64)) * 64;
     }
     roiOrigin_ = POINT{x - x0, y - y0};
-    int x1 = x0 + int(roiW_), y1 = y0 + int(roiH_);
-    int cx0 = std::max(0, x0), cy0 = std::max(0, y0), cx1 = std::min(int(fd.Width), x1), cy1 = std::min(int(fd.Height), y1);
-    if (!fd.Width || !fd.Height)
+    if (fd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        ConvertHdrBackdrop(frame, fd, x0, y0, sdrWhiteScale);
+    } else if (fd.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+        int x1 = x0 + int(roiW_), y1 = y0 + int(roiH_);
+        int cx0 = std::max(0, x0), cy0 = std::max(0, y0), cx1 = std::min(int(fd.Width), x1), cy1 = std::min(int(fd.Height), y1);
+        if (cx1 > cx0 && cy1 > cy0) {
+            D3D11_BOX box{UINT(cx0), UINT(cy0), 0, UINT(cx1), UINT(cy1), 1};
+            gpu_.context->CopySubresourceRegion(roi_.get(), 0, UINT(cx0 - x0), UINT(cy0 - y0), 0, frame, 0, &box);
+        }
+        if (x0 < 0 || y0 < 0 || x1 > int(fd.Width) || y1 > int(fd.Height))
+            ExtendBackdropEdges(frame, fd, x0, y0);
+    } else {
+        if (!hdrFormatWarned_) {
+            hdrFormatWarned_ = true;
+            Log(L"glass: ignoring unsupported backdrop format %u", static_cast<unsigned>(fd.Format));
+        }
         return;
-    if (cx1 > cx0 && cy1 > cy0) {
-        D3D11_BOX box{UINT(cx0), UINT(cy0), 0, UINT(cx1), UINT(cy1), 1};
-        gpu_.context->CopySubresourceRegion(roi_.get(), 0, UINT(cx0 - x0), UINT(cy0 - y0), 0, frame, 0, &box);
     }
-    if (x0 < 0 || y0 < 0 || x1 > int(fd.Width) || y1 > int(fd.Height))
-        ExtendBackdropEdges(frame, fd, x0, y0);
     mipsDirty_ = true;
     hasBackdrop_ = true;
     comparisonPending_ = true;
     QueueComparison();
+}
+
+void GlassRenderer::ConvertHdrBackdrop(ID3D11Texture2D* frame, const D3D11_TEXTURE2D_DESC& source, int x0, int y0, float sdrWhiteScale)
+{
+    auto* ctx = gpu_.context.get();
+    if (!hdrSource_) {
+        D3D11_TEXTURE2D_DESC td{roiW_, roiH_, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE};
+        Check(gpu_.device->CreateTexture2D(&td, nullptr, hdrSource_.put()));
+        Check(gpu_.device->CreateShaderResourceView(hdrSource_.get(), nullptr, hdrSourceSrv_.put()));
+    }
+    const int l = std::clamp(x0, 0, int(source.Width) - 1);
+    const int t = std::clamp(y0, 0, int(source.Height) - 1);
+    const int r = std::clamp(x0 + int(roiW_), l + 1, int(source.Width));
+    const int b = std::clamp(y0 + int(roiH_), t + 1, int(source.Height));
+    const D3D11_BOX box{UINT(l), UINT(t), 0, UINT(r), UINT(b), 1};
+    ctx->CopySubresourceRegion(hdrSource_.get(), 0, 0, 0, 0, frame, 0, &box);
+
+    const HdrBackdropParams params{l - x0, t - y0, r - l, b - t, std::clamp(sdrWhiteScale, 0.5f, 16.0f), {}};
+    ctx->UpdateSubresource(hdrCb_.get(), 0, nullptr, &params, 0, 0);
+    ID3D11Buffer* cb = hdrCb_.get();
+    ctx->PSSetConstantBuffers(0, 1, &cb);
+    ID3D11RenderTargetView* target = roiRtv_.get();
+    ctx->OMSetRenderTargets(1, &target, nullptr);
+    ctx->OMSetBlendState(nullptr, nullptr, ~0u);
+    D3D11_VIEWPORT viewport{0, 0, float(roiW_), float(roiH_), 0, 1};
+    ctx->RSSetViewports(1, &viewport);
+    ctx->RSSetState(nullptr);
+    ctx->IASetInputLayout(nullptr);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(vs_.get(), nullptr, 0);
+    ctx->PSSetShader(hdrPs_.get(), nullptr, 0);
+    ID3D11ShaderResourceView* resource = hdrSourceSrv_.get();
+    ctx->PSSetShaderResources(0, 1, &resource);
+    ctx->Draw(3, 0);
+    resource = nullptr;
+    ctx->PSSetShaderResources(0, 1, &resource);
+    ctx->OMSetRenderTargets(0, nullptr, nullptr);
 }
 
 void GlassRenderer::ExtendBackdropEdges(ID3D11Texture2D* frame, const D3D11_TEXTURE2D_DESC& source, int x, int y)
@@ -529,7 +657,10 @@ void GlassRenderer::EnsureBackBufferRtv()
     if (rtv_)
         return;
     winrt::com_ptr<ID3D11Texture2D> back;
-    Check(swap_->GetBuffer(0, IID_PPV_ARGS(back.put())));
+    if (swap_)
+        Check(swap_->GetBuffer(0, IID_PPV_ARGS(back.put())));
+    else
+        back = offscreenBack_;
     Check(gpu_.device->CreateRenderTargetView(back.get(), nullptr, rtv_.put()));
 }
 
@@ -610,7 +741,10 @@ bool GlassRenderer::DrawOverlay(const std::function<void(ID2D1DeviceContext2*)>&
 {
     if (!overlayTarget_) {
         winrt::com_ptr<IDXGISurface> surface;
-        Check(swap_->GetBuffer(0, IID_PPV_ARGS(surface.put())));
+        if (swap_)
+            Check(swap_->GetBuffer(0, IID_PPV_ARGS(surface.put())));
+        else
+            surface = offscreenBack_.as<IDXGISurface>();
         D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                                                              D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
         Check(d2d_->CreateBitmapFromDxgiSurface(surface.get(), &bp, overlayTarget_.put()));
@@ -628,18 +762,23 @@ bool GlassRenderer::DrawOverlay(const std::function<void(ID2D1DeviceContext2*)>&
     return true;
 }
 
-bool GlassRenderer::Present(const GlassParams& params, const std::function<void(ID2D1DeviceContext2*)>& overlay, bool backdropDirty)
+bool GlassRenderer::Present(const GlassParams& params, const std::function<void(ID2D1DeviceContext2*)>& overlay, bool backdropDirty,
+                            const std::function<bool(ID3D11RenderTargetView*, int, int)>& midLayer)
 {
-    return PresentSpan(std::span<const GlassParams>(&params, 1), overlay, backdropDirty);
+    return PresentSpan(std::span<const GlassParams>(&params, 1), overlay, backdropDirty, midLayer);
 }
 
-bool GlassRenderer::Present(const std::vector<GlassParams>& shapes, const std::function<void(ID2D1DeviceContext2*)>& overlay, bool backdropDirty)
+bool GlassRenderer::Present(const std::vector<GlassParams>& shapes, const std::function<void(ID2D1DeviceContext2*)>& overlay, bool backdropDirty,
+                            const std::function<bool(ID3D11RenderTargetView*, int, int)>& midLayer)
 {
-    return PresentSpan(shapes, overlay, backdropDirty);
+    return PresentSpan(shapes, overlay, backdropDirty, midLayer);
 }
 
-bool GlassRenderer::PresentSpan(std::span<const GlassParams> shapes, const std::function<void(ID2D1DeviceContext2*)>& overlay, bool backdropDirty)
+bool GlassRenderer::PresentSpan(std::span<const GlassParams> shapes, const std::function<void(ID2D1DeviceContext2*)>& overlay, bool backdropDirty,
+                                const std::function<bool(ID3D11RenderTargetView*, int, int)>& midLayer)
 {
+    lastPresentBusy_ = false;
+    bool recordPresented = false;
     auto* ctx = gpu_.context.get();
     EnsureBackBufferRtv();
     NormalizeShapes(shapes);
@@ -655,26 +794,36 @@ bool GlassRenderer::PresentSpan(std::span<const GlassParams> shapes, const std::
             RenderGlassShapes(glassCacheRtv_.get(), normParams_);
             cachedGlassParams_.assign(normParams_.begin(), normParams_.end());
             glassCacheValid_ = true;
-            ctx->CopySubresourceRegion(presented_.get(), 0, 0, 0, 0, roi_.get(), 0, nullptr);
-            hasPresented_ = hasBackdrop_;
+            recordPresented = true;
         }
         winrt::com_ptr<ID3D11Resource> back;
         rtv_->GetResource(back.put());
         ctx->CopyResource(back.get(), glassCache_.get());
+        if (midLayer && !midLayer(rtv_.get(), w_, h_))
+            return false;
         if (!DrawOverlay(overlay))
             return false;
     } else {
         PrepareBackdrop(); // a present can need the newest glass before its comparison completes
         RenderGlassShapes(rtv_.get(), normParams_);
         lastGlassDrawn_ = true;
+        recordPresented = true;
+    }
+    HRESULT hr = S_OK;
+    if (swap_) {
+        const UINT presentFlags = DXGI_PRESENT_DO_NOT_WAIT;
+        hr = swap_->Present(sync_, presentFlags);
+        if (hr == DXGI_ERROR_INVALID_CALL)
+            hr = swap_->Present(sync_, 0);
+    }
+    const PresentStateTransition next = ResolvePresentTransition(hr, hasPresented_, hasBackdrop_, recordPresented);
+    ready_ = next.ready;
+    hasPresented_ = next.hasPresented;
+    lastPresentBusy_ = next.lastPresentBusy;
+    if (next.commitPresentedBackdrop)
         ctx->CopySubresourceRegion(presented_.get(), 0, 0, 0, 0, roi_.get(), 0, nullptr);
-        hasPresented_ = hasBackdrop_;
-    }
-    HRESULT hr = swap_->Present(sync_, 0);
-    if (SUCCEEDED(hr)) {
-        ready_ = false;
+    if (SUCCEEDED(hr) || hr == DXGI_ERROR_WAS_STILL_DRAWING)
         return true;
-    }
     Log(L"glass: swap chain Present failed: 0x%08X", static_cast<unsigned>(hr));
     return false;
 }

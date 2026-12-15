@@ -17,17 +17,24 @@ namespace atrium {
 namespace {
 
 constexpr wchar_t kClass[] = L"AtriumSurface";
-constexpr UINT_PTR kHideTimer = 0x5A01, kGlassWaitTimer = 0x5A03;
-constexpr UINT kHideMs = 140;        // the closing pop (PopVisual) lasts 130 ms
-constexpr double kGlassWaitMs = 300; // then a plain panel stands in for missing glass
 // What the shared Direct2D device may keep in its caches (layers, effects' intermediates, glyph atlases;
 // system memory on WARP) before it purges them. Its default follows the adapter's memory, and with the
 // desktop widgets keeping the device alive the caches grew by megabytes for each popup opened.
 constexpr UINT64 kTextureCacheBytes = 32ull << 20;
+constexpr UINT_PTR kHideTimer = 0x5A01, kGlassWaitTimer = 0x5A03, kPresentFallbackTimer = 0x5A04;
+constexpr UINT kHideMs = 140;            // the closing pop (PopVisual) lasts 130 ms
+constexpr UINT kPresentFallbackMs = 150; // force Present() if glass presentation does not arrive
+constexpr double kGlassWaitMs = 300;     // then a plain panel stands in for missing glass
 
 GlassHost* g_host = nullptr;
 bool g_capturable = false, g_captureVisible = false;
 std::vector<Surface*> g_all;
+
+bool HasPendingUserInput()
+{
+    MSG msg{};
+    return PeekMessageW(&msg, nullptr, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) || PeekMessageW(&msg, nullptr, WM_MOUSEFIRST, WM_MOUSELAST, PM_NOREMOVE);
+}
 
 } // namespace
 
@@ -70,14 +77,16 @@ std::shared_ptr<Surface::Shared> Surface::SharedDevice()
         Log(L"surface: no D3D11 device");
         return nullptr;
     }
-    auto dxgiDevice = s->d3d.as<IDXGIDevice>();
+    auto dxgiDevice = s->d3d.try_as<IDXGIDevice>();
     winrt::com_ptr<IDXGIAdapter> adapter;
-    dxgiDevice->GetAdapter(adapter.put());
-    adapter->GetParent(IID_PPV_ARGS(s->dxgi.put()));
+    if (!dxgiDevice || FAILED(dxgiDevice->GetAdapter(adapter.put())) || !adapter || FAILED(adapter->GetParent(IID_PPV_ARGS(s->dxgi.put()))) || !s->dxgi) {
+        Log(L"surface: dxgi adapter/factory setup failed");
+        return nullptr;
+    }
     D2D1_FACTORY_OPTIONS fo{};
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &fo, s->d2dFactory.put_void())) ||
-        FAILED(s->d2dFactory->CreateDevice(dxgiDevice.get(), s->d2d.put())) ||
-        FAILED(DCompositionCreateDevice(dxgiDevice.get(), IID_PPV_ARGS(s->dcomp.put())))) {
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &fo, s->d2dFactory.put_void())) || !s->d2dFactory ||
+        FAILED(s->d2dFactory->CreateDevice(dxgiDevice.get(), s->d2d.put())) || !s->d2d ||
+        FAILED(DCompositionCreateDevice(dxgiDevice.get(), IID_PPV_ARGS(s->dcomp.put()))) || !s->dcomp) {
         Log(L"surface: device setup failed");
         return nullptr;
     }
@@ -113,7 +122,10 @@ Surface::Surface(HINSTANCE instance, const wchar_t* title, bool activatable, flo
     // captures only while the bar uses Windows.Graphics.Capture).
     g_all.push_back(this);
     ApplyCaptureExclusion();
-    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite_.put()));
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite_.put())))) {
+        dwrite_ = nullptr;
+        Log(L"surface: DWriteCreateFactory failed");
+    }
 }
 
 Surface::~Surface()
@@ -122,14 +134,33 @@ Surface::~Surface()
     if (hwnd_) {
         if (g_host)
             g_host->SetPanel(GlassPanel{hwnd_}); // not visible: removes the layer
+        KillTimer(hwnd_, kHideTimer);
+        KillTimer(hwnd_, kGlassWaitTimer);
+        KillTimer(hwnd_, kPresentFallbackTimer);
+        ResetDevice();
         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
         DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
+    } else {
+        ResetDevice();
     }
 }
 
 void Surface::SetGlassHost(GlassHost* host)
 {
     g_host = host;
+    const std::vector<Surface*> surfaces = g_all;
+    for (Surface* s : surfaces) {
+        if (std::ranges::find(g_all, s) == g_all.end())
+            continue;
+        if (s->presentPending_) {
+            if (s->hwnd_)
+                KillTimer(s->hwnd_, kPresentFallbackTimer);
+            s->Present();
+        }
+        if (host && std::ranges::find(g_all, s) != g_all.end() && (s->visible_ || s->hiding_))
+            s->PublishPanel();
+    }
     if (!host)
         FramePump::Get().Shutdown();
 }
@@ -222,6 +253,7 @@ void Surface::PublishPanel()
     }
     p.visible = visible_ || hiding_;
     p.desktop = desktopLayer_;
+    p.material = material_;
     if (desktopLayer_)
         p.offset = POINT{window_.left - nativeWindow_.left, window_.top - nativeWindow_.top};
     p.animating = shapesAnimating_;
@@ -244,6 +276,15 @@ void Surface::StartGlassWait()
         SetTimer(hwnd_, kGlassWaitTimer, UINT(kGlassWaitMs) + 20, nullptr);
 }
 
+void Surface::SetMaterial(MaterialSurface material)
+{
+    if (material == material_)
+        return;
+    material_ = material;
+    if (visible_ || hiding_)
+        PublishPanel();
+}
+
 void Surface::SetGlassless(bool on)
 {
     if (on == glassless_)
@@ -259,6 +300,7 @@ void Surface::SetGlassless(bool on)
         glassPending_ = false;
         glassReady_ = true;
         KillTimer(hwnd_, kGlassWaitTimer);
+        KillTimer(hwnd_, kPresentFallbackTimer);
         Present(); // a frame waiting for the glass that will not come
         Invalidate();
         return;
@@ -305,6 +347,105 @@ bool Surface::HandleMouse(UINT m, LPARAM& l)
     return false;
 }
 
+bool Surface::HandleTouchPan(UINT m, WPARAM w, LPARAM l)
+{
+    if (desktopLayer_ || clickThrough_ || hiding_)
+        return false;
+    switch (m) {
+    case WM_POINTERDOWN:
+    case WM_POINTERUPDATE:
+    case WM_POINTERUP:
+    case WM_POINTERCAPTURECHANGED: break;
+    default: return false;
+    }
+    const uint32_t id = GET_POINTERID_WPARAM(w);
+    if (m == WM_POINTERDOWN) {
+        POINTER_INPUT_TYPE type = PT_POINTER;
+        bool touchLike = GetPointerType(id, &type) && (type == PT_TOUCH || type == PT_PEN);
+        if (!touchLike) {
+            POINTER_INFO info{};
+            if (GetPointerInfo(id, &info)) {
+                type = info.pointerType;
+                touchLike = type == PT_TOUCH || type == PT_PEN;
+            }
+        }
+        if (!touchLike)
+            return false;
+        touchPan_.Down(id, {GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+        return false;
+    }
+    if (m == WM_POINTERUP) {
+        touchPan_.Up(id);
+        return false;
+    }
+    if (m == WM_POINTERCAPTURECHANGED) {
+        touchPan_.Cancel();
+        return false;
+    }
+    bool firstVertical = false;
+    const int steps = touchPan_.Move(id, {GET_X_LPARAM(l), GET_Y_LPARAM(l)}, scale_, GetTickCount64(), &firstVertical);
+    if (firstVertical)
+        PostMessageW(hwnd_, WM_CANCELMODE, 0, 0);
+    if (steps == 0)
+        return false;
+    PostMessageW(hwnd_, WM_MOUSEWHEEL, MAKEWPARAM(0, short(-steps * WHEEL_DELTA)), l);
+    return true;
+}
+
+bool Surface::HandleFrameMessage(UINT m, WPARAM w)
+{
+    switch (m) {
+    case WM_TIMER:
+        if (w == kHideTimer) {
+            FinishHide();
+            return true;
+        }
+        if (w == kGlassWaitTimer) {
+            KillTimer(hwnd_, kGlassWaitTimer);
+            if (visible_ && !glassReady_ && (ClockMs() - shownMs_) >= kGlassWaitMs) {
+                Invalidate(); // a plain panel if the glass still has not come
+                if (onReady)
+                    onReady();
+            }
+            return true;
+        }
+        if (w == kPresentFallbackTimer) {
+            KillTimer(hwnd_, kPresentFallbackTimer);
+            if (presentPending_)
+                Present();
+            return true;
+        }
+        return false;
+    case WM_SURFACE_FRAME:
+        if (visible_) {
+            if (HasPendingUserInput())
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            else
+                Paint();
+        }
+        return true;
+    case WM_GLASS_PRESENTED:
+        if (presentPending_ && unsigned(w) >= presentGen_) {
+            KillTimer(hwnd_, kPresentFallbackTimer);
+            Present();
+        }
+        return true;
+    case WM_GLASS_READY:
+        if (!glassReady_ && (visible_ || hiding_) && w != 0 && unsigned(w) == glassShown_) {
+            glassReady_ = true;
+            KillTimer(hwnd_, kGlassWaitTimer);
+            if (visible_) {
+                Invalidate();
+                if (onReady)
+                    onReady();
+            }
+        }
+        return true;
+    case WM_GLASS_INK: SetInk(w != 0, InkFor(hwnd_)); return true;
+    default: return false;
+    }
+}
+
 LRESULT CALLBACK Surface::Proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     auto* self = reinterpret_cast<Surface*>(GetWindowLongPtrW(h, GWLP_USERDATA));
@@ -312,40 +453,12 @@ LRESULT CALLBACK Surface::Proc(HWND h, UINT m, WPARAM w, LPARAM l)
         return DefWindowProcW(h, m, w, l);
     if (self->clickThrough_ && m == WM_NCHITTEST)
         return HTTRANSPARENT;
-    switch (m) {
-    case WM_TIMER:
-        if (w == kHideTimer) {
-            self->FinishHide();
-            return 0;
-        }
-        if (w == kGlassWaitTimer) {
-            KillTimer(h, kGlassWaitTimer);
-            self->Invalidate(); // a plain panel if the glass still has not come
-            if (self->onReady && !self->glassReady_)
-                self->onReady();
-            return 0;
-        }
-        break;
-    case WM_SURFACE_FRAME:
-        if (self->visible_)
-            self->Paint();
+    if (self->HandleFrameMessage(m, w))
         return 0;
-    case WM_GLASS_PRESENTED:
-        if (self->presentPending_ && unsigned(w) >= self->presentGen_)
-            self->Present();
+    if (self->HandleTouchPan(m, w, l))
         return 0;
-    case WM_GLASS_READY:
-        if (!self->glassReady_ && self->visible_) {
-            self->glassReady_ = true;
-            KillTimer(h, kGlassWaitTimer);
-            self->Invalidate();
-            if (self->onReady)
-                self->onReady();
-        }
+    if (self->touchPan_.ShouldSuppressClick(GetTickCount64()) && (m == WM_LBUTTONDOWN || m == WM_LBUTTONUP || m == WM_LBUTTONDBLCLK))
         return 0;
-    case WM_GLASS_INK: self->SetInk(w != 0, InkFor(h)); return 0;
-    default: break;
-    }
     if (self->HandleMouse(m, l))
         return 0;
     if (self->message) {
@@ -364,6 +477,10 @@ LRESULT CALLBACK Surface::Proc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     case WM_ERASEBKGND: return 1;
     case WM_DPICHANGED:
+        if (self->applyingPlacement_) {
+            self->scale_ = PopupScale(self->rect_);
+            return 0;
+        }
         self->Place(self->rect_);
         self->PublishPanel();
         self->Invalidate();
@@ -376,24 +493,34 @@ LRESULT CALLBACK Surface::Proc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
 }
 
-void Surface::Place(RECT rect, HWND behind)
+void Surface::Place(RECT rect, bool keepZOrder, HWND behind)
 {
     rect_ = rect;
     scale_ = PopupScale(rect);
     int inset = InsetPx();
     window_ = RECT{rect.left - inset, rect.top - inset, rect.right + inset, rect.bottom + inset};
-    ApplyPlacement(behind);
+    ApplyPlacement(keepZOrder, behind);
 }
 
-void Surface::ApplyPlacement(HWND behind)
+void Surface::ApplyPlacement(bool keepZOrder, HWND behind)
 {
     if (desktopLayer_) {
+        HMONITOR mon = MonitorFromRect(&rect_, MONITOR_DEFAULTTONEAREST);
         MONITORINFO monitor{sizeof(monitor)};
-        GetMonitorInfoW(MonitorFromRect(&rect_, MONITOR_DEFAULTTONEAREST), &monitor);
-        if (!EqualRect(&nativeWindow_, &monitor.rcMonitor)) {
-            nativeWindow_ = monitor.rcMonitor;
+        RECT targetMonitor{};
+        if (!mon || GetMonitorInfoW(mon, &monitor) == FALSE)
+            targetMonitor = !IsRectEmpty(&window_) ? window_ : rect_;
+        else
+            targetMonitor = monitor.rcMonitor;
+        if (IsRectEmpty(&targetMonitor))
+            return;
+        if (!EqualRect(&nativeWindow_, &targetMonitor)) {
+            nativeWindow_ = targetMonitor;
+            presentedWindow_ = {};
+            const bool prevApplying = std::exchange(applyingPlacement_, true);
             SetWindowPos(hwnd_, nullptr, nativeWindow_.left, nativeWindow_.top, nativeWindow_.right - nativeWindow_.left,
                          nativeWindow_.bottom - nativeWindow_.top, SWP_NOACTIVATE | SWP_NOZORDER);
+            applyingPlacement_ = prevApplying;
             inputRegion_ = {};
         }
         // The host has no full-screen bitmap. Its region admits only the
@@ -411,7 +538,11 @@ void Surface::ApplyPlacement(HWND behind)
         }
         return;
     }
-    SetWindowPos(hwnd_, behind ? behind : HWND_TOPMOST, window_.left, window_.top, window_.right - window_.left, window_.bottom - window_.top, SWP_NOACTIVATE);
+    const bool noZOrder = keepZOrder;
+    const UINT flags = SWP_NOACTIVATE | (noZOrder ? SWP_NOZORDER : 0u);
+    const bool prevApplying = std::exchange(applyingPlacement_, true);
+    SetWindowPos(hwnd_, behind ? behind : HWND_TOPMOST, window_.left, window_.top, window_.right - window_.left, window_.bottom - window_.top, flags);
+    applyingPlacement_ = prevApplying;
     ApplyRegion();
 }
 
@@ -449,40 +580,55 @@ void Surface::ApplyRegion()
         DeleteObject(shape);
 }
 
-void Surface::Show(RECT rect, bool activate, POINT anchor, bool pop, HWND behind)
+void Surface::Show(RECT rect, bool activate, POINT anchor, bool pop, bool raiseTopmost, HWND behind)
 {
     KillTimer(hwnd_, kHideTimer);
-    Place(rect, behind);
+    Place(rect, !raiseTopmost && !behind, behind);
     anchor_ = anchor;
     const bool wasVisible = visible_;
     bool wasHiding = hiding_;
     hiding_ = false;
     if (!visible_) {
         visible_ = true;
+        failedFrames_ = 0;
         firstPaint_ = !wasHiding;
-        if (!wasHiding)
-            StartGlassWait();
+        StartGlassWait();
+        // Win10 WGC can replace a reused popup with a black rectangle after SW_HIDE.
+        // Re-arm exclusion while the HWND is still hidden, before its next frame.
+        if (!wasHiding && !private_ && !g_capturable && !g_captureVisible && !IsWindowVisible(hwnd_)) {
+            SetWindowDisplayAffinity(hwnd_, WDA_NONE);
+            ApplyCaptureExclusion();
+        }
         if (behind)
             SetWindowPos(hwnd_, behind, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         else
             ShowWindow(hwnd_, activate && activatable_ ? SW_SHOW : SW_SHOWNOACTIVATE);
+        if (!wasVisible)
+            ApplyCaptureExclusion();
     }
-    if (!desktopLayer_ && !behind)
+    if (!desktopLayer_ && raiseTopmost && !behind)
         SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | (activate && activatable_ ? 0 : SWP_NOACTIVATE));
     if (activate && activatable_ && !SetForegroundWindow(hwnd_))
         SwitchToThisWindow(hwnd_, TRUE);
     // The content and glass use the same origin and opening curve.
     popOpen_ = true;
     popStartMs_ = pop ? ClockMs() : 0;
-    if (EnsureDevice() && pop)
-        PopVisual(shared_->dcomp.get(), visual_.get(), true, float(PopOrigin(anchor).x), float(PopOrigin(anchor).y));
-    Paint();
+    if (EnsureDevice()) {
+        if (pop) {
+            PopVisual(shared_->dcomp.get(), visual_.get(), true, float(PopOrigin(anchor).x), float(PopOrigin(anchor).y));
+        } else if (wasHiding) {
+            visual_->SetTransform(nullptr);
+            visual_->SetEffect(nullptr);
+            shared_->dcomp->Commit();
+        }
+    }
     PublishPanel();
+    Paint();
     if (!wasVisible && glassReady_ && onReady)
         onReady();
 }
 
-void Surface::Move(RECT rect)
+void Surface::Move(RECT rect, bool keepZOrder)
 {
     // Keep each desktop content frame paired with its glass geometry.
     // Input can replace the next request
@@ -492,15 +638,28 @@ void Surface::Move(RECT rect)
         frameWanted_ = true;
         return;
     }
-    if (EqualRect(&rect, &rect_))
+    bool monitorChanged = false;
+    if (desktopLayer_) {
+        HMONITOR mon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO monitor{sizeof(monitor)};
+        if (mon && GetMonitorInfoW(mon, &monitor) && !EqualRect(&monitor.rcMonitor, &nativeWindow_))
+            monitorChanged = true;
+    }
+    if (!monitorChanged && EqualRect(&rect, &rect_))
         return;
     bool resized = rect.right - rect.left != rect_.right - rect_.left || rect.bottom - rect.top != rect_.bottom - rect_.top;
-    Place(rect);
+    Place(rect, keepZOrder);
     if (visible_) {
         PublishPanel();
         if (resized || desktopLayer_) // desktop translation travels with the pixel buffer
             Invalidate();
     }
+}
+
+void Surface::RaiseTopmost()
+{
+    if (hwnd_ && !desktopLayer_)
+        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
 
 void Surface::ReserveResize(D2D1_SIZE_F sizeDip)
@@ -513,6 +672,8 @@ void Surface::ReserveResize(D2D1_SIZE_F sizeDip)
         return;
     resizeReserve_ = sizeDip;
     presentPending_ = false;
+    if (hwnd_)
+        KillTimer(hwnd_, kPresentFallbackTimer);
     if (visible_) {
         PublishPanel();
         Invalidate();
@@ -521,6 +682,8 @@ void Surface::ReserveResize(D2D1_SIZE_F sizeDip)
 
 void Surface::Hide(bool animate)
 {
+    KillTimer(hwnd_, kGlassWaitTimer);
+    KillTimer(hwnd_, kPresentFallbackTimer);
     if (!visible_)
         return;
     visible_ = false;
@@ -546,6 +709,7 @@ void Surface::FinishHide()
 {
     KillTimer(hwnd_, kHideTimer);
     KillTimer(hwnd_, kGlassWaitTimer);
+    KillTimer(hwnd_, kPresentFallbackTimer);
     hiding_ = false;
     visible_ = false;
     glassReady_ = false;
@@ -563,6 +727,8 @@ void Surface::SetInk(bool dark, const InkGrid& grid)
     double now = ClockMs();
     // Not on screen yet (or a new grid): the ink is just taken.
     bool snap = !visible_ || !glassReady_;
+    if (!snap && dark == darkInk_ && grid == inkGrid_)
+        return;
     darkInk_ = dark;
     if (snap)
         inkAll_ = InkFade{};
@@ -572,7 +738,12 @@ void Surface::SetInk(bool dark, const InkGrid& grid)
     inkGrid_ = grid;
     for (size_t i = 0; i < inkCells_.size(); ++i)
         inkCells_[i].Target(grid.dark[i] ? 1.f : 0.f, now);
-    Invalidate();
+    if (!visible_)
+        return;
+    if (HasPendingUserInput())
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    else
+        Invalidate();
 }
 
 void Surface::Invalidate()
@@ -583,6 +754,8 @@ void Surface::Invalidate()
 
 void Surface::ResetDevice()
 {
+    if (hwnd_)
+        KillTimer(hwnd_, kPresentFallbackTimer);
     presentPending_ = false;
     presentedWindow_ = {};
     nextResize_.reset();
@@ -596,9 +769,16 @@ void Surface::ResetDevice()
     swap_ = nullptr;
     brush_ = nullptr;
     calloutMask_ = nullptr;
+    calloutStrokeMask_ = nullptr;
     roundedMask_ = nullptr;
     blur_ = nullptr; // an effect belongs to the device context that made it
     bitmaps_.clear();
+    bitmapBytes_ = 0;
+    bitmapUseSeq_ = 0;
+    imeGlyphs_.Clear();
+    wifiGlyphs_.Clear();
+    icons_.Clear();
+    roundStroke_.Clear();
     bufW_ = bufH_ = 0;
     if (shared_)
         shared_->dcomp->Commit();
@@ -618,8 +798,10 @@ bool Surface::EnsureDevice()
     if (d2d_)
         return true;
     shared_ = SharedDevice();
-    if (!shared_)
+    if (!shared_) {
+        RetryFrame();
         return false;
+    }
     const auto size = BufferSize();
     int w = int(size.width), h = int(size.height);
     DXGI_SWAP_CHAIN_DESC1 desc{};
@@ -637,13 +819,47 @@ bool Surface::EnsureDevice()
         FAILED(visual_->SetContent(swap_.get())) || FAILED(target_->SetRoot(visual_.get())) || FAILED(s.dcomp->Commit()) ||
         FAILED(s.d2d->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, d2d_.put()))) {
         Log(L"surface: swap chain setup failed");
-        s.lost = true; // a fresh shared device next time
-        ResetDevice();
+        RecoverDevice(); // marks shared_->lost, resets, and retries boundedly
         return false;
     }
     bufW_ = w;
     bufH_ = h;
     return true;
+}
+
+void Surface::RecoverDevice()
+{
+    if (shared_)
+        shared_->lost = true;
+    ResetDevice();
+    RetryFrame();
+}
+
+void Surface::SetupCanvasInk(Canvas& c)
+{
+    c.panel = !g_host || (!glassReady_ && (c.now - shownMs_) > kGlassWaitMs);
+    if (c.panel) {
+        c.theme = Theme::Panel();
+        c.inkDark = c.theme.light ? 1.f : 0.f;
+        return;
+    }
+    // The inks fade to what the glass needs now (InkFade).
+    bool fading = inkAll_.Moving(c.now);
+    c.inkDark = inkAll_.set ? inkAll_.Value(c.now) : (darkInk_ ? 1.f : 0.f);
+    c.theme = Theme::Mix(c.inkDark);
+    if (!inkCells_.empty()) {
+        c.ink.w = inkGrid_.w;
+        c.ink.h = inkGrid_.h;
+        c.ink.cellX = inkGrid_.cellX;
+        c.ink.cellY = inkGrid_.cellY;
+        c.ink.dark.resize(inkCells_.size());
+        for (size_t i = 0; i < inkCells_.size(); ++i) {
+            c.ink.dark[i] = inkCells_[i].Value(c.now);
+            fading |= inkCells_[i].Moving(c.now);
+        }
+    }
+    if (fading)
+        frameWanted_ = true;
 }
 
 void Surface::Paint()
@@ -655,6 +871,30 @@ void Surface::Paint()
     painting_ = true;
     PaintFrame();
     painting_ = false;
+}
+
+bool Surface::PrepareSwapTarget(int w, int h)
+{
+    if (w != bufW_ || h != bufH_) {
+        d2d_->SetTarget(nullptr);
+        backTarget_ = nullptr;
+        if (FAILED(swap_->ResizeBuffers(2, UINT(w), UINT(h), DXGI_FORMAT_B8G8R8A8_UNORM, 0))) {
+            RecoverDevice();
+            return false;
+        }
+        bufW_ = w;
+        bufH_ = h;
+    }
+    if (!backTarget_) {
+        winrt::com_ptr<IDXGISurface> back;
+        D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                                                             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        if (FAILED(swap_->GetBuffer(0, IID_PPV_ARGS(back.put()))) || FAILED(d2d_->CreateBitmapFromDxgiSurface(back.get(), &bp, backTarget_.put()))) {
+            RecoverDevice();
+            return false;
+        }
+    }
+    return true;
 }
 
 void Surface::PaintFrame()
@@ -669,25 +909,8 @@ void Surface::PaintFrame()
         return;
     const auto size = BufferSize();
     int w = int(size.width), h = int(size.height);
-    if (w != bufW_ || h != bufH_) {
-        d2d_->SetTarget(nullptr);
-        backTarget_ = nullptr;
-        if (FAILED(swap_->ResizeBuffers(2, UINT(w), UINT(h), DXGI_FORMAT_B8G8R8A8_UNORM, 0))) {
-            ResetDevice();
-            return;
-        }
-        bufW_ = w;
-        bufH_ = h;
-    }
-    if (!backTarget_) {
-        winrt::com_ptr<IDXGISurface> back;
-        D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                                                             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-        if (FAILED(swap_->GetBuffer(0, IID_PPV_ARGS(back.put()))) || FAILED(d2d_->CreateBitmapFromDxgiSurface(back.get(), &bp, backTarget_.put()))) {
-            ResetDevice();
-            return;
-        }
-    }
+    if (!PrepareSwapTarget(w, h))
+        return;
     LARGE_INTEGER t0, t1, f;
     QueryPerformanceCounter(&t0);
     d2d_->SetTarget(backTarget_.get());
@@ -700,29 +923,7 @@ void Surface::PaintFrame()
         d2d_->SetTransform(D2D1::Matrix3x2F::Translation(inset, inset));
         Canvas c(*this, d2d_.get(), scale_);
         c.now = ClockMs();
-        c.panel = !g_host || (!glassReady_ && c.now - shownMs_ > kGlassWaitMs);
-        if (c.panel) {
-            c.theme = Theme::Panel();
-            c.inkDark = c.theme.light ? 1.f : 0.f;
-        } else {
-            // The inks fade to what the glass needs now (InkFade).
-            bool fading = inkAll_.Moving(c.now);
-            c.inkDark = inkAll_.set ? inkAll_.Value(c.now) : (darkInk_ ? 1.f : 0.f);
-            c.theme = Theme::Mix(c.inkDark);
-            if (!inkCells_.empty()) {
-                c.ink.w = inkGrid_.w;
-                c.ink.h = inkGrid_.h;
-                c.ink.cellX = inkGrid_.cellX;
-                c.ink.cellY = inkGrid_.cellY;
-                c.ink.dark.resize(inkCells_.size());
-                for (size_t i = 0; i < inkCells_.size(); ++i) {
-                    c.ink.dark[i] = inkCells_[i].Value(c.now);
-                    fading |= inkCells_[i].Moving(c.now);
-                }
-            }
-            if (fading)
-                frameWanted_ = true;
-        }
+        SetupCanvasInk(c);
         paint(c);
         d2d_->SetTransform(D2D1::Matrix3x2F::Identity());
     }
@@ -739,31 +940,34 @@ void Surface::PaintFrame()
     }
     if (FAILED(hr)) {
         Log(L"surface: paint failed 0x%08X, recreating", unsigned(hr));
-        if (shared_)
-            shared_->lost = true;
-        ResetDevice();
-        RetryFrame();
+        RecoverDevice();
         return;
     }
-    failedFrames_ = 0;
     paintMs_ = ms;
     presentGen_ = glassGen_;
     presentPending_ = true;
     bool waitForGlass = glassPending_ && glassReady_ && !IsGlassPresented(hwnd_, presentGen_);
     glassPending_ = false;
-    if (!waitForGlass)
+    if (!waitForGlass) {
+        if (hwnd_)
+            KillTimer(hwnd_, kPresentFallbackTimer);
         Present();
+    } else if (hwnd_) {
+        SetTimer(hwnd_, kPresentFallbackTimer, kPresentFallbackMs, nullptr);
+    }
 }
 
 void Surface::Present()
 {
+    if (hwnd_)
+        KillTimer(hwnd_, kPresentFallbackTimer);
     if (!visible_ || !presentPending_ || !swap_)
         return;
     if (desktopLayer_) {
         ApplyPlacement();
         const DXGI_MATRIX_3X2_F matrix{1, 0, 0, 1, float(window_.left - nativeWindow_.left), float(window_.top - nativeWindow_.top)};
         if (FAILED(swap_.as<IDXGISwapChain2>()->SetMatrixTransform(&matrix))) {
-            ResetDevice();
+            RecoverDevice();
             return;
         }
         // One composed frame later the region can forget the previous bounds.
@@ -774,12 +978,10 @@ void Surface::Present()
     HRESULT hr = swap_->Present(0, 0);
     if (FAILED(hr)) {
         Log(L"surface: present failed 0x%08X, recreating", unsigned(hr));
-        if (shared_)
-            shared_->lost = true;
-        ResetDevice();
-        RetryFrame();
+        RecoverDevice();
         return;
     }
+    failedFrames_ = 0;
     const double ms = paintMs_;
     // Frame statistics of an animation (a run of frames that asked for more).
     double end = ClockMs();
@@ -807,6 +1009,8 @@ void Surface::Present()
     }
     if (releaseResize_ && !presentPending_ && !nextResize_)
         ReserveResize(D2D1::SizeF());
+    if (onPresented)
+        onPresented();
     if (frameWanted_ && visible_)
         FramePump::Get().Want(hwnd_);
 }

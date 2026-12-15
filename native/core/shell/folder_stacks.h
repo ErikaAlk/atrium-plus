@@ -28,6 +28,13 @@ struct StackFolder {
 // Trims leading/trailing ASCII whitespace and non-root trailing slashes.
 std::wstring NormalizeFolderPath(std::wstring path);
 
+// Normalizes slashes to '\' and strips Win32 \\?\ / \\?\UNC\ prefixes when < MAX_PATH
+// and no path component ends with a trailing '.' or ' '.
+std::wstring ShellFriendlyPath(const std::wstring& path);
+
+// Formats a folder path for explorer.exe without doubling a root's trailing backslash.
+std::wstring FormatExplorerFolderArg(const std::wstring& path);
+
 // Normalizes, drops empty paths, deduplicates case-insensitively keeping the
 // first occurrence, and truncates to maxCount.
 std::vector<std::wstring> DedupeFolders(std::vector<std::wstring> paths, size_t maxCount);

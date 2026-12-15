@@ -23,6 +23,25 @@ public sealed partial class MainWindow
     private Photo? _finderPhoto;
     private byte[]? _finderPhotoPixels;
 
+    private const int FinderPage = 20;
+    private readonly List<(SliderDef Def, SliderTile Tile)> _finderRows = [];
+
+    private void AddFinderSlider(SliderDef def)
+    {
+        var tile = new SliderTile { Flat = true };
+        tile.Configure(def.Title, def.Min, def.Max, def.Step, def.Unit);
+        tile.UserValueChanged += value =>
+        {
+            if (_loading) return;
+            def.Set(CurrentSettings, value);
+            CurrentSettings.Preset = "custom";
+            LoadMaterialControls();
+            Changed();
+        };
+        _finderRows.Add((def, tile));
+        FinderMaterialRows.Children.Add(tile);
+    }
+
     private async void ShowFinderPreview()
     {
         if (_finderRequest is { } previous && previous.Generation == Photo.Generation &&
@@ -46,7 +65,7 @@ public sealed partial class MainWindow
         {
             rendered = _finderRequest;
             byte[] pixels = await Task.Run(() => RenderFinderMaterial(rendered.Photo.Value, rendered.Settings));
-            if (!_updatesClosed && rendered.Generation == Photo.Generation)
+            if (!_session.Closed && rendered.Generation == Photo.Generation)
             {
                 _finderBitmap ??= new WriteableBitmap(FinderWidth, FinderHeight);
                 using (var target = _finderBitmap.PixelBuffer.AsStream()) target.Write(pixels);
@@ -54,7 +73,7 @@ public sealed partial class MainWindow
                 FinderPreview.Source = _finderBitmap;
                 Ready("finder", rendered.Generation);
             }
-        } while (!_updatesClosed && rendered != _finderRequest);
+        } while (!_session.Closed && rendered != _finderRequest);
         _finderRendering = false;
     }
 
@@ -122,6 +141,10 @@ public sealed partial class MainWindow
     }
     private void RefreshFinder()
     {
+        bool wasLoading = _loading;
+        _loading = true;
+        foreach (var (def, tile) in _finderRows) tile.SetValue(def.Get(CurrentSettings));
+        _loading = wasLoading;
         bool folders = OwnsFinderVerb("Directory"), drives = OwnsFinderVerb("Drive");
         bool installed = System.IO.File.Exists(FinderPath);
         bool enabled = installed && CurrentSettings.Finder && _session.Saved.Finder;

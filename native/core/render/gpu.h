@@ -17,6 +17,7 @@ struct Gpu {
     std::wstring adapterName;
 
     static Gpu ForMonitor(HMONITOR monitor);
+    static Gpu ForWarp();
 };
 
 } // namespace atrium

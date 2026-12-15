@@ -3,6 +3,7 @@
 // lasts ten seconds, ends when its window has joined, and all end when the stage changes.
 #pragma once
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <map>
@@ -13,16 +14,16 @@ namespace atrium {
 enum class StageAdoptAction { Up, Adopt, Wait, Drop };
 
 // Pure decision for a stage window during AdoptMinimized:
-// - non-iconic windows stay up only on the managed monitor;
-// - iconic windows on the stage are adopted (even if Win32 moved them to -32000 off-monitor or
-//   they missed up_), unless still restoring from an unpark without a picture.
+// - windows off the managed monitor (including iconic ones whose normal placement is on another
+//   display) are dropped so a stage never adopts another display's minimize;
+// - iconic windows on the managed monitor are adopted unless still restoring from an unpark.
 inline StageAdoptAction DecideStageAdopt(bool parked, bool visible, bool iconic, bool onMonitor, bool inUp, bool restoring)
 {
     (void)inUp;
-    if (parked || !visible)
+    if (parked || !visible || !onMonitor)
         return StageAdoptAction::Drop;
     if (!iconic)
-        return onMonitor ? StageAdoptAction::Up : StageAdoptAction::Drop;
+        return StageAdoptAction::Up;
     if (restoring)
         return StageAdoptAction::Wait;
     return StageAdoptAction::Adopt;
@@ -62,9 +63,22 @@ inline bool ShouldTakeStagePicture(bool hasPicture, bool titleBar, int misses, u
     return pictureAgeMs >= StagePictureRetryMs(misses);
 }
 
-inline bool ShouldParkStageWindow(bool parked, bool visible, bool iconic, bool onMonitor, bool transient, bool fillsScreen, bool enabled)
+inline bool IsStageUpdaterStem(std::wstring_view stem)
 {
-    return !parked && visible && !iconic && onMonitor && !transient && !fillsScreen && enabled;
+    if (stem.empty())
+        return false;
+    constexpr const wchar_t* kExact[] = {L"updater",  L"update", L"autoupdate", L"autoupdater", L"googleupdate", L"edgeupdate", L"microsoftedgeupdate",
+                                         L"squirrel", L"ninite", L"winget",     L"wuauclt",     L"usoclient",    L"msiexec"};
+    if (std::ranges::any_of(kExact, [&](const wchar_t* name) { return stem == name; }))
+        return true;
+    constexpr const wchar_t* kSuffixes[] = {L"updater", L"autoupdate", L"_update", L"-update", L".update"};
+    return std::ranges::any_of(kSuffixes, [&](const wchar_t* suffix) { return stem.ends_with(suffix); });
+}
+
+inline bool ShouldParkStageWindow(bool parked, bool visible, bool iconic, bool onMonitor, bool transient, bool fillsScreen, bool enabled,
+                                  bool auxiliaryUpdater = false)
+{
+    return !parked && visible && !iconic && onMonitor && !transient && !fillsScreen && enabled && !auxiliaryUpdater;
 }
 
 class StageOpenIntent {

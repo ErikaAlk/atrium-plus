@@ -31,7 +31,7 @@ public sealed partial class MainWindow
         double StartX, double TrayX, double ImeX, double StatusX, double BellX,
         double K, double Centre, double Range,
         double LoupeX0, double LoupeY0, double LoupeW, double LoupeH, double StatusExtra = 0, double DeskX = -1,
-        double LaunchX = -1, double MusicX = -1, double StacksX = -1)
+        double LaunchX = -1, double MusicX = -1, double StacksX = -1, double SpotlightX = -1)
     {
         public double PlateX(int i) => BaseX + (AppsLeft + i * Pitch) * S;
 
@@ -66,6 +66,8 @@ public sealed partial class MainWindow
     private bool _darkInk; // the bar's ink over the preview, with the core's hysteresis
     private string? _engaged;
     private bool _heroSized;
+    private XamlRoot? _heroXamlRoot;
+    private TypedEventHandler<XamlRoot, XamlRootChangedEventArgs>? _heroXamlRootChanged;
 
     // Render-thread caches.
     private Backdrop? _mainBg, _loupeBg;
@@ -107,7 +109,7 @@ public sealed partial class MainWindow
         PhotoChanged += () =>
         {
             _fixedSwatchWorker.Post(new SwatchPhoto(Photo.Generation, Photo.Capture()));
-            _swatchSettings = CurrentSettings.Clone();
+            _swatchSettings = MaterialView.Clone();
             _swatchWorker?.Post(_swatchSettings);
         };
     }
@@ -122,9 +124,20 @@ public sealed partial class MainWindow
         if (!_heroSized && HeroFrame.XamlRoot != null)
         {
             _heroSized = true;
-            HeroFrame.XamlRoot.Changed += (_, _) => UpdateHero();
+            _heroXamlRoot = HeroFrame.XamlRoot;
+            _heroXamlRootChanged = (_, _) => UpdateHero();
+            _heroXamlRoot.Changed += _heroXamlRootChanged;
         }
         UpdateHero();
+    }
+
+    private void UnsubscribeHero()
+    {
+        if (_heroXamlRoot != null && _heroXamlRootChanged != null)
+            _heroXamlRoot.Changed -= _heroXamlRootChanged;
+        _heroXamlRoot = null;
+        _heroXamlRootChanged = null;
+        _heroSized = false;
     }
 
     // A card was focused or let go: remember which one so the hero can point at it.
@@ -151,21 +164,24 @@ public sealed partial class MainWindow
     {
         double h = s.Height, i = Math.Clamp(s.IconSize, 12, h - 16);
         double p = Math.Max(i + 4, Math.Min(h - 12, Math.Round(i * 1.55)));
-        double v = Math.Floor((h - p) / 2), pad = v + 4, gap = Math.Max(4, Math.Round(i * 0.18));
+        double v = Math.Floor((h - p) / 2), pad = v + 4, gap = Math.Max(2, Math.Round(s.IconSpacing));
         double timePx = h * 0.25, datePx = h * 0.19, sepGap = 8;
         double clockW = s.ShowClock ? Math.Max(timePx * (s.ShowClockSeconds ? 4.8 : 2.75), datePx * 5.7) + 22 : 0;
         double deskW = s.ShowDesktop ? Math.Max(10, Math.Round(i * 0.45)) : 0; // the Show Desktop slot
         int rightCount = (s.ShowTray ? 1 : 0) + (s.ImeStatus ? 1 : 0) + (s.ShowStatus ? 1 : 0) +
             (s.ShowNotifications ? 1 : 0) + (s.ShowClock ? 1 : 0) + (s.ShowDesktop ? 1 : 0) + (s.ShowNowPlaying ? 1 : 0) + (s.ShowFolderStacks ? 1 : 0);
-        double statusExtra = s.StatusStyle == "icons" ? Math.Round(i * 1.3) : 0; // three icons: about an icon wider
+        // As icons: a slot as wide as an app's for the speaker and for the battery (BarLayout's statusSlots).
+        double statusExtra = s.StatusStyle == "icons" ? (1 + (BarFace.HasBattery() ? 1 : 0)) * (p + gap) : 0;
         double rightW = (rightCount - (s.ShowClock ? 1 : 0) - (s.ShowDesktop ? 1 : 0)) * p +
             (s.ShowStatus ? statusExtra : 0) + clockW + deskW + Math.Max(0, rightCount - 1) * gap;
-        double launch = s.ShowLaunchpad ? p + gap : 0; // Launchpad, one slot right of the logo
+        int leftCount = (s.ShowStart ? 1 : 0) + (s.LaunchpadOnTaskbar ? 1 : 0) + (s.SpotlightOnTaskbar ? 1 : 0);
+        double leftW = leftCount > 0 ? leftCount * p + (leftCount + 1) * gap : 0;
         double Content(int n) => Math.Max(2 * h,
-            2 * pad + p + 2 * gap + launch + n * p + Math.Max(0, n - 1) * gap + (rightCount > 0 ? 2 * sepGap + rightW : 0));
+            2 * pad + leftW + n * p + Math.Max(0, n - 1) * gap + (rightCount > 0 ? 2 * sepGap + rightW : 0));
         double mag = Math.Clamp(s.Magnify, 1, 2), pitch = p + gap;
         double stretch = mag > 1.001 ? Math.Ceiling((mag - 1) * pitch * 2.3) : 0;
-        double maxW = Math.Max(2 * h, Math.Min(s.Width, (viewW - 16) / scale - stretch));
+        double displayMaxW = Math.Max(2 * h, (viewW - 16) / scale - stretch);
+        double maxW = s.AutoWidth ? displayMaxW : Math.Max(2 * h, Math.Min(s.Width, displayMaxW));
         int n = _previewPins.Length + (s.ShowRunning ? 1 : 0);
         while (n > 0 && Content(n) > maxW) n--;
         double barW = s.AutoWidth ? Math.Min(Content(n), maxW) : maxW;
@@ -184,13 +200,22 @@ public sealed partial class MainWindow
         double statusLeft = Slot(p + statusExtra, s.ShowStatus), imeLeft = Slot(p, s.ImeStatus), trayLeft = Slot(p, s.ShowTray);
         double stacksLeft = Slot(p, s.ShowFolderStacks);
         double rightLeft = rightCount > 0 ? cursor + gap : barW - pad;
-        double appsMin = pad + p + 2 * gap + launch;
+        double appsMin = pad + leftW;
         double appsLeft = appsMin + Math.Max(0, (rightLeft - (rightCount > 0 ? 2 * sepGap : 0) - appsMin - (n * p + Math.Max(0, n - 1) * gap)) / 2);
         double reff = Math.Min(s.CornerRadius, Math.Min(h, barW) / 2);
 
         double bx = (viewW - barW * scale) / 2;
         double by = Math.Max(10, viewH - s.Margin * scale - h * scale);
         double X(double left) => left < 0 ? -1 : bx + left * scale;
+        double leftCursor = pad;
+        double NextLeft(bool on)
+        {
+            if (!on) return -1;
+            double x = leftCursor;
+            leftCursor += p + gap;
+            return x;
+        }
+        double startLeft = NextLeft(s.ShowStart), launchLeft = NextLeft(s.LaunchpadOnTaskbar), spotlightLeft = NextLeft(s.SpotlightOnTaskbar);
 
         // As if the pointer rested on the bar, just above the second app: the icons take the wave
         // with 栏上方提前放大图标 (magnifyNear); the glass rises on its own switch below.
@@ -209,11 +234,11 @@ public sealed partial class MainWindow
         return new BarGeometry(scale, bx, left, by, right - left, h * scale, reff * scale, maxW * scale,
             n, i * scale, p * scale, Math.Max(4, Math.Min(p / 2, reff - v)) * scale, appsLeft, pitch, by + v * scale,
             clockW > 0, X(clockLeft), clockW * scale, timePx * scale, datePx * scale, rightCount > 0 ? bx + (rightLeft - sepGap) * scale : -1,
-            bx + pad * scale, X(trayLeft), X(imeLeft), X(statusLeft), X(bellLeft),
+            X(startLeft), X(trayLeft), X(imeLeft), X(statusLeft), X(bellLeft),
             k, centre, range,
             right - (lw - 10) * scale, by - 10 * scale, lw * scale, lh * scale, statusExtra * scale,
             deskLeft < 0 ? -1 : bx + (deskLeft + deskW / 2) * scale,
-            s.ShowLaunchpad ? X(pad + p + gap) : -1, X(musicLeft), X(stacksLeft));
+            X(launchLeft), X(musicLeft), X(stacksLeft), X(spotlightLeft));
     }
 
     private void UpdateHero()
@@ -231,8 +256,12 @@ public sealed partial class MainWindow
         }
         PositionTaskbar(bar, loupe);
         DrawAnnotations(bar);
-        _renderWorker.Post(new RenderJob(CurrentSettings.Clone(), bar, _heroW, _heroH, RasterScale, loupe, Photo.Capture(), Photo.Generation));
+        _renderWorker.Post(new RenderJob(HeroMaterial(), bar, _heroW, _heroH, RasterScale, loupe, Photo.Capture(), Photo.Generation));
     }
+
+    // The bar's material in the preview: on the material page the one being adjusted (the global one or the
+    // taskbar's), else the taskbar's.
+    private BarSettings HeroMaterial() => _page == MaterialPage ? MaterialView.Clone() : CurrentSettings.ForSurface(MaterialSurface.Taskbar);
 
     private bool DarkInk() => CurrentSettings.TextColor == "dark" || (CurrentSettings.TextColor == "auto" && _darkInk);
 
@@ -288,14 +317,14 @@ public sealed partial class MainWindow
             var chip = new Border
             {
                 Background = new SolidColorBrush(Color.FromArgb(235, 255, 255, 255)),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(7, 2, 7, 3),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(8, 2, 8, 4),
                 Child = new TextBlock
                 {
                     Text = text,
                     FontSize = 11,
                     FontFamily = (FontFamily)Application.Current.Resources["EmphasisFont"],
-                    Foreground = new SolidColorBrush(Color.FromArgb(255, 22, 24, 29)),
+                    Foreground = new SolidColorBrush(PanelInk.FromArgb(Design.ColorInk.Light)),
                 },
                 IsHitTestVisible = false,
             };
@@ -320,7 +349,7 @@ public sealed partial class MainWindow
             Line(x, barBottom, x, _heroH); Line(x - 4, barBottom, x + 4, barBottom); Line(x - 4, _heroH - 1, x + 4, _heroH - 1);
             Chip($"{Math.Round(CurrentSettings.Margin)} px", x + 34, (barBottom + _heroH) / 2 - 10);
         }
-        else if (_engaged == Loc.T("Maximum width"))
+        else if (_engaged == Loc.T("Fixed width") && !CurrentSettings.AutoWidth)
         {
             double y = bar.BarY - 12, x0 = (_heroW - bar.MaxW) / 2, x1 = x0 + bar.MaxW;
             Line(x0, y, x1, y, dashed: true); Line(x0, y - 4, x0, y + 4); Line(x1, y - 4, x1, y + 4);
@@ -366,6 +395,15 @@ public sealed partial class MainWindow
             double x = bar.PlateX(0) + bar.P / 2 - bar.Icon / 2 - 4, y0 = bar.PlateY + bar.P / 2 - bar.Icon / 2, y1 = y0 + bar.Icon;
             Line(x, y0, x, y1); Line(x - 3, y0, x + 3, y0); Line(x - 3, y1, x + 3, y1);
             Chip($"{Math.Round(CurrentSettings.IconSize)} px", bar.PlateX(0) + bar.P / 2, bar.BarY - 28);
+        }
+        else if (_engaged == Loc.T("Icon spacing"))
+        {
+            // The air between the first two plates: exactly what the setting changes (the plates
+            // stay the same size, and the whole bar follows their new pitch).
+            if (bar.N < 2) return;
+            double x0 = bar.PlateX(0) + bar.P, x1 = bar.PlateX(1), y = bar.BarY - 12;
+            Line(x0, y, x1, y); Line(x0, y - 4, x0, y + 4); Line(x1, y - 4, x1, y + 4);
+            Chip($"{Math.Round(CurrentSettings.IconSpacing)} px", (x0 + x1) / 2, y - 24);
         }
     }
 
@@ -509,8 +547,8 @@ public sealed partial class MainWindow
 
     private void UpdateCustomSwatch()
     {
-        if (_page != 0 || (_swatchSettings?.SameMaterial(CurrentSettings) ?? false)) return;
-        _swatchSettings = CurrentSettings.Clone();
+        if (_page != 0 || (_swatchSettings?.SameMaterial(MaterialView) ?? false)) return;
+        _swatchSettings = MaterialView.Clone();
         _swatchWorker?.Post(_swatchSettings);
     }
 
@@ -542,7 +580,7 @@ public sealed partial class MainWindow
         GlassRenderer.Draw(bg, pixels, bx - inset, by - inset, bw + 2 * inset, bh + 2 * inset, spec);
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (gen != Photo.Generation || _updatesClosed) return;
+            if (gen != Photo.Generation || _session.Closed) return;
             var bmp = new WriteableBitmap(w, h);
             using (var stream = bmp.PixelBuffer.AsStream()) stream.Write(pixels, 0, pixels.Length);
             bmp.Invalidate();

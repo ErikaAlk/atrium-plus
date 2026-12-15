@@ -10,15 +10,18 @@
     dist/Atrium/Settings/Atrium.Settings.exe (+ runtime)
   -Zip also writes dist/Atrium-<version>-win-x64.zip; -Tests also builds the native tests (ctest).
   -Ninja builds the native core with Ninja (exporting compile_commands.json).
+  -NoPackage builds only the native targets and skips settings publish and dist/ packaging.
 #>
 param(
     [string]$Configuration = "Release",
     [switch]$Zip,
     [switch]$Development,
     [switch]$Tests,
-    [switch]$Ninja
+    [switch]$Ninja,
+    [switch]$NoPackage
 )
 $ErrorActionPreference = "Stop"
+if ($Zip -and $NoPackage) { throw 'build: -Zip cannot be combined with -NoPackage' }
 $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root $(if ($Development) { "dist/Development/Atrium" } else { "dist/Atrium" })
 $buildDirectory = if ($Development) { 'native/build/development' } else { 'native/build/win-x64' }
@@ -70,6 +73,11 @@ try {
         if ($LASTEXITCODE) { throw "native build failed" }
     }
 
+    if ($NoPackage) {
+        Write-Host "native build ready: $buildDirectory"
+        return
+    }
+
     if (Test-Path $dist) {
         # A running Atrium (or its settings window) locks files: stop before deleting anything.
         $full = (Resolve-Path $dist).Path
@@ -89,6 +97,8 @@ try {
     $exe = if ($Ninja) { Join-Path $buildDirectory 'Atrium.exe' } else { Join-Path "$buildDirectory/$Configuration" 'Atrium.exe' }
     Copy-Item $exe $dist
     & (Join-Path $PSScriptRoot 'package-finder.ps1') -Executable (Join-Path (Split-Path $exe) 'AtriumFinder.exe') -Destination $dist
+    $indexerExe = if ($Ninja) { Join-Path $buildDirectory 'AtriumIndexer.exe' } else { Join-Path "$buildDirectory/$Configuration" 'AtriumIndexer.exe' }
+    Copy-Item $indexerExe $dist
     if ($Development) {
         Set-Content -LiteralPath (Join-Path $dist 'development.txt') -Value 'Development distribution: does not register or change Windows startup.'
     }

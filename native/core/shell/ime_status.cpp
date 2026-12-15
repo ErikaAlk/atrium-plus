@@ -62,6 +62,28 @@ bool Switch(HWND window, const ImeStatus& now)
     return true;
 }
 
+// Under CUAS/TSF (every Windows since 8) ImmIsIME answers TRUE for any layout, a
+// plain keyboard included (US, US-International, AZERTY...): taken at its word,
+// the click would toggle the conversion mode of a keyboard that has none and the
+// layout would never change. An input method is a legacy IMM IME (0xE... handle),
+// one that names conversion modes, or a CJK input language.
+bool IsRealIme(HKL hkl)
+{
+    if (!ImmIsIME(hkl))
+        return false;
+    const auto handle = DWORD(reinterpret_cast<uintptr_t>(hkl) & 0xffffffff);
+    if ((handle & 0xF0000000) == 0xE0000000)
+        return true;
+    if (ImmGetProperty(hkl, IGP_CONVERSION) != 0)
+        return true;
+    switch (PRIMARYLANGID(LOWORD(handle))) {
+    case LANG_CHINESE:
+    case LANG_JAPANESE:
+    case LANG_KOREAN: return true;
+    default: return false;
+    }
+}
+
 } // namespace
 
 std::wstring LanguageGlyph(LANGID langid)
@@ -106,7 +128,7 @@ ImeStatus QueryImeStatus(HWND foreground, bool askIme)
     status.layout = DWORD(reinterpret_cast<uintptr_t>(hkl) & 0xffffffff);
     if (!status.layout)
         return status;
-    status.ime = ImmIsIME(hkl) != FALSE;
+    status.ime = IsRealIme(hkl);
     if (!askIme) {
         status.reliable = false; // the identity alone: the control messages were not asked
         return status;

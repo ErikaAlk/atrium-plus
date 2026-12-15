@@ -24,6 +24,7 @@
 #include "shell/system_status.h"
 #include "shell/task_model.h"
 #include "ui/glass_menu.h"
+#include "ui/kit.h"
 #include "ui/surface.h"
 
 #include <functional>
@@ -38,6 +39,9 @@ namespace atrium {
 class StartMenu {
 public:
     StartMenu(HINSTANCE instance, TaskModel& tasks, AppCatalog& catalog);
+    ~StartMenu();
+    StartMenu(const StartMenu&) = delete;
+    StartMenu& operator=(const StartMenu&) = delete;
 
     // barRect: the bar's glass shape on screen; the menu opens above its left
     // end, out of `logo` (the logo's rectangle).
@@ -46,7 +50,7 @@ public:
     void Close(bool launched);
     bool Visible() const { return surface_.Visible(); }
     ULONGLONG LastClosed() const { return lastClosed_; }
-    void Refresh(); // an icon or the catalog changed
+    void Refresh(bool listChanged = true); // an icon or the catalog changed
     void SetStatus(const SystemStatus& status);
     static int TileIconPx(float scale); // the largest icon size (AppCatalog::PrefetchStartIcons); every size draws from it
     int IconPx() const;                 // the same, in pixels on this monitor: what an icon is read at
@@ -65,6 +69,8 @@ public:
     void SetShowStatus(bool on) { showStatus_ = on; }
     // In the middle of the screen rather than above the bar's left end (setting startCentered).
     void SetCentered(bool on) { centered_ = on; }
+    // Hide app and folder names under grid tiles (setting startHideLabels).
+    void SetHideLabels(bool on);
     // The menu's size and its icons' size (settings startSize and startIcon: small,
     // medium, large, xlarge; empty leaves the menu as it is).
     void SetPreferredSize(const std::wstring& name);
@@ -77,10 +83,17 @@ public:
     std::function<void(const PinnedApp&)> onPin;            // pin to the bar (the dock)
     std::function<void(const std::wstring& what)> onSystem; // "network", "volume", "battery", "tray", "account"
     std::function<void()> onStatusRequest;
+    std::function<void(bool open)> onOpenChanged;           // notifies WinKey of Start menu open state
+    void SetPowerNotify(HWND host, UINT message)
+    {
+        powerNotifyHost_ = host;
+        powerNoticeMsg_ = message;
+    }
     GlassMenu* menu = nullptr;                               // a tile's menu (main's)
 
 private:
     static constexpr UINT_PTR kStatusTimer = 1, kDragTimer = 2, kCaretTimer = 3;
+    static constexpr UINT WM_START_MOUSE_DOWN = WM_APP + 0x60, WM_START_ACCOUNT = WM_APP + 0x61;
     static constexpr float kPowerRowH = 44, kPowerPad = 12;
     static constexpr motion::Spring kFolderClose{0.30f, 1.f};
     struct Hit {
@@ -102,8 +115,8 @@ private:
         CatalogApp app;
     };
     struct PowerRow {
-        const wchar_t* glyph;
-        const wchar_t* name;
+        Icon icon;
+        std::wstring name;
         std::optional<PowerAction> action; // empty: lock
     };
     // A tile carried by the pointer: from the grid, or out of the open folder.
@@ -124,25 +137,44 @@ private:
     };
 
     void Paint(Canvas& c);
+    bool StepPanelSize(Canvas& c, D2D1_SIZE_F target);
+    void UpdateSurfaceRegion(D2D1_SIZE_F target, bool resizing);
     void PaintFolderCard(Canvas& c, std::vector<ShapeDip>& shapes, float dt, float& open, D2D1_RECT_F& card, bool& animating);
     void StepPowerCard(Canvas& c, float dt, bool& animating);
     void PaintPowerCard(Canvas& c, const Theme& t, std::vector<ShapeDip>& shapes);
     bool DismissPowerCard();
     void PaintSearch(Canvas& c, const Theme& t);
     void PaintTiles(Canvas& c, const Theme& t, float shown);
+    void PaintTileNaming(Canvas& c, const Theme& t, const Tile& tile, D2D1_RECT_F r, D2D1_RECT_F lr);
     // A tile in `r`: its icon (a folder: its first apps, small) and name. target: a carried app would go into it.
     void PaintTileFace(Canvas& c, const Theme& t, const Tile& tile, D2D1_RECT_F r, const std::wstring& id, bool selected, bool target);
     void DrawIcon(Canvas& c, const std::wstring& id, int px, D2D1_RECT_F r, float radius, const std::wstring& name = L"");
     void PaintHoverTip(Canvas& c, const Theme& t, std::vector<ShapeDip>& shapes);
+    void PaintRowHeading(Canvas& c, const Theme& t, D2D1_RECT_F r, wchar_t letter);
+    void PaintRowItem(Canvas& c, const Theme& t, const Row& row, D2D1_RECT_F r, size_t index, bool firstIsDefault, int rowPx);
     void PaintRows(Canvas& c, const Theme& t, const std::vector<Row>& rows, float shown);
     void PaintIndex(Canvas& c, const Theme& t); // the A-Z list's letters, and the one being picked
+    void PaintFolderTitle(Canvas& c, const Theme& t, const Tile& f, D2D1_RECT_F full);
+    void PaintFolderApps(Canvas& c, const Theme& t, const Tile& f, D2D1_RECT_F full);
     void PaintFolder(Canvas& c, const Theme& t, D2D1_RECT_F card, float shown);
     void PaintDragged(Canvas& c, const Theme& t);
+    void PaintGrip(Canvas& c, const Theme& t);
+    void PaintShelfButton(Canvas& c, const Theme& t, float& x, float cy, const std::wstring& id, std::optional<Icon> icon, const std::wstring& label, bool dim);
+    void PaintShelfAccount(Canvas& c, const Theme& t, float left, float maxRight, float cy, float bh, const D2D1_RECT_F& shelf);
     void PaintShelf(Canvas& c, const Theme& t);
     void PaintPower(Canvas& c, const Theme& t);
-    void PaintGrip(Canvas& c, const Theme& t);
     void PaintDots(Canvas& c, const Theme& t, int pages, float current, float y, const wchar_t* prefix);
     bool Message(UINT m, WPARAM w, LPARAM l, LRESULT& result);
+    void HandleExternalMouseDown(LPARAM l);
+    void RemoveMouseWatcher();
+    bool HandleMouseMove(WPARAM w, POINT pt);
+    bool HandleLeftDown(POINT pt, POINT content);
+    bool HandleLeftUp(POINT pt);
+    bool HandleMouseWheel(UINT m, WPARAM w, POINT pt);
+    bool HandleKeyDown(WPARAM w);
+    bool HandleChar(WPARAM w, LRESULT& result);
+    void HandleEscapeKey();
+    void HandleReturnKey();
 
     // The tiles, the rows.
     void Rebuild();
@@ -220,6 +252,7 @@ private:
     std::vector<int> FolderOrder() const; // the folder's
     void BeginDrag();
     void UpdateDrag(POINT client);
+    void UpdateDragHover(int cols, int rows, float x0, float top, int page, double now);
     void EndDrag(bool commit);
     void CommitDrag(const Drag& d, const std::wstring& appId, const std::wstring& targetKey, const std::wstring& folderKey, bool targetIsFolder,
                     const std::vector<std::wstring>& keys);
@@ -248,8 +281,10 @@ private:
     bool TimerMessage(WPARAM w);
     bool NamingChar(wchar_t ch); // a key typed into a folder's name
     void Restage(); // the content changed: tiles slide in again
+    void ApplyPendingSyncIfReady();
     void LoadAccount();
-    float Hover(Canvas& c, const std::wstring& id, bool on); // eased 0..1, per element
+    void TakeAccountResult(LPARAM l);
+    void QueueLocation(const CatalogApp& app);
 
     Surface surface_;
     TaskModel& tasks_;
@@ -262,10 +297,11 @@ private:
     std::vector<CatalogFolder> pinGroups_;
     struct {
         bool on = false, pins = false, folders = false;
+        uint64_t targetGen = 0;
     } pendingSync_;
     std::vector<Tile> tiles_;
     std::vector<Row> results_, list_;
-    std::vector<std::pair<std::wstring, int>> visibleIcons_;
+    std::vector<std::pair<std::wstring, int>> visibleIcons_, askedIcons_;
     std::wstring query_;
     std::wstring composition_;
     bool searchFocused_ = false;
@@ -281,12 +317,13 @@ private:
     SystemStatus status_;
     HWND previous_ = nullptr;
     RECT bar_{};
+    int mouseWatcherToken_ = 0;
     bool menuOpen_ = false;
     bool tracking_ = false;
     bool stale_ = false;    // the catalog changed while a tile was carried
     ULONGLONG lastClosed_ = 0;
     float radius_ = 30, barH_ = 60;
-    bool showTray_ = true, showStatus_ = true, centered_ = false;
+    bool showTray_ = true, showStatus_ = true, centered_ = false, hideLabels_ = false;
     // The open folder.
     int folder_ = -1;
     bool folderClosing_ = false;
@@ -316,7 +353,7 @@ private:
     wchar_t scrubLetter_ = 0;
     float scrubY_ = 0, hintY_ = 0;
     // Animation.
-    std::map<std::wstring, motion::Follow> hoverAnim_;
+    kit::States states_;
     double stageMs_ = 0;    // content (re)appeared: tiles slide in staggered
     double lastPaint_ = 0;
     float dt_ = 16;         // this frame's step (ms)
@@ -324,6 +361,8 @@ private:
     float rippleX_ = 0, rippleY_ = 0;
     double rippleMs_ = 0;
     std::vector<PowerRow> power_;
+    HWND powerNotifyHost_ = nullptr;
+    UINT powerNoticeMsg_ = 0;
     bool powerOpen_ = false;
     int powerSel_ = -1;
     float powerGrow_ = 0, powerV_ = 0; // the card's spring: 0 folded into the corner, 1 open
@@ -331,6 +370,7 @@ private:
     std::wstring userName_;
     IconImage avatar_;
     bool private_ = false; // ATRIUM_PRIVACY: no account or network names
+    bool accountLoading_ = false, accountLoaded_ = false;
 };
 
 } // namespace atrium

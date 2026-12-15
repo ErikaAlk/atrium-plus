@@ -1,8 +1,10 @@
 #include "ui/now_playing_card.h"
+#include "design_tokens.h"
 
 #include "bar_edge.h"
 #include "clock.h"
 #include "localization.h"
+#include "log.h"
 #include "render/corner_profile.h"
 
 #include <windowsx.h>
@@ -16,27 +18,25 @@ namespace atrium {
 
 namespace {
 
-// The card, DIP, long as the Dynamic Island playing music and sized from the panels' type (DESIGN
-// §1.2: body 13.5 for the track and the artist, caption 11 for the times; the panel padding 14): the
-// art with the two lines beside it, the five bars at the far end; the progress bar between its times;
-// the three controls with the heart to their left and the lyrics to their right. A little wider than
-// the control centre (340).
-constexpr float kW = 360, kPad = 14, kBody = 13.5f, kCaption = 11;
-constexpr float kArt = 52, kArtRadius = 12;
+// The card, DIP, long as the Dynamic Island playing music, in the panels' type (Body for the track and
+// the artist, Caption for the times) and the right-hand popups' width and content padding: the art with
+// the two lines beside it, the five bars at the far end; the progress bar between its times; the three
+// controls with the heart to their left and the lyrics to their right.
+constexpr float kW = design::kPopupWidth, kPad = design::kPopupPadContent, kCaption = design::kTypeCaption;
+constexpr float kArt = design::kRowL, kArtRadius = design::kRadiusM;
 // The bars sit in from the card's side by their own width's air, as the art sits in its corner.
-constexpr float kTextX = kPad + kArt + 12, kBarsW = 20, kBarsRight = kW - kPad - 6, kBarsY = kPad + kArt / 2;
-constexpr float kTrackY = kPad + kArt + 16, kTrackH = 4, kTrackHot = 7, kTimeW = 38, kKnob = 6;
-constexpr float kControlsY = kTrackY + 34, kControlStep = 58, kControlR = 16, kPlayR = 20;
+constexpr float kBarsW = 20, kBarsRight = kW - kPad - design::kSpaceS, kBarsY = kPad + kArt / 2;
+constexpr float kTrackY = kPad + kArt + design::kSpaceL, kTimeW = 40;
+constexpr float kControlsY = kTrackY + design::kSpaceXxl, kControlStep = 56;
+constexpr float kControlR = design::kControlIconButtonStandard / 2, kPlayR = design::kControlIconButtonLarge / 2;
 constexpr float kH = kControlsY + kPlayR + kPad;
-constexpr D2D1_COLOR_F kHeart{1.f, 0.216f, 0.373f, 1.f}; // a liked track's heart (#FF375F)
+constexpr D2D1_COLOR_F kHeart = kit::Argb(design::kColorPink);
 constexpr double kArtFadeMs = 260;
 constexpr UINT_PTR kTickTimer = 0x4E50;
 constexpr UINT kTickMs = 250; // the progress bar's pace while nothing else animates
 
-D2D1_COLOR_F Alpha(D2D1_COLOR_F c, float a) { return D2D1::ColorF(c.r, c.g, c.b, c.a * a); }
-
 D2D1_RECT_F ArtRect() { return D2D1::RectF(kPad, kPad, kPad + kArt, kPad + kArt); }
-D2D1_RECT_F SessionRect() { return D2D1::RectF(kW - kPad - 40, kPad + kArt - 16, kW - kPad, kPad + kArt); }
+D2D1_RECT_F SessionRect() { return D2D1::RectF(kW - kPad - 48, kPad + kArt - design::kControlButtonHeightSmall, kW - kPad, kPad + kArt); }
 D2D1_POINT_2F ControlCentre(int i) { return D2D1::Point2F(kW / 2 + float(i) * kControlStep, kControlsY); }
 
 // "1:23", or "1:02:03" past an hour.
@@ -55,7 +55,7 @@ std::wstring Clock(int64_t us)
 // (corner_profile.h): each pixel keeps the share of it inside the outline (`radius` a share of the side).
 IconImage RoundCorners(const IconImage& src, float radius)
 {
-    IconImage out = src;
+    std::vector<uint8_t> px = src.Bytes();
     const float w = float(src.width), h = float(src.height);
     const CornerProfile profile = CornerFor(w, h, radius * std::min(w, h));
     for (int y = 0; y < src.height; ++y)
@@ -63,11 +63,11 @@ IconImage RoundCorners(const IconImage& src, float radius)
             const float cover = CornerCoverage(float(x) + 0.5f, float(y) + 0.5f, w, h, profile);
             if (cover >= 1)
                 continue;
-            uint8_t* p = &out.bgra[(size_t(y) * size_t(src.width) + size_t(x)) * 4];
+            uint8_t* p = &px[(size_t(y) * size_t(src.width) + size_t(x)) * 4];
             for (int c = 0; c < 4; ++c)
                 p[c] = uint8_t(std::lround(float(p[c]) * cover));
         }
-    return out;
+    return IconImage::FromBgra(src.width, src.height, std::move(px));
 }
 
 // The picture's colour: its pixels weighted by how vivid they are, then lifted to read on glass.
@@ -75,11 +75,12 @@ IconImage RoundCorners(const IconImage& src, float radius)
 std::optional<D2D1_COLOR_F> Tint(const IconImage& src)
 {
     double r = 0, g = 0, b = 0, weight = 0;
-    for (size_t i = 0; i + 3 < src.bgra.size(); i += 16) { // every fourth pixel is plenty
-        const float a = float(src.bgra[i + 3]) / 255.f;
+    const auto& data = src.Bytes();
+    for (size_t i = 0; i + 3 < data.size(); i += 16) { // every fourth pixel is plenty
+        const float a = float(data[i + 3]) / 255.f;
         if (a < 0.5f)
             continue;
-        const float pb = float(src.bgra[i]) / 255.f / a, pg = float(src.bgra[i + 1]) / 255.f / a, pr = float(src.bgra[i + 2]) / 255.f / a;
+        const float pb = float(data[i]) / 255.f / a, pg = float(data[i + 1]) / 255.f / a, pr = float(data[i + 2]) / 255.f / a;
         const float hi = std::max({pr, pg, pb}), lo = std::min({pr, pg, pb});
         const float vivid = (hi - lo) * hi; // saturated and bright counts most
         r += pr * vivid;
@@ -87,7 +88,7 @@ std::optional<D2D1_COLOR_F> Tint(const IconImage& src)
         b += pb * vivid;
         weight += vivid;
     }
-    if (weight < 1e-3 * (double(src.bgra.size()) / 16 + 1))
+    if (weight < 1e-3 * (double(data.size()) / 16 + 1))
         return std::nullopt;
     const float k = float(weight), top = float(std::max({r, g, b}) / weight);
     const float lift = 0.95f / std::max(top, 0.05f);
@@ -113,7 +114,73 @@ void PaintTransportMark(Canvas& c, D2D1_POINT_2F o, bool isPlay, bool playing, i
     }
 }
 
+// The card's own rows, from the shared layout (the constants above are the same numbers).
+const NowPlayingLayout& CardLayout()
+{
+    static const NowPlayingLayout kCard = NowPlayingLayoutFor(kW, kH, kPad);
+    return kCard;
+}
+
 } // namespace
+
+IconImage RoundArtwork(const IconImage& src, float radius) { return RoundCorners(src, radius); }
+std::optional<D2D1_COLOR_F> ArtworkTint(const IconImage& src) { return Tint(src); }
+void PaintMediaMark(Canvas& c, D2D1_POINT_2F o, bool isPlay, bool playing, int dir, D2D1_COLOR_F ink) { PaintTransportMark(c, o, isPlay, playing, dir, ink); }
+
+NowPlayingLayout NowPlayingLayoutFor(float w, float h, float pad)
+{
+    NowPlayingLayout l;
+    l.w = w, l.h = h, l.pad = pad;
+    // The card's proportions: the art 52 of its 122 inner height, its corner 12 of that.
+    l.art = std::round((h - 2 * pad) * 52.f / 122.f);
+    l.artRadius = l.art * 12.f / 52.f;
+    l.textX = pad + l.art + 12;
+    l.barsRight = w - pad - 6;
+    l.barsY = pad + l.art / 2;
+    l.controlsY = h - pad - l.playR;
+    // The progress bar 16 under the art, of the 30 between the art and the controls' circles.
+    const float artBottom = pad + l.art;
+    l.trackY = artBottom + (l.controlsY - l.playR - artBottom) * 16.f / 30.f;
+    return l;
+}
+
+void PaintNowPlayingTitle(Canvas& c, const NowPlayingLayout& l, const std::wstring& title, const std::wstring& artist, float right, float artistRight,
+                          D2D1_COLOR_F text, D2D1_COLOR_F sub)
+{
+    const float mid = l.pad + l.art / 2;
+    c.Text(title, D2D1::RectF(l.textX, mid - 19, right, mid), l.body, text, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    c.Text(artist, D2D1::RectF(l.textX, mid + 1, artistRight, mid + 20), l.body, sub);
+}
+
+void PaintNowPlayingBars(Canvas& c, const NowPlayingLayout& l, float cy, const float* heights, D2D1_COLOR_F ink)
+{
+    const float bw = l.barsW / 9, gap = (l.barsW - 5 * bw) / 4;
+    c.BeginInkArea(D2D1::RectF(l.barsRight - l.barsW, cy - l.barsW / 2, l.barsRight, cy + l.barsW / 2));
+    for (size_t i = 0; i < MusicBars::kCount; ++i) {
+        const float x = l.barsRight - l.barsW + float(i) * (bw + gap), bh = std::max(bw, l.barsW * (heights ? heights[i] : 0.f));
+        c.Fill(D2D1::RectF(x, cy - bh / 2, x + bw, cy + bh / 2), bw / 2, ink);
+    }
+    c.EndInkArea();
+}
+
+std::pair<float, float> PaintNowPlayingTrack(Canvas& c, const NowPlayingLayout& l, const MediaTimeline& tl, int64_t pos, float th, D2D1_COLOR_F sub,
+                                             D2D1_COLOR_F rest, D2D1_COLOR_F played)
+{
+    // The times either side of the bar, as the Dynamic Island has them, each flush with the side (and
+    // with the art above the left one); past an hour they take the room they need from the bar.
+    const int64_t length = tl.endUs - tl.startUs;
+    const std::wstring done = Clock(pos - tl.startUs), left = L"-" + Clock(tl.endUs - pos);
+    const float timeW = std::max({kTimeW, c.TextWidth(done, l.caption), c.TextWidth(left, l.caption)}) + 2;
+    const float from = l.pad + timeW + 6, to = l.w - l.pad - timeW - 6;
+    c.Text(done, D2D1::RectF(l.pad, l.trackY - 8, from - 6, l.trackY + 8), l.caption, sub);
+    c.Text(left, D2D1::RectF(to + 6, l.trackY - 8, l.w - l.pad, l.trackY + 8), l.caption, sub, DWRITE_FONT_WEIGHT_NORMAL, 2);
+    const D2D1_RECT_F track = D2D1::RectF(from, l.trackY - th / 2, to, l.trackY + th / 2);
+    c.Fill(track, th / 2, rest);
+    const float f = std::clamp(float(double(pos - tl.startUs) / double(std::max<int64_t>(1, length))), 0.f, 1.f);
+    if (f > 0)
+        c.Fill(D2D1::RectF(track.left, track.top, std::max(track.left + th, track.left + (track.right - track.left) * f), track.bottom), th / 2, played);
+    return {from, to};
+}
 
 NowPlayingCard::NowPlayingCard(HINSTANCE instance) : surface_(instance, L"Atrium Now Playing", true)
 {
@@ -128,7 +195,7 @@ void NowPlayingCard::Open(RECT entry, RECT bar)
     bar_ = bar;
     hover_ = pressed_ = Part::None;
     dragging_ = closing_ = false;
-    hoverAnim_.clear();
+    states_.Clear();
     Place(true);
     SetTimer(surface_.Hwnd(), kTickTimer, kTickMs, nullptr);
 }
@@ -186,6 +253,10 @@ void NowPlayingCard::Update(const MediaSnapshot& snapshot)
     }
     if (snapshot.appId != media_.appId || !snapshot.canLyrics)
         lyricsOn_ = false;
+    // When the length goes (or never comes), and from what: why the bar is empty, read off the log.
+    if (snapshot.active && snapshot.timeline.Seekable() != media_.timeline.Seekable() && !snapshot.timeline.Seekable())
+        Log(L"now playing: no length from %s (%s, %s track)", snapshot.appId.c_str(),
+            snapshot.state == MediaPlaybackState::Playing ? L"playing" : L"not playing", snapshot.title == media_.title ? L"same" : L"another");
     if (snapshot.liked && snapshot.liked != media_.liked)
         liked_ = *snapshot.liked; // given or taken in the player (or here, once the player has it)
     media_ = snapshot;
@@ -218,7 +289,7 @@ void NowPlayingCard::TakeArtwork()
     artVersion_ = media_.artworkVersion;
     surface_.ForgetImage(L"np|art");
     const IconImage* art = media_.artwork.get();
-    if (!art || art->Empty() || art->bgra.size() < size_t(art->width) * size_t(art->height) * 4) {
+    if (!art || art->Empty() || art->ByteSize() < size_t(art->width) * size_t(art->height) * 4) {
         art_ = IconImage{};
         tint_.reset();
         return;
@@ -290,15 +361,6 @@ void NowPlayingCard::ActivatePart(Part part)
     }
 }
 
-float NowPlayingCard::Hover(Canvas& c, Part part, bool on)
-{
-    auto& f = hoverAnim_[part];
-    const float v = f.Step(on, c.now);
-    if (f.moving)
-        c.Continue();
-    return v;
-}
-
 void NowPlayingCard::Paint(Canvas& c)
 {
     const Theme& t = c.theme;
@@ -321,23 +383,18 @@ void NowPlayingCard::PaintHeader(Canvas& c, const Theme& t)
     if (!art_.Empty()) {
         c.Image(L"np|art", art_, art, artIn);
     } else {
-        c.Fill(art, kArtRadius, Alpha(t.hover, 1.6f));
-        c.Glyph(L"", art, 22, t.subtext); // MusicNote
+        kit::IconPlaceholder(c, t, art, Icon::Music);
     }
     const bool several = media_.sessionCount > 1;
     const float right = kBarsRight - kBarsW - 10;
     const float artistRight = several ? std::min(right, SessionRect().left - 6) : right;
     const std::wstring title = media_.title.empty() ? std::wstring(Tr(L"Not playing")) : media_.title;
-    // The track and the artist, centred together on the art.
-    const float mid = kPad + kArt / 2;
-    c.Text(title, D2D1::RectF(kTextX, mid - 19, right, mid), kBody, t.text, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    c.Text(media_.artist, D2D1::RectF(kTextX, mid + 1, artistRight, mid + 20), kBody, t.subtext);
+    PaintNowPlayingTitle(c, CardLayout(), title, media_.artist, right, artistRight, t.text, t.subtext);
     if (several) {
         const D2D1_RECT_F s = SessionRect();
-        const float hv = Hover(c, Part::Session, hover_ == Part::Session);
-        c.Fill(s, (s.bottom - s.top) / 2, Alpha(t.hover, 0.5f + 0.5f * hv));
+        const kit::State ss = states_.Of(c, std::to_wstring(int(Part::Session)), hover_ == Part::Session, pressed_ == Part::Session);
         const std::wstring badge = std::to_wstring(media_.sessionIndex + 1) + L"/" + std::to_wstring(media_.sessionCount) + L" ›";
-        c.Text(badge, s, kCaption, t.text, DWRITE_FONT_WEIGHT_NORMAL, 1);
+        kit::Button(c, t, s, badge, std::nullopt, kit::Style::Tinted, ss);
     }
     // The five bars, live, in the art's colour.
     const double dt = lastBarsMs_ == 0 ? 16 : c.now - lastBarsMs_;
@@ -347,58 +404,32 @@ void NowPlayingCard::PaintHeader(Canvas& c, const Theme& t)
         c.Continue();
     else if (feed_ && Playing() && intensity > 0.f)
         feed_->needWake.store(true, std::memory_order_release);
-    const float bw = kBarsW / 9, gap = (kBarsW - 5 * bw) / 4, cy = several ? kPad + 12 : kBarsY;
-    const D2D1_COLOR_F ink = tint_ ? *tint_ : t.text;
-    c.BeginInkArea(D2D1::RectF(kBarsRight - kBarsW, cy - kBarsW / 2, kBarsRight, cy + kBarsW / 2));
-    for (size_t i = 0; i < MusicBars::kCount; ++i) {
-        const float x = kBarsRight - kBarsW + float(i) * (bw + gap), h = std::max(bw, kBarsW * bars_.Height(i));
-        c.Fill(D2D1::RectF(x, cy - h / 2, x + bw, cy + h / 2), bw / 2, ink);
-    }
-    c.EndInkArea();
+    std::array<float, MusicBars::kCount> heights{};
+    for (size_t i = 0; i < heights.size(); ++i)
+        heights[i] = bars_.Height(i);
+    PaintNowPlayingBars(c, CardLayout(), several ? kPad + 12 : kBarsY, heights.data(), tint_ ? *tint_ : t.text);
 }
 
 void NowPlayingCard::PaintProgress(Canvas& c, const Theme& t)
 {
     const MediaTimeline& tl = media_.timeline;
-    const float hv = Hover(c, Part::Track, hover_ == Part::Track || dragging_);
-    if (!tl.Seekable())
-        return; // no length known (a stream, or a player that tells none): no track at all
-    // The times either side of the bar, as the Dynamic Island has them, each flush with the card's side (and
-    // with the art above the left one); past an hour they take the room they need from the bar.
+    if (!tl.Seekable()) {
+        // No length known (a stream, a player that tells none, a track not yet looked up): the bar's
+        // line alone, so the card keeps its rows.
+        kit::Scrubber(c, t, kPad, kW - kPad, kTrackY, 0.f, false, t.text, {});
+        return;
+    }
     const int64_t pos = ShownPositionUs(c.now), length = tl.endUs - tl.startUs;
     const std::wstring done = Clock(pos - tl.startUs), left = L"-" + Clock(tl.endUs - pos);
     const float timeW = std::max({kTimeW, c.TextWidth(done, kCaption), c.TextWidth(left, kCaption)}) + 2;
-    trackL_ = kPad + timeW + 6;
-    trackR_ = kW - kPad - timeW - 6;
-    c.Text(done, D2D1::RectF(kPad, kTrackY - 8, trackL_ - 6, kTrackY + 8), kCaption, t.subtext);
-    c.Text(left, D2D1::RectF(trackR_ + 6, kTrackY - 8, kW - kPad, kTrackY + 8), kCaption, t.subtext, DWRITE_FONT_WEIGHT_NORMAL, 2);
-    const float th = kTrackH + (kTrackHot - kTrackH) * hv;
-    const D2D1_RECT_F track = D2D1::RectF(trackL_, kTrackY - th / 2, trackR_, kTrackY + th / 2);
-    c.Fill(track, th / 2, Alpha(t.text, 0.16f));
-    const float played = std::clamp(float(double(pos - tl.startUs) / double(length)), 0.f, 1.f);
-    if (played > 0)
-        c.Fill(D2D1::RectF(track.left, track.top, std::max(track.left + th, track.left + (track.right - track.left) * played), track.bottom), th / 2,
-               tint_ && hv > 0.5f ? *tint_ : t.text);
-    // Under the pointer (where the player can be told a position): a knob at the playhead, to drag.
-    if (hv > 0.01f) {
-        const float x = track.left + (track.right - track.left) * played, r = kKnob * motion::EaseOut(hv);
-        c.Circle(x, kTrackY + 0.75f, r + 0.5f, D2D1::ColorF(0, 0, 0, 0.18f * hv)); // a hint of shadow
-        c.Circle(x, kTrackY, r, tint_ ? *tint_ : t.text);
-    }
-}
-
-D2D1_RECT_F NowPlayingCard::BeginControl(Canvas& c, const Theme& t, Part part, int at, float r, bool enabled, float plateMin)
-{
-    const D2D1_POINT_2F o = ControlCentre(at);
-    const float hv = enabled ? Hover(c, part, hover_ == part) : 0.f;
-    const float plate = std::max(hv, plateMin);
-    const bool down = enabled && pressed_ == part;
-    if (plate > 0.001f)
-        c.Circle(o.x, o.y, r, Alpha(down ? t.press : t.hover, plate));
-    c.BeginGroup(enabled ? 1.f : 0.35f, down ? 0.86f : 1.f, o.x, o.y);
-    const D2D1_RECT_F box = D2D1::RectF(o.x - r, o.y - r, o.x + r, o.y + r);
-    c.BeginInkArea(box); // one ink for the whole mark
-    return box;
+    const float from = kPad + timeW + 6, to = kW - kPad - timeW - 6;
+    c.Text(done, D2D1::RectF(kPad, kTrackY - 8, from - 6, kTrackY + 8), kCaption, t.subtext);
+    c.Text(left, D2D1::RectF(to + 6, kTrackY - 8, kW - kPad, kTrackY + 8), kCaption, t.subtext, DWRITE_FONT_WEIGHT_NORMAL, 2);
+    trackL_ = from, trackR_ = to;
+    const float played = std::clamp(float(double(pos - tl.startUs) / double(std::max<int64_t>(1, length))), 0.f, 1.f);
+    const std::wstring trackId = std::to_wstring(int(Part::Track));
+    const kit::State ts = media_.canSeek ? states_.Of(c, trackId, hover_ == Part::Track || dragging_, dragging_) : kit::State{};
+    kit::Scrubber(c, t, from, to, kTrackY, played, true, tint_ ? kit::Mix(t.text, *tint_, ts.hover) : t.text, ts);
 }
 
 void NowPlayingCard::PaintControls(Canvas& c, const Theme& t)
@@ -413,25 +444,38 @@ void NowPlayingCard::PaintControls(Canvas& c, const Theme& t)
     const std::array<Control, 3> controls{
         {{Part::Previous, -1, kPlayR, media_.canPrevious}, {Part::Play, 0, kPlayR, media_.canPlayPause}, {Part::Next, 1, kPlayR, media_.canNext}}};
     for (const auto& k : controls) {
-        BeginControl(c, t, k.part, k.at, k.r, k.enabled);
-        PaintTransportMark(c, ControlCentre(k.at), k.part == Part::Play, Playing(), k.at, t.text);
+        const D2D1_POINT_2F o = ControlCentre(k.at);
+        kit::State s = k.enabled ? states_.Of(c, std::to_wstring(int(k.part)), hover_ == k.part, pressed_ == k.part) : kit::State{};
+        s.disabled = !k.enabled;
+        c.Circle(o.x, o.y, k.r, kit::Plate(t, s));
+        c.BeginGroup(1, kit::PressScale(s.press), o.x, o.y);
+        const D2D1_RECT_F box = D2D1::RectF(o.x - k.r, o.y - k.r, o.x + k.r, o.y + k.r);
+        c.BeginInkArea(box); // one ink for the whole mark
+        PaintTransportMark(c, o, k.part == Part::Play, Playing(), k.at, k.enabled ? t.text : t.faint);
         c.EndInkArea();
         c.EndGroup();
     }
     // Either side: the heart (the player's own like) and its lyrics, where the player takes them.
-    for (const auto& [part, at, enabled] : {std::tuple{Part::Like, -2, media_.canLike}, {Part::Lyrics, 2, media_.canLyrics}}) {
-        if (!enabled)
-            continue;
-        // The lyrics on: a plate behind the mark, as a pressed toggle (the mark stays in the ink).
-        const float plateMin = part == Part::Lyrics && lyricsOn_ ? 1.f : 0.f;
-        const D2D1_RECT_F box = BeginControl(c, t, part, at, kControlR, true, plateMin);
-        if (part == Part::Like) {
-            c.Glyph(liked_ ? L"\uEB52" : L"\uEB51", box, 16, liked_ ? kHeart : t.text); // HeartFill, Heart
+    if (media_.canLike) {
+        const D2D1_POINT_2F o = ControlCentre(-2);
+        const kit::State ls = states_.Of(c, std::to_wstring(int(Part::Like)), hover_ == Part::Like, pressed_ == Part::Like);
+        if (!liked_) {
+            kit::IconButton(c, t, o, design::kControlIconButtonStandard, Icon::Heart, kit::Style::Plain, ls);
         } else {
-            const std::wstring lyrics = Tr(L"Lyrics", L"button"); // 词: one character where it reads so
-            c.Text(lyrics, box, lyrics.size() > 2 ? 11.f : 16.5f, t.text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1);
+            c.Circle(o.x, o.y, kControlR, kit::Plate(t, ls));
+            c.BeginGroup(1, kit::PressScale(ls.press), o.x, o.y);
+            c.Icon(Icon::HeartFilled, D2D1::RectF(o.x - kControlR, o.y - kControlR, o.x + kControlR, o.y + kControlR), kIconSm, kHeart);
+            c.EndGroup();
         }
-        c.EndInkArea();
+    }
+    if (media_.canLyrics) {
+        const D2D1_POINT_2F o = ControlCentre(2);
+        const kit::State ls = states_.Of(c, std::to_wstring(int(Part::Lyrics)), hover_ == Part::Lyrics, pressed_ == Part::Lyrics);
+        c.Circle(o.x, o.y, kControlR, lyricsOn_ ? kit::Mix(t.cardHot, t.press, ls.press) : kit::Plate(t, ls));
+        c.BeginGroup(1, kit::PressScale(ls.press), o.x, o.y);
+        const D2D1_RECT_F box = D2D1::RectF(o.x - kControlR, o.y - kControlR, o.x + kControlR, o.y + kControlR);
+        const std::wstring lyrics = Tr(L"Lyrics", L"button"); // 词: one character where it reads so
+        c.Text(lyrics, box, lyrics.size() > 2 ? design::kTypeCaption : design::kTypeHeadline, t.text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1);
         c.EndGroup();
     }
 }
@@ -498,8 +542,11 @@ bool NowPlayingCard::Message(UINT m, WPARAM w, LPARAM l, LRESULT&)
         }
         if (dragging_)
             dragFraction_ = TrackFraction(x);
-        hover_ = dragging_ ? Part::Track : HitAt(pt);
-        surface_.Invalidate();
+        const Part next = dragging_ ? Part::Track : HitAt(pt);
+        if (dragging_ || next != hover_) {
+            hover_ = next;
+            surface_.Invalidate();
+        }
         return true;
     }
     case WM_MOUSELEAVE:

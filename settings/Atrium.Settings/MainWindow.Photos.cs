@@ -70,7 +70,7 @@ public sealed partial class MainWindow
         await FreezeAsync("stage", StagePreview, 1, selection, expectedGeneration);
         if (selection != _photoSelection) return;
         await FreezeAsync("design", DesignStack, _compareBuilt ? 2 : 1, selection, expectedGeneration);
-        if (selection != _photoSelection || _updatesClosed) return;
+        if (selection != _photoSelection || _session.Closed) return;
         if (!Photo.Select(tag)) { ThawAllBut(null); return; }
         EnsureSharedPhoto();
         if (FinderFrame.Visibility == Visibility.Visible) ShowFinderPreview();
@@ -94,7 +94,7 @@ public sealed partial class MainWindow
         var rtb = new RenderTargetBitmap();
         try { await rtb.RenderAsync(target); }
         catch (Exception) { return; }
-        if (selection != _photoSelection || _updatesClosed || _frozen.ContainsKey(key)) return;
+        if (selection != _photoSelection || _session.Closed || _frozen.ContainsKey(key)) return;
         var image = new Image
         {
             Source = rtb,

@@ -2,10 +2,11 @@
 
 #include "localization.h"
 #include "log.h"
+#include "shell/pipe_io.h"
+#include "shell/process_integrity.h"
 #include "shell/logon_task.h"
 #include "ui/desktop_widgets.h"
-
-#include <sddl.h>
+#include "utf8_util.h"
 
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -19,22 +20,9 @@ namespace {
 
 constexpr int kProtocol = 1;
 constexpr DWORD kBuffer = 64 * 1024;
-
-std::wstring Widen(const std::string& s)
-{
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
-    std::wstring w(size_t(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
-    return w;
-}
-
-std::string Narrow(const std::wstring& w)
-{
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(size_t(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
-}
+constexpr DWORD kWriteTimeoutMs = 5000;
+constexpr size_t kMaxRequestBytes = 1024 * 1024;
+constexpr size_t kMaxReplyBytes = 4 * 1024 * 1024;
 
 std::string Reply(const wchar_t* op, const wchar_t* message = nullptr)
 {
@@ -42,7 +30,7 @@ std::string Reply(const wchar_t* op, const wchar_t* message = nullptr)
     o.SetNamedValue(L"op", json::JsonValue::CreateStringValue(op));
     if (message)
         o.SetNamedValue(L"message", json::JsonValue::CreateStringValue(message));
-    return Narrow(std::wstring(o.Stringify()));
+    return WideToUtf8(std::wstring(o.Stringify()));
 }
 
 std::wstring MakeInstanceId()
@@ -51,57 +39,6 @@ std::wstring MakeInstanceId()
     return std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L"-" +
            std::to_wstring(seq.fetch_add(1, std::memory_order_relaxed));
 }
-
-std::wstring CurrentUserSid()
-{
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
-        return {};
-    DWORD size = 0;
-    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
-    std::string buffer(size, '\0');
-    wchar_t* sidText = nullptr;
-    std::wstring result;
-    if (size && GetTokenInformation(token, TokenUser, buffer.data(), size, &size) &&
-        ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(buffer.data())->User.Sid, &sidText)) {
-        result = sidText;
-        LocalFree(sidText);
-    }
-    CloseHandle(token);
-    return result;
-}
-
-struct PipeSecurity {
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
-
-    PipeSecurity()
-    {
-        const std::wstring sid = CurrentUserSid();
-        if (sid.empty()) {
-            Log(L"pipe: could not resolve user SID for DACL (%lu), using default security", GetLastError());
-            return;
-        }
-        const std::wstring sddl = L"D:P(A;;GA;;;" + sid + L")(A;;GA;;;SY)(A;;GA;;;BA)";
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
-            Log(L"pipe: ConvertStringSecurityDescriptorToSecurityDescriptorW failed (%lu), using default security", GetLastError());
-            sd = nullptr;
-            return;
-        }
-        sa.lpSecurityDescriptor = sd;
-    }
-
-    ~PipeSecurity()
-    {
-        if (sd)
-            LocalFree(sd);
-    }
-
-    PipeSecurity(const PipeSecurity&) = delete;
-    PipeSecurity& operator=(const PipeSecurity&) = delete;
-
-    SECURITY_ATTRIBUTES* Get() { return sd ? &sa : nullptr; }
-};
 
 bool MatchesExpected(const json::JsonObject& o, const std::wstring& instanceId, uint64_t revision)
 {
@@ -127,22 +64,20 @@ std::string ConflictReply(const std::wstring& instanceId, uint64_t revision, con
     r.SetNamedValue(L"saved", json::JsonObject::Parse(saved.ToJson()));
     r.SetNamedValue(L"current", json::JsonObject::Parse(current.ToJson()));
     r.SetNamedValue(L"message", json::JsonValue::CreateStringValue(L"settings changed since last read"));
-    return Narrow(std::wstring(r.Stringify()));
+    return WideToUtf8(std::wstring(r.Stringify()));
 }
 
-// Waits for an overlapped operation or the quit event. False on quit or error.
-bool Wait(HANDLE pipe, OVERLAPPED& ov, HANDLE quit, DWORD& bytes, DWORD& error)
-{
-    HANDLE hs[] = {ov.hEvent, quit};
-    if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) != WAIT_OBJECT_0) {
-        CancelIoEx(pipe, &ov);
-        GetOverlappedResult(pipe, &ov, &bytes, TRUE);
-        error = ERROR_OPERATION_ABORTED;
-        return false;
+struct ScopedEvent {
+    HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ~ScopedEvent()
+    {
+        if (handle)
+            CloseHandle(handle);
     }
-    error = GetOverlappedResult(pipe, &ov, &bytes, FALSE) ? ERROR_SUCCESS : GetLastError();
-    return error == ERROR_SUCCESS || error == ERROR_MORE_DATA;
-}
+    ScopedEvent() = default;
+    ScopedEvent(const ScopedEvent&) = delete;
+    ScopedEvent& operator=(const ScopedEvent&) = delete;
+};
 
 } // namespace
 
@@ -153,13 +88,15 @@ std::wstring SettingsPipeName()
     return L"\\\\.\\pipe\\Atrium.Core." + std::to_wstring(session);
 }
 
-SettingsServer::SettingsServer(HWND host, const Settings& saved, std::wstring pipeName, std::wstring settingsPath)
+SettingsServer::SettingsServer(HWND host, const Settings& saved, std::wstring pipeName, std::wstring settingsPath,
+                               std::function<void(bool)> onAutoUpdateCommitted)
     : host_(host),
       pipeName_(pipeName.empty() ? SettingsPipeName() : std::move(pipeName)),
       settingsPath_(std::move(settingsPath)),
       instanceId_(MakeInstanceId()),
       saved_(saved),
       current_(saved),
+      onAutoUpdateCommitted_(std::move(onAutoUpdateCommitted)),
       quit_(CreateEventW(nullptr, TRUE, FALSE, nullptr))
 {
     thread_ = std::thread([this] { Run(); });
@@ -179,13 +116,19 @@ Settings SettingsServer::Current()
     return current_;
 }
 
+Settings SettingsServer::Saved()
+{
+    std::lock_guard g(lock_);
+    return saved_;
+}
+
 bool SettingsServer::Save(const Settings& s, std::wstring* warning, std::wstring* error) const
 {
     if (warning)
         warning->clear();
     bool startupChanged = false;
     const bool ok = settingsPath_.empty() ? SaveSettings(s, error, &startupChanged) : SaveSettingsTo(settingsPath_, s, error);
-    if (ok && settingsPath_.empty() && startupChanged && !SetStartOnLogin(s.startOnLogin)) {
+    if (ok && settingsPath_.empty() && startupChanged && !UpdateLogonTask(s.startOnLogin, s.startupMode)) {
         Log(L"settings: settings saved, but Windows startup could not be changed");
         if (warning)
             *warning = Tr(L"Settings were saved, but Windows startup could not be changed. Toggle Start with Windows again, then save.");
@@ -212,11 +155,15 @@ bool SettingsServer::Modify(const std::function<void(Settings&)>& change)
     }
     change(current);
     current.Clamp();
+    std::function<void(bool)> onAutoUpdateCommitted;
     {
         std::lock_guard g(lock_);
         saved_ = saved;
         ++revision_;
+        onAutoUpdateCommitted = onAutoUpdateCommitted_;
     }
+    if (onAutoUpdateCommitted)
+        onAutoUpdateCommitted(saved.autoUpdate);
     SetCurrent(current);
     return true;
 }
@@ -234,27 +181,51 @@ void SettingsServer::SetCurrent(const Settings& s)
 void SettingsServer::Run()
 {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
-    PipeSecurity security;
+    KernelObjectSecurity security = KernelObjectSecurity::CreateSameUserPipe();
+    if (!security.Valid()) {
+        Log(L"pipe: could not build pipe security descriptor (%lu); failing closed", GetLastError());
+        winrt::uninit_apartment();
+        return;
+    }
+    ScopedEvent connectEvent;
+    if (!connectEvent.handle) {
+        Log(L"pipe: could not create connect event (%lu)", GetLastError());
+        winrt::uninit_apartment();
+        return;
+    }
     bool readyNotified = false;
+    HANDLE pipe = INVALID_HANDLE_VALUE;
     while (WaitForSingleObject(quit_, 0) == WAIT_TIMEOUT) {
-        // First instance only: another process cannot pre-create our pipe name.
-        HANDLE pipe =
-            CreateNamedPipeW(pipeName_.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, kBuffer, kBuffer, 0, security.Get());
         if (pipe == INVALID_HANDLE_VALUE) {
-            Log(L"pipe: CreateNamedPipe failed (%lu)", GetLastError());
-            if (WaitForSingleObject(quit_, 2000) != WAIT_TIMEOUT)
-                break;
+            // First instance only: another process cannot pre-create our pipe name.
+            pipe = CreateNamedPipeW(pipeName_.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, kBuffer, kBuffer, 0, security.Get());
+            if (pipe == INVALID_HANDLE_VALUE) {
+                Log(L"pipe: CreateNamedPipe failed (%lu)", GetLastError());
+                if (WaitForSingleObject(quit_, 2000) != WAIT_TIMEOUT)
+                    break;
+                continue;
+            }
+            ready_ = true;
+            if (!readyNotified) {
+                readyNotified = true;
+                if (host_)
+                    PostMessageW(host_, WM_ATRIUM_SERVER_READY, 0, 0);
+            }
+        }
+        OVERLAPPED ov{};
+        ov.hEvent = connectEvent.handle;
+        const PipeConnectResult conn = ConnectPipeOverlapped(pipe, ov, quit_);
+        if (conn == PipeConnectResult::Cancelled)
+            break;
+        if (conn == PipeConnectResult::ClientClosedEarly)
+            continue;
+        if (conn == PipeConnectResult::Error) {
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
             continue;
         }
-        ready_ = true;
-        if (!readyNotified) {
-            readyNotified = true;
-            if (host_)
-                PostMessageW(host_, WM_ATRIUM_SERVER_READY, 0, 0);
-        }
         Serve(pipe);
-        CloseHandle(pipe);
 
         // A client that leaves without committing gets its preview reverted.
         std::lock_guard t(txn_);
@@ -269,66 +240,85 @@ void SettingsServer::Run()
             SetCurrent(saved);
         }
     }
+    if (pipe != INVALID_HANDLE_VALUE)
+        CloseHandle(pipe);
     winrt::uninit_apartment();
 }
 
 void SettingsServer::Serve(HANDLE pipe)
 {
+    PipeDisconnectGuard disconnect{pipe};
+    ScopedEvent event;
+    if (!event.handle)
+        return;
     OVERLAPPED ov{};
-    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    DWORD bytes = 0, error = 0;
-    if (!ConnectNamedPipe(pipe, &ov)) {
-        error = GetLastError();
-        if (error == ERROR_IO_PENDING && !Wait(pipe, ov, quit_, bytes, error)) {
-            CloseHandle(ov.hEvent);
-            return;
-        }
-        if (error != ERROR_IO_PENDING && error != ERROR_PIPE_CONNECTED && error != ERROR_SUCCESS) {
-            CloseHandle(ov.hEvent);
-            return;
-        }
-    }
-    std::string buffer(kBuffer, '\0');
+    ov.hEvent = event.handle;
+
     for (;;) {
         std::string message;
-        do {
-            ResetEvent(ov.hEvent);
-            bytes = 0;
-            if (!ReadFile(pipe, buffer.data(), kBuffer, &bytes, &ov)) {
-                error = GetLastError();
-                if (error == ERROR_IO_PENDING) {
-                    if (!Wait(pipe, ov, quit_, bytes, error))
-                        goto done;
-                } else if (error != ERROR_MORE_DATA) {
-                    goto done; // client gone
-                }
-            } else {
-                error = ERROR_SUCCESS;
-            }
-            message.append(buffer.data(), bytes);
-        } while (error == ERROR_MORE_DATA && message.size() < 1024 * 1024);
-        if (error == ERROR_MORE_DATA) {
-            Log(L"pipe: request exceeded 1 MB, disconnecting");
-            goto done;
+        bool disconnected = false;
+        DWORD lastErr = ERROR_SUCCESS;
+        if (!ReadPipeMessageOverlappedTimed(pipe, ov, quit_, INFINITE, kBuffer, kMaxRequestBytes, message, disconnected, &lastErr)) {
+            if (lastErr == ERROR_INSUFFICIENT_BUFFER)
+                Log(L"pipe: request exceeded 1 MB, disconnecting");
+            return;
         }
 
-        std::string reply = Handle(message);
-        ResetEvent(ov.hEvent);
-        if (!WriteFile(pipe, reply.data(), DWORD(reply.size()), &bytes, &ov)) {
-            error = GetLastError();
-            if (error != ERROR_IO_PENDING || !Wait(pipe, ov, quit_, bytes, error))
-                break;
-        }
+        const std::string reply = Handle(message);
+        if (!WritePipeMessageOverlappedTimed(pipe, ov, quit_, kWriteTimeoutMs, kMaxReplyBytes, reply))
+            return;
     }
-done:
-    DisconnectNamedPipe(pipe);
-    CloseHandle(ov.hEvent);
+}
+
+void SettingsServer::FinishPick(uint64_t id, std::string reply)
+{
+    std::lock_guard g(pickLock_);
+    if (const auto it = picks_.find(id); it != picks_.end())
+        it->second = std::move(reply);
+}
+
+// pick-apps and pick-result (no settings change: no txn_); nullopt for any other request.
+std::optional<std::string> SettingsServer::HandlePick(const std::wstring& op, const json::JsonObject& o)
+{
+    if (op == L"pick-apps") {
+        // Launchpad opens to choose apps; the answer is asked for with pick-result (a pick takes the user's time).
+        if (!host_)
+            return Reply(L"error", L"no host window");
+        const std::wstring target(o.GetNamedString(L"for", L""));
+        const PickPurpose purpose = target == L"stage" ? PickPurpose::Stage : target == L"dock" ? PickPurpose::Dock : PickPurpose::MenuBar;
+        uint64_t id = 0;
+        {
+            std::lock_guard g(pickLock_);
+            id = ++pickSeq_;
+            while (picks_.size() >= 16)
+                picks_.erase(picks_.begin());
+            picks_[id] = std::nullopt;
+        }
+        PostMessageW(host_, WM_ATRIUM_PICK_APPS, WPARAM(id), LPARAM(purpose));
+        json::JsonObject r;
+        r.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"ok"));
+        r.SetNamedValue(L"id", json::JsonValue::CreateNumberValue(double(id)));
+        return WideToUtf8(std::wstring(r.Stringify()));
+    }
+    if (op == L"pick-result") {
+        const auto id = uint64_t(o.GetNamedNumber(L"id", 0));
+        std::lock_guard g(pickLock_);
+        const auto it = picks_.find(id);
+        if (it == picks_.end())
+            return Reply(L"error", L"unknown pick");
+        if (!it->second)
+            return Reply(L"pending");
+        std::string reply = std::move(*it->second);
+        picks_.erase(it);
+        return reply;
+    }
+    return std::nullopt;
 }
 
 std::string SettingsServer::Handle(const std::string& request)
 {
     json::JsonObject o{nullptr};
-    if (!json::JsonObject::TryParse(Widen(request), o) || !o.HasKey(L"op"))
+    if (!json::JsonObject::TryParse(Utf8ToWide(request), o) || !o.HasKey(L"op"))
         return Reply(L"error", L"malformed request");
     std::wstring op(o.GetNamedString(L"op", L""));
 
@@ -345,6 +335,8 @@ std::string SettingsServer::Handle(const std::string& request)
         SendMessageTimeoutW(host_, WM_ATRIUM_ADD_WIDGET, WPARAM(widgetKind), LPARAM(widgetSize), SMTO_ABORTIFHUNG, 3000, &added);
         return added ? Reply(L"ok") : Reply(L"error", L"no room for another widget");
     }
+    if (std::optional<std::string> reply = HandlePick(op, o))
+        return *reply;
 
     std::lock_guard t(txn_);
     Settings saved, current;
@@ -361,10 +353,20 @@ std::string SettingsServer::Handle(const std::string& request)
         r.SetNamedValue(L"protocol", json::JsonValue::CreateNumberValue(kProtocol));
         r.SetNamedValue(L"instanceId", json::JsonValue::CreateStringValue(instanceId_));
         r.SetNamedValue(L"revision", json::JsonValue::CreateNumberValue(double(revision)));
+        const PrivilegeMode privilegeMode = CurrentPrivilegeMode();
+        r.SetNamedValue(L"elevated", json::JsonValue::CreateBooleanValue(IsElevatedProcess()));
+        r.SetNamedValue(L"privilegeMode", json::JsonValue::CreateStringValue(PrivilegeModeWireName(privilegeMode)));
+        r.SetNamedValue(L"canDeElevate", json::JsonValue::CreateBooleanValue(CanDeElevateToShell(privilegeMode)));
         r.SetNamedValue(L"saved", json::JsonObject::Parse(saved.ToJson()));
         r.SetNamedValue(L"current", json::JsonObject::Parse(current.ToJson()));
         r.SetNamedValue(L"path", json::JsonValue::CreateStringValue(EffectiveSettingsPath()));
-        return Narrow(std::wstring(r.Stringify()));
+        return WideToUtf8(std::wstring(r.Stringify()));
+    }
+    if (op == L"quit") {
+        if (!host_)
+            return Reply(L"error", L"no host window");
+        PostMessageW(host_, WM_CLOSE, 0, 0);
+        return Reply(L"ok");
     }
     if (op == L"cancel") {
         Log(L"pipe: cancel, back to the saved settings");
@@ -387,11 +389,15 @@ std::string SettingsServer::Handle(const std::string& request)
             }
             Log(L"pipe: commit saved");
             uint64_t nextRevision = 0;
+            std::function<void(bool)> onAutoUpdateCommitted;
             {
                 std::lock_guard g(lock_);
                 saved_ = next;
                 nextRevision = ++revision_;
+                onAutoUpdateCommitted = onAutoUpdateCommitted_;
             }
+            if (onAutoUpdateCommitted)
+                onAutoUpdateCommitted(next.autoUpdate);
             SetCurrent(next);
             json::JsonObject reply;
             reply.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"ok"));
@@ -399,7 +405,7 @@ std::string SettingsServer::Handle(const std::string& request)
             reply.SetNamedValue(L"revision", json::JsonValue::CreateNumberValue(double(nextRevision)));
             if (!warning.empty())
                 reply.SetNamedValue(L"warning", json::JsonValue::CreateStringValue(warning));
-            return Narrow(std::wstring(reply.Stringify()));
+            return WideToUtf8(std::wstring(reply.Stringify()));
         } // lock released before SetCurrent takes it again
         SetCurrent(next);
         return Reply(L"ok");

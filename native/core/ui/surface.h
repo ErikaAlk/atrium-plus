@@ -9,7 +9,12 @@
 
 #include "icon_image.h"
 #include "render/glass_panel.h"
+#include "render/icon.h"
+#include "render/ime_glyph.h"
+#include "render/round_stroke.h"
+#include "render/wifi_glyph.h"
 #include "ui/popup_theme.h"
+#include "ui/touch_gestures.h"
 
 #include <windows.h>
 #include <d2d1_3.h>
@@ -69,6 +74,7 @@ public:
     // The amount of dark ink (0..1) the glass under `r` takes now, region by region as Text does.
     float DarkAt(D2D1_RECT_F r) const;
     void Callout(D2D1_RECT_F body, float radius, float tipX, float halfWidth, float tailHeight, float tailInset, D2D1_COLOR_F color);
+    void CalloutStroke(D2D1_RECT_F body, float radius, float tipX, float halfWidth, float tailHeight, float tailInset, D2D1_COLOR_F color, float width = 1);
     // Draws what follows faded, scaled and turned (clockwise, radians) around (cx, cy), moved by
     // (dx, dy); DIP. Groups nest.
     void BeginGroup(float opacity, float k, float cx, float cy, float dx = 0, float dy = 0, float turn = 0);
@@ -81,12 +87,19 @@ public:
     D2D1_RECT_F Px(D2D1_RECT_F r) const;
     void Fill(D2D1_RECT_F r, float radius, D2D1_COLOR_F c);
     void Stroke(D2D1_RECT_F r, float radius, D2D1_COLOR_F c, float width = 1);
+    void StrokeDashed(D2D1_RECT_F r, float radius, D2D1_COLOR_F c, float width = 1, float dash = 4, float gap = 3);
     void Line(float x0, float y0, float x1, float y1, D2D1_COLOR_F c, float width = 1);
     // A line with round ends (a clock's hand).
     void Capsule(float x0, float y0, float x1, float y1, D2D1_COLOR_F c, float width);
+    // A rate's arrow beside text at `textPx`, centred on (cx, cy): as tall as the text's capitals,
+    // kArrowAspect as wide, stroked as the small icons are at Body (1.5) and in proportion elsewhere.
+    static constexpr float kArrowAspect = 0.7f;
+    static constexpr float ArrowWidth(float textPx) { return textPx * design::kFontCap * kArrowAspect; }
+    void Arrow(float cx, float cy, float textPx, bool down, D2D1_COLOR_F c);
     void Circle(float cx, float cy, float radius, D2D1_COLOR_F c);
     // A rounded rectangle filled from `a` to `b`, top to bottom (or left to right).
     void Gradient(D2D1_RECT_F r, float radius, D2D1_COLOR_F a, D2D1_COLOR_F b, bool vertical = true);
+    void Gradient(D2D1_RECT_F r, float radius, std::span<const D2D1_GRADIENT_STOP> stops, bool vertical);
     // A crescent: the disc (cx, cy, radius) less the disc of `cut` moved by (dx, dy).
     void Crescent(float cx, float cy, float radius, float dx, float dy, float cut, D2D1_COLOR_F c);
     // A filled polygon; `round` > 0 rounds its corners, growing it by that much on every side.
@@ -96,14 +109,22 @@ public:
     // Text in `r`; align: 0 left, 1 centre, 2 right. One line, trimmed with an ellipsis unless wrap.
     void Text(const std::wstring& s, D2D1_RECT_F r, float size, D2D1_COLOR_F c, DWRITE_FONT_WEIGHT w = DWRITE_FONT_WEIGHT_NORMAL, int align = 0,
               bool wrap = false);
-    void Glyph(const std::wstring& g, D2D1_RECT_F r, float size, D2D1_COLOR_F c);
+    void ImeGlyph(const std::wstring& s, D2D1_RECT_F r, float size, D2D1_COLOR_F c, DWRITE_FONT_WEIGHT w = DWRITE_FONT_WEIGHT_MEDIUM);
+    void Icon(atrium::Icon icon, D2D1_RECT_F r, IconSize size, D2D1_COLOR_F c); // centred in r
     // The iPhone's Wi-Fi symbol (wifi_glyph) centred on (cx, cy), `radius` DIP high; `lit` steps 0..3 in `c`, the rest faint.
     void WifiFan(float cx, float cy, float radius, int lit, D2D1_COLOR_F c);
+    // The battery symbol (battery_glyph.h) as large as fits in `r`, in `c`.
+    void Battery(D2D1_RECT_F r, int percent, bool charging, D2D1_COLOR_F c);
     float TextWidth(const std::wstring& s, float size, DWRITE_FONT_WEIGHT w = DWRITE_FONT_WEIGHT_NORMAL);
+    D2D1_SIZE_F TextSize(const std::wstring& s, float size, float maxWidth, DWRITE_FONT_WEIGHT w = DWRITE_FONT_WEIGHT_NORMAL);
     // The caret before character `pos` of `s` laid out as Text(s, r, size, c, w, 0, true) lays it out (DIP).
     D2D1_RECT_F Caret(const std::wstring& s, D2D1_RECT_F r, float size, DWRITE_FONT_WEIGHT w, size_t pos);
+    // The same layout as Caret's: the caret position nearest `p`, and the boxes covering [from, to).
+    size_t TextPosition(const std::wstring& s, D2D1_RECT_F r, float size, DWRITE_FONT_WEIGHT w, D2D1_POINT_2F p);
+    std::vector<D2D1_RECT_F> TextRange(const std::wstring& s, D2D1_RECT_F r, float size, DWRITE_FONT_WEIGHT w, size_t from, size_t to);
     // An icon by a stable cache key; `image` is only read the first time.
     void Image(const std::wstring& key, const IconImage& image, D2D1_RECT_F r, float opacity = 1);
+    void ImageMask(const std::wstring& key, const IconImage& mask, D2D1_RECT_F r, D2D1_COLOR_F color);
     void ImageCircle(const std::wstring& key, const IconImage& image, D2D1_RECT_F r);
     // Part of an image (`source`, px of the image) drawn onto the quadrilateral `quad` (DIP: its corners
     // for the source's top left, top right, bottom right, bottom left), cached as Image caches it.
@@ -111,6 +132,7 @@ public:
     // An image as Image draws it into `r`, then through `perspective`: a 4x4 transform in px of the
     // content (what Px gives), before the group's transform.
     void ImagePerspective(const std::wstring& key, const IconImage& image, D2D1_RECT_F r, const D2D1_MATRIX_4X4_F& perspective, float opacity = 1);
+    void WarmImage(const std::wstring& key, const IconImage& image);
     bool Cached(const std::wstring& key) const;
     // A press ripple: a soft disc growing from (x, y) inside the rounded
     // rectangle r, at progress t (0..1).
@@ -132,7 +154,7 @@ public:
 
 private:
     ID2D1Bitmap* Bitmap(const std::wstring& key, const IconImage& image); // cached under key
-    IDWriteTextFormat* Format(float px, DWRITE_FONT_WEIGHT w, bool glyph, int align, bool wrap);
+    IDWriteTextFormat* Format(float px, DWRITE_FONT_WEIGHT w, int align, bool wrap);
     D2D1_COLOR_F InkAt(D2D1_RECT_F r, D2D1_COLOR_F c, D2D1_COLOR_F& haloInk) const; // c, and its halo, for what is under r
     ID2D1SolidColorBrush* Brush(D2D1_COLOR_F c);
     Surface& s_;
@@ -160,7 +182,8 @@ public:
     // A press on the shadow margin, outside the content, or Alt+F4: the owner
     // closes (none: Alt+F4 does nothing, as on a widget).
     std::function<void()> onDismiss;
-    std::function<void()> onReady;  // the glass is on screen (or the plain panel stands in)
+    std::function<void()> onReady;     // the glass is on screen (or the plain panel stands in)
+    std::function<void()> onPresented; // swap chain Present() succeeded for the painted frame
 
     // The bar draws the glass layers; development screenshots keep popups capturable.
     static void SetGlassHost(GlassHost* host);
@@ -173,8 +196,9 @@ public:
 
     // Shows the content at `rect` (screen px), popping out of `anchor` (a
     // screen point); activatable surfaces take the foreground.
-    void Show(RECT rect, bool activate, POINT anchor, bool pop = true, HWND behind = nullptr);
-    void Move(RECT rect);
+    void Show(RECT rect, bool activate, POINT anchor, bool pop = true, bool raiseTopmost = true, HWND behind = nullptr);
+    void Move(RECT rect, bool keepZOrder = false);
+    void RaiseTopmost();
     // Only `dip` (content coordinates) and the shadow margin round it are on screen and take
     // clicks, which elsewhere reach the windows below; an empty rectangle: the whole window. A
     // popup whose pieces change size inside a window that does not (the start menu).
@@ -197,28 +221,45 @@ public:
     // No glass at all: the content alone, transparent where nothing is drawn (Stage Manager's
     // strip, a widget with its own opaque face). May change while shown: the glass layer goes or comes.
     void SetGlassless(bool on);
+    // Whose material its glass takes (the start menu's, the widgets', ...); the global one unless set.
+    void SetMaterial(MaterialSurface material);
     // Separate pieces of glass (content DIP), back to front; empty: the whole
     // content with the radius. Published to the glass when they change.
     void SetShapes(const std::vector<ShapeDip>& shapes, bool animating = false);
+    // One-shot content: drop any frame-pump request after this paint. A timer
+    // (Moonrise's 60 fps watchdog) then owns the next content frame.
+    void StopFramePump() { frameWanted_ = false; }
     // A press at (x, y) DIP in content coordinates: the glass ripples from there.
     void Ripple(float x, float y);
     POINT ScreenToContent(POINT screen) const { return POINT{screen.x - rect_.left, screen.y - rect_.top}; }
     POINT ContentToScreen(POINT content) const { return POINT{content.x + rect_.left, content.y + rect_.top}; }
+    bool TouchDown() const { return touchPan_.TouchDown(); }
     // Drops an image Canvas::Image cached under `key` (it is replaced by another).
-    void ForgetImage(const std::wstring& key) { bitmaps_.erase(key); }
+    void ForgetImage(const std::wstring& key)
+    {
+        if (const auto it = bitmaps_.find(key); it != bitmaps_.end()) {
+            bitmapBytes_ -= it->second.bytes;
+            bitmaps_.erase(it);
+        }
+    }
 
 private:
     friend class Canvas;
     static LRESULT CALLBACK Proc(HWND, UINT, WPARAM, LPARAM);
+    bool HandleFrameMessage(UINT m, WPARAM w);
     bool HandleMouse(UINT m, LPARAM& l);
+    bool HandleTouchPan(UINT m, WPARAM w, LPARAM l);
     void Paint();      // the frame now, unless one is being drawn: then the one after
     void PaintFrame();
+    bool PrepareSwapTarget(int w, int h);
+    void SetupCanvasInk(Canvas& c);
     void Present();
     bool EnsureDevice();
     void ResetDevice();
+    void RecoverDevice();
     void RetryFrame();
-    void Place(RECT rect, HWND behind = nullptr); // texture = content + margin; desktop HWND stays stationary
-    void ApplyPlacement(HWND behind = nullptr);
+    void Place(RECT rect, bool keepZOrder = false, HWND behind = nullptr);
+    void ApplyPlacement(bool keepZOrder = false, HWND behind = nullptr);
     void ApplyRegion();
     void PublishPanel();
     void StartGlassWait();
@@ -237,6 +278,7 @@ private:
     bool desktopLayer_ = false;
     bool clickThrough_ = false;
     bool glassless_ = false;
+    MaterialSurface material_ = MaterialSurface::Global;
     float insetDip_;
     bool visible_ = false;
     bool hiding_ = false;    // closing animation running
@@ -248,10 +290,12 @@ private:
     bool glassPending_ = false; // published since the last content frame
     bool presentPending_ = false; // one content buffer awaiting its glass; input stays responsive
     bool painting_ = false;       // inside PaintFrame: a paint callback's message may ask for another
+    bool applyingPlacement_ = false; // guard against synchronous WM_DPICHANGED re-entrancy inside SetWindowPos
     std::optional<RECT> nextResize_;
     bool releaseResize_ = false;
     unsigned presentGen_ = 0;
     double paintMs_ = 0;
+    TouchPanTracker touchPan_;
     // An animation's frames, logged when it ends (smoothness checks).
     struct Burst {
         double start = 0, last = 0, maxGap = 0, maxPaint = 0;
@@ -298,14 +342,29 @@ private:
     winrt::com_ptr<ID2D1SolidColorBrush> brush_;
     winrt::com_ptr<ID2D1Bitmap> calloutMask_; // one current label mask, only allocated for the plain fallback
     std::array<float, 7> calloutMaskKey_{};
+    winrt::com_ptr<ID2D1Bitmap> calloutStrokeMask_;
+    std::array<float, 8> calloutStrokeMaskKey_{};
     winrt::com_ptr<ID2D1Effect> blur_; // Canvas::EndBlur; of the current device context only
     int failedFrames_ = 0;             // in a row, each on a fresh device (RetryFrame)
     winrt::com_ptr<ID2D1CommandList> roundedMask_;
     D2D1_RECT_F roundedMaskRect_{};
     float roundedMaskRadius_ = 0;
     float roundedMaskOpacity_ = 1;
-    std::map<std::tuple<int, int, bool, int, bool>, winrt::com_ptr<IDWriteTextFormat>> formats_;
-    std::map<std::wstring, winrt::com_ptr<ID2D1Bitmap>> bitmaps_;
+    static constexpr size_t kMaxBitmapBytes = 24ULL * 1024 * 1024;
+    static constexpr size_t kMaxBitmapCount = 256;
+    struct CachedBitmap {
+        winrt::com_ptr<ID2D1Bitmap> bitmap;
+        size_t bytes = 0;
+        uint64_t lastUsed = 0;
+    };
+    std::map<std::tuple<int, int, int, bool>, winrt::com_ptr<IDWriteTextFormat>> formats_;
+    std::map<std::wstring, CachedBitmap> bitmaps_;
+    size_t bitmapBytes_ = 0;
+    uint64_t bitmapUseSeq_ = 0;
+    ImeGlyphCache imeGlyphs_;
+    WifiGlyphCache wifiGlyphs_;
+    IconCache icons_;
+    RoundStrokeCache roundStroke_;
 };
 
 } // namespace atrium

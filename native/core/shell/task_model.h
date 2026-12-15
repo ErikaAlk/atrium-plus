@@ -5,6 +5,7 @@
 
 #include "icon_image.h"
 #include "pinned_app.h"
+#include "shell/app_processes.h"
 
 #include <windows.h>
 
@@ -14,7 +15,11 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
+
+struct IVirtualDesktopManager;
 
 namespace atrium {
 
@@ -29,9 +34,24 @@ struct TaskItem {
     int badge = 0;             // > 0: unread count from window title (or injected by host)
     uint64_t iconVersion = 0;  // changes when the icon should be fetched again
     bool multipleWindows = false;
+    uint32_t pid = 0;
 };
 
 bool AllowsMultipleWindows(const PinnedApp& app);
+
+enum class CloseAction { SkipDisabled, SendWmClose, PostSysCommandClose };
+using CloseWindowDecision = CloseAction;
+
+// Chooses how CloseWindow() requests closure: windows without WS_SYSMENU drop
+// SC_CLOSE in DefWindowProc and require WM_CLOSE directly.
+inline CloseWindowDecision DecideCloseWindow(LONG_PTR style, bool hasCaption, bool hung, UINT scCloseMenuState)
+{
+    if ((style & WS_SYSMENU) == 0)
+        return CloseAction::SendWmClose;
+    if (!hung && hasCaption && scCloseMenuState != UINT(-1) && (scCloseMenuState & (MF_DISABLED | MF_GRAYED)) != 0)
+        return CloseAction::SkipDisabled;
+    return CloseAction::PostSysCommandClose;
+}
 
 class TaskModel {
 public:
@@ -52,6 +72,7 @@ public:
     // A window flashed for attention (HSHELL_FLASH), also a hidden one (WeChat in the tray flashes
     // its window for a message); called on the UI thread, while that window is not in front.
     void SetOnFlash(std::function<void(HWND)> onFlash);
+    void SetOnForeground(std::function<void(HWND)> onForeground);
 
     // Icon for an item at `sizePx` (square), cached per key and size. Never
     // blocks for long: returns empty until loaded, then onChanged fires.
@@ -63,6 +84,9 @@ public:
     void Activate(const std::wstring& key, HMONITOR monitor = nullptr); // monitor restricts cycling to this taskbar's windows
     // Middle click / "new window": start another instance.
     void Launch(const std::wstring& key);
+    // Audio sessions follow the actual app behind a pinned launcher, including tray apps.
+    // Web apps sharing a browser's audio identity cannot safely be controlled independently.
+    std::vector<AppProcessIdentity> AudioTargets(const std::wstring& key) const;
     // End the entire application, including tray processes and child helpers.
     bool CanTerminate(const std::wstring& key) const;
     void Terminate(const std::wstring& key);
@@ -82,9 +106,9 @@ public:
     // The path a pinned item was pinned from (a shortcut when that is what was
     // pinned): the shell's menus and AppUserModelID live there, not on the exe.
     std::wstring PinTarget(const std::wstring& key) const;
-    // Brings the group's most recent window to the front (never minimizes or
-    // launches); used while files are dragged over the item.
-    void Show(const std::wstring& key);
+    // Brings a window of the group to the front (never minimizes or launches);
+    // when `pid` is non-zero, targets that specific instance. Returns true if one was shown.
+    bool Show(const std::wstring& key, DWORD pid = 0);
     // Moves a running unpinned group to `toIndex` among the unpinned groups.
     void MoveRunning(const std::wstring& key, int toIndex);
     // Files dropped on an item: open them with that app.
@@ -96,6 +120,9 @@ public:
     // The user's current Windows taskbar pins (desktop apps, from
     // %APPDATA%\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar).
     static std::vector<PinnedApp> ImportWindowsPins();
+
+    // Reloads failed icons immediately once AppCatalog finishes its initial refresh.
+    void OnCatalogLoaded();
 
     // Forwarded from the UI window procedure; returns true if handled.
     bool HandleMessage(UINT msg, WPARAM wp, LPARAM lp);
@@ -124,14 +151,81 @@ std::wstring AppsFolderPath(const std::wstring& aumid);
 bool IsPackagedPath(const std::wstring& path);
 std::wstring PackagedAumidForExe(const std::wstring& exe);
 std::wstring TaskProcessImagePath(HANDLE process);
+// The hidden main window of a running exe (an app closed to its tray icon), or null.
+HWND FindHiddenMainWindowForExe(const std::wstring& exe, DWORD targetPid = 0);
 bool ExecTaskLaunch(const std::wstring& file, const std::wstring& args, const std::wstring& dir, bool noAsync = false);
 bool ProcessRuns(const std::wstring& exe);
-std::optional<LaunchPlan> BuildLaunchPlan(const PinnedApp* pin, const std::wstring& aumid, const std::wstring& exePath, const std::wstring& key);
+std::optional<LaunchPlan> BuildLaunchPlan(const PinnedApp* pin, const std::wstring& aumid, const std::wstring& exePath, const std::wstring& key,
+                                          const std::wstring& relaunchCommand = {});
 bool OpenFilesWithTaskApp(const std::wstring& desktopExe, const std::wstring& aumid, const std::vector<std::wstring>& files);
 bool SendTaskSysCommand(HWND h, WPARAM command);
 // postRestore：还原命令只投递不等待，调用线程不被目标程序阻塞（神奇效果正在绘制时）。
 void RaiseTaskWindow(HWND h, HWND ui, UINT restoreMsg, const std::function<void(HWND)>& deferActivate, const std::function<bool(HWND)>& isPending,
                      bool postRestore);
+
+// Window identity, scanning, and pin resolution helpers (task_model_windows.cpp).
+struct TaskWinInfo {
+    DWORD pid = 0;
+    std::wstring exePath;
+    std::wstring aumid;
+    std::wstring key;
+    ULONGLONG created = 0;
+    bool webApp = false;
+    std::wstring launcher;
+    std::wstring relaunchCommand;
+    std::wstring relaunchIcon;
+    std::wstring relaunchName;
+};
+
+struct TaskPin {
+    PinnedApp app;
+    std::wstring key, target, exe, aumid;
+    bool multipleWindows = false;
+    bool specific = false;
+    bool webApp = false;
+    bool installedWebApp = false;
+    bool plainExplorer = false;
+};
+
+std::wstring TaskHwndKey(HWND h);
+TaskWinInfo ComputeTaskWinInfo(HWND h, DWORD pid, const wchar_t* cls);
+bool IsTaskAppWindow(HWND h, DWORD previousPid, IVirtualDesktopManager* desktops, DWORD& pid, wchar_t* cls, int clsCap, std::wstring& title);
+bool ReadTaskLink(const std::wstring& path, std::wstring& target, std::wstring& aumid, std::wstring* args = nullptr);
+std::wstring TaskFileDescription(const std::wstring& path);
+std::wstring TaskShellDisplayName(const std::wstring& parsingName);
+bool TaskWindowDirectIcon(HWND h, int size, IconImage& out);
+bool TaskWindowIcon(HWND h, int size, IconImage& out);
+TaskPin ResolveTaskPin(const PinnedApp& app);
+
+// Background icon and display-name worker (task_model_icons.cpp).
+struct TaskIconSource {
+    std::wstring aumid, pinPath, exePath;
+    std::wstring relaunchIcon, relaunchName;
+    bool webApp = false;
+    bool installedWebApp = false;
+    std::vector<HWND> hwnds;
+    std::wstring Signature() const;
+};
+
+class TaskIconWorker {
+public:
+    using IconLoaderFn = std::function<bool(const TaskIconSource& source, int sizePx, IconImage& out, bool& hostOnly)>;
+
+    TaskIconWorker(HWND ui, UINT readyMsg, IconLoaderFn loader = {});
+    ~TaskIconWorker();
+    TaskIconWorker(const TaskIconWorker&) = delete;
+    TaskIconWorker& operator=(const TaskIconWorker&) = delete;
+
+    IconImage GetOrRequest(const std::wstring& key, int sizePx, const TaskIconSource& source);
+    void RequestName(const std::wstring& key, const TaskIconSource& source);
+    void SyncLiveKeys(const std::unordered_set<std::wstring>& liveKeys);
+    void RetryFailedIcons();
+    void TakeReady(std::vector<std::wstring>& doneIcons, std::vector<std::pair<std::wstring, std::wstring>>& doneNames);
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 } // namespace detail
 

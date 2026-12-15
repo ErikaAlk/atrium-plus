@@ -1,13 +1,14 @@
 // Task launch, single-instance fallback, window activation, and file opening helpers.
 #include "shell/task_model.h"
 #include "shell/shell_icon.h"
+#include "shell/shell_launch.h"
 #include "shell/task_rules.h"
 
 #include "log.h"
+#include "win32_path.h"
 
 #include <windows.h>
 #include <dwmapi.h>
-#include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
@@ -16,31 +17,18 @@
 #include <winrt/base.h>
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace atrium::detail {
 
 namespace {
-
-struct ComScope {
-    bool owned;
-    explicit ComScope(DWORD flags = COINIT_APARTMENTTHREADED) : owned(SUCCEEDED(CoInitializeEx(nullptr, flags))) {}
-    ComScope(const ComScope&) = delete;
-    ComScope& operator=(const ComScope&) = delete;
-    ~ComScope()
-    {
-        if (owned)
-            CoUninitialize();
-    }
-};
 
 // Quotes a single command-line argument according to CommandLineToArgvW rules.
 std::wstring QuoteArg(const std::wstring& arg)
@@ -59,29 +47,6 @@ std::wstring QuoteArg(const std::wstring& arg)
     return out.append(bs * 2, L'\\') + L'"';
 }
 
-bool IsAsciiWs(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; }
-
-std::string XmlAttr(std::string_view tag, std::string_view ltag, std::string_view name)
-{
-    for (size_t a = ltag.find(name); a != std::string_view::npos; a = ltag.find(name, a + 1)) {
-        if (!a || !IsAsciiWs(ltag[a - 1]))
-            continue;
-        size_t v = a + name.size();
-        while (v < ltag.size() && IsAsciiWs(ltag[v]))
-            ++v;
-        if (v >= ltag.size() || ltag[v] != '=')
-            continue;
-        ++v;
-        while (v < ltag.size() && IsAsciiWs(ltag[v]))
-            ++v;
-        if (v < ltag.size() && (ltag[v] == '"' || ltag[v] == '\'')) {
-            const size_t q = tag.find(ltag[v], v + 1);
-            return q == std::string_view::npos ? std::string() : std::string(tag.substr(v + 1, q - v - 1));
-        }
-    }
-    return {};
-}
-
 // Whether a program shows a window of its own (any visible, unowned, ordinary one).
 bool ShowsAppWindow(const std::wstring& exe)
 {
@@ -92,7 +57,17 @@ bool ShowsAppWindow(const std::wstring& exe)
     EnumWindows(
         [](HWND h, LPARAM l) -> BOOL {
             auto& k = *reinterpret_cast<Look*>(l);
-            if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER) || (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
+            if (IsWindowVisible(h) == FALSE)
+                return TRUE;
+            const DWORD style = static_cast<DWORD>(GetWindowLongW(h, GWL_STYLE));
+            const DWORD ex = static_cast<DWORD>(GetWindowLongW(h, GWL_EXSTYLE));
+            const bool owned = GetWindow(h, GW_OWNER) != nullptr;
+            DWORD cloaked = 0;
+            DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+            RECT r{};
+            if (!GetWindowRect(h, &r))
+                return TRUE;
+            if (!IsVisibleAppWindowCandidate(style, ex, owned, cloaked != 0, r.right - r.left, r.bottom - r.top))
                 return TRUE;
             DWORD pid = 0;
             GetWindowThreadProcessId(h, &pid);
@@ -108,16 +83,20 @@ bool ShowsAppWindow(const std::wstring& exe)
     return look.found;
 }
 
-HWND FindHiddenMainWindowForExe(const std::wstring& exe)
+} // namespace
+
+HWND FindHiddenMainWindowForExe(const std::wstring& exe, DWORD targetPid)
 {
     struct Look {
         const std::wstring* exe;
+        DWORD targetPid;
         std::vector<HWND> hwnds;
         std::vector<HiddenWindow> candidates;
-    } look{&exe};
+    } look{&exe, targetPid};
     EnumWindows(
         [](HWND h, LPARAM l) -> BOOL {
             auto& k = *reinterpret_cast<Look*>(l);
+            const DWORD style = static_cast<DWORD>(GetWindowLongW(h, GWL_STYLE));
             const DWORD ex = static_cast<DWORD>(GetWindowLongW(h, GWL_EXSTYLE));
             const bool owned = GetWindow(h, GW_OWNER) != nullptr;
             const bool visible = IsWindowVisible(h) != FALSE;
@@ -128,23 +107,26 @@ HWND FindHiddenMainWindowForExe(const std::wstring& exe)
             GetClassNameW(h, cls, ARRAYSIZE(cls));
             wchar_t title[512] = {};
             InternalGetWindowText(h, title, ARRAYSIZE(title));
-            if (!IsHiddenMainWindowCandidate(visible, owned, ex, enabled, cloaked != 0, title, cls))
+            if (!IsHiddenMainWindowCandidate(visible, owned, style, ex, enabled, cloaked != 0, title, cls))
                 return TRUE;
             DWORD pid = 0;
             GetWindowThreadProcessId(h, &pid);
+            if (k.targetPid != 0 && pid != k.targetPid)
+                return TRUE;
             winrt::handle p(pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr);
             RECT r{};
             if (!p || _wcsicmp(TaskProcessImagePath(p.get()).c_str(), k.exe->c_str()) != 0 || !GetWindowRect(h, &r))
                 return TRUE;
             k.hwnds.push_back(h);
-            k.candidates.push_back(
-                {r, static_cast<DWORD>(GetWindowLongW(h, GWL_STYLE)), ex, owned, enabled, cloaked != 0, title[0] != L'\0', IsSystemHelperWindowClass(cls)});
+            k.candidates.push_back({r, style, ex, owned, enabled, cloaked != 0, title[0] != L'\0', IsSystemHelperWindowClass(cls)});
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&look));
     const int index = PickHiddenMainWindow(look.candidates);
     return index >= 0 ? look.hwnds[size_t(index)] : nullptr;
 }
+
+namespace {
 
 class FallbackRunnerImpl final : public TaskFallbackRunner {
 public:
@@ -208,13 +190,12 @@ private:
                     continue;
                 lk.unlock();
                 Log(L"tasks: %s showed no window from its tray icon: started", PathFindFileNameW(job.exe.c_str()));
-                const ComScope fallbackCom(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
                 const bool started = ExecTaskLaunch(job.plan->file, job.plan->args, job.plan->dir, true);
                 lk.lock();
                 if (!started || stop_ || gen_ != gen)
                     continue;
             }
-            if (WaitForWindow(lk, job.exe, gen, 15))
+            if (WaitForWindow(lk, job.exe, gen, 30))
                 continue;
             lk.unlock();
             if (HWND h = FindHiddenMainWindowForExe(job.exe)) {
@@ -265,28 +246,7 @@ std::wstring PackagedAumidForExe(const std::wstring& exe)
     ReadFile(file, xml.data(), DWORD(xml.size()), &got, nullptr);
     CloseHandle(file);
     xml.resize(got);
-    auto lowerA = [](std::string s) {
-        for (char& ch : s)
-            ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
-        return s;
-    };
-    const std::string lx = lowerA(xml), lrel = lowerA(winrt::to_string(exe.substr(end + 1)));
-    std::string id;
-    for (size_t p = lx.find("<application"); p != std::string::npos; p = lx.find("<application", p + 12)) {
-        if (p + 12 >= lx.size() || !IsAsciiWs(lx[p + 12]))
-            continue;
-        const size_t close = lx.find('>', p);
-        if (close == std::string::npos)
-            break;
-        const std::string_view tag(xml.data() + p, close - p), ltag(lx.data() + p, close - p);
-        const std::string executable = lowerA(XmlAttr(tag, ltag, "executable")), appId = XmlAttr(tag, ltag, "id");
-        if (id.empty())
-            id = appId;
-        if (!executable.empty() && executable == lrel) {
-            id = appId;
-            break;
-        }
-    }
+    const std::string id = SelectPackagedAppIdFromManifest(xml, winrt::to_string(exe.substr(end + 1)));
     return id.empty() ? std::wstring() : family + L"!" + std::wstring(winrt::to_hstring(id));
 }
 
@@ -307,14 +267,30 @@ std::wstring TaskProcessImagePath(HANDLE process)
 
 bool ExecTaskLaunch(const std::wstring& file, const std::wstring& args, const std::wstring& dir, bool noAsync)
 {
-    SHELLEXECUTEINFOW sei{sizeof(sei)};
-    sei.fMask = SEE_MASK_FLAG_NO_UI | (noAsync ? SEE_MASK_NOASYNC : 0);
-    sei.lpFile = file.c_str();
-    sei.lpParameters = args.empty() ? nullptr : args.c_str();
-    sei.lpDirectory = dir.empty() ? nullptr : dir.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&sei)) {
-        Log(L"tasks: launch of %s failed (%lu)", file.c_str(), GetLastError());
+    if (file.empty())
+        return false;
+    LaunchRequest req;
+    req.target = file;
+    req.parameters = args;
+    req.workingDirectory = dir;
+    if (file.starts_with(L"shell:AppsFolder\\"))
+        req.kind = LaunchTargetKind::AppUserModelId;
+    else if (IsLink(file))
+        req.kind = LaunchTargetKind::Shortcut;
+    else
+        req.kind = LaunchTargetKind::Executable;
+    req.privilege = LaunchPrivilege::ShellDefault;
+    req.noAsync = noAsync;
+    req.preferExplorerShell = req.kind != LaunchTargetKind::AppUserModelId || req.parameters.empty();
+
+    if (!noAsync) {
+        ShellLaunchAsync(std::move(req));
+        Log(L"tasks: queued launch %s", file.c_str());
+        return true;
+    }
+    const LaunchResult result = ShellLaunch(req);
+    if (result.outcome != LaunchOutcome::Succeeded) {
+        Log(L"tasks: launch of %s failed (%lu)", file.c_str(), result.error);
         return false;
     }
     Log(L"tasks: started %s", file.c_str());
@@ -331,35 +307,58 @@ bool ProcessRuns(const std::wstring& exe)
         if (_wcsicmp(pe.szExeFile, name) != 0)
             continue;
         winrt::handle p(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID));
-        found = p && _wcsicmp(TaskProcessImagePath(p.get()).c_str(), exe.c_str()) == 0;
+        const std::wstring image = p ? TaskProcessImagePath(p.get()) : std::wstring{};
+        found = !image.empty() && (_wcsicmp(image.c_str(), exe.c_str()) == 0 || FinalPathFolded(image) == FinalPathFolded(exe));
     }
     if (snap != INVALID_HANDLE_VALUE)
         CloseHandle(snap);
     return found;
 }
 
-std::optional<LaunchPlan> BuildLaunchPlan(const PinnedApp* pin, const std::wstring& aumid, const std::wstring& exePath, const std::wstring& key)
+namespace {
+
+std::wstring ParentDirOf(const std::wstring& path) { return ParentDirectoryPath(path); }
+
+std::optional<LaunchPlan> BuildPinnedLaunchPlan(const PinnedApp& pin, const std::wstring& relaunchCommand)
 {
-    if (pin) {
-        if (!pin->path.empty() && IsPackagedPath(pin->path) && !IsLink(pin->path)) {
-            const std::wstring id = !pin->aumid.empty() ? pin->aumid : PackagedAumidForExe(pin->path);
-            if (!id.empty())
-                return LaunchPlan{AppsFolderPath(id), {}, {}};
-            Log(L"tasks: pin %s is a packaged program without an app id", pin->name.c_str());
-        }
-        if (!pin->path.empty()) {
-            const bool link = IsLink(pin->path);
-            const size_t slash = link ? std::wstring::npos : pin->path.find_last_of(L"\\/");
-            return LaunchPlan{pin->path, link ? std::wstring() : pin->args, slash == std::wstring::npos ? std::wstring() : pin->path.substr(0, slash)};
-        }
-        if (!pin->aumid.empty())
-            return LaunchPlan{AppsFolderPath(pin->aumid), {}, {}};
-        Log(L"tasks: pin %s has nothing to launch", pin->name.c_str());
-        return std::nullopt;
+    if (!pin.path.empty() && IsPackagedPath(pin.path) && !IsLink(pin.path)) {
+        const std::wstring id = !pin.aumid.empty() ? pin.aumid : PackagedAumidForExe(pin.path);
+        if (!id.empty())
+            return LaunchPlan{AppsFolderPath(id), {}, {}};
+        Log(L"tasks: pin %s is a packaged program without an app id", pin.name.c_str());
+    }
+    if (!pin.path.empty() && !IsLink(pin.path) && pin.args.empty() && IsWebApp(pin.aumid, pin.args)) {
+        std::wstring relaunchExe, relaunchArgs;
+        if (!relaunchCommand.empty() && SplitCommandLine(relaunchCommand, relaunchExe, relaunchArgs))
+            return LaunchPlan{relaunchExe, relaunchArgs, ParentDirOf(relaunchExe)};
+        if (!pin.aumid.empty())
+            return LaunchPlan{AppsFolderPath(pin.aumid), {}, {}};
+    }
+    if (!pin.path.empty()) {
+        const bool link = IsLink(pin.path);
+        return LaunchPlan{pin.path, link ? std::wstring() : pin.args, link ? std::wstring() : ParentDirOf(pin.path)};
+    }
+    if (!pin.aumid.empty())
+        return LaunchPlan{AppsFolderPath(pin.aumid), {}, {}};
+    Log(L"tasks: pin %s has nothing to launch", pin.name.c_str());
+    return std::nullopt;
+}
+
+} // namespace
+
+std::optional<LaunchPlan> BuildLaunchPlan(const PinnedApp* pin, const std::wstring& aumid, const std::wstring& exePath, const std::wstring& key,
+                                          const std::wstring& relaunchCommand)
+{
+    if (pin)
+        return BuildPinnedLaunchPlan(*pin, relaunchCommand);
+    if (!relaunchCommand.empty() && IsWebApp(aumid, relaunchCommand)) {
+        std::wstring relaunchExe, relaunchArgs;
+        if (SplitCommandLine(relaunchCommand, relaunchExe, relaunchArgs))
+            return LaunchPlan{relaunchExe, relaunchArgs, ParentDirOf(relaunchExe)};
     }
     const bool packaged = IsPackagedPath(exePath);
     if (!exePath.empty() && !packaged)
-        return LaunchPlan{exePath, {}, {}};
+        return LaunchPlan{exePath, {}, ParentDirOf(exePath)};
     const std::wstring resolvedAumid = !aumid.empty() ? aumid : packaged ? PackagedAumidForExe(exePath) : std::wstring();
     if (!resolvedAumid.empty())
         return LaunchPlan{AppsFolderPath(resolvedAumid), {}, {}};
@@ -376,7 +375,7 @@ bool OpenFilesWithTaskApp(const std::wstring& desktopExe, const std::wstring& au
         for (const auto& f : files)
             args += (args.empty() ? L"" : L" ") + QuoteArg(f);
         Log(L"tasks: opening %zu file(s) with %s", files.size(), desktopExe.c_str());
-        return ExecTaskLaunch(desktopExe, args, {});
+        return ExecTaskLaunch(desktopExe, args, ParentDirectoryPath(desktopExe));
     }
     if (aumid.empty())
         return false;
@@ -409,9 +408,68 @@ bool SendTaskSysCommand(HWND h, WPARAM command)
         ShowWindowAsync(h, command == SC_RESTORE ? SW_RESTORE : SW_MINIMIZE);
         return true;
     }
-    SendMessageTimeoutW(h, WM_SYSCOMMAND, command, 0, SMTO_ABORTIFHUNG, 500, &ignored);
+    const bool sent = SendMessageTimeoutW(h, WM_SYSCOMMAND, command, 0, SMTO_ABORTIFHUNG, 500, &ignored) != 0;
+    if (command == SC_MINIMIZE && ShouldFallbackMinimizeAfterSysCommand(sent, IsWindow(h) != FALSE, IsWindowVisible(h) != FALSE, IsIconic(h) != FALSE,
+                                                                        IsWindowEnabled(h) != FALSE, GetLastActivePopup(h) == h)) {
+        Log(L"tasks: SC_MINIMIZE had no effect on %p (sent=%d); falling back to SW_MINIMIZE", h, sent ? 1 : 0);
+        ShowWindowAsync(h, SW_MINIMIZE);
+        return true;
+    }
     return false;
 }
+
+namespace {
+
+void RestoreOffscreenWindowIfNeeded(HWND h)
+{
+    RECT wr{};
+    if (!GetWindowRect(h, &wr) || MonitorFromRect(&wr, MONITOR_DEFAULTTONULL) != nullptr)
+        return;
+    WINDOWPLACEMENT wp{sizeof(wp)};
+    if (!GetWindowPlacement(h, &wp))
+        return;
+    if (wp.showCmd == SW_SHOWMINIMIZED || wp.showCmd == SW_MINIMIZE) {
+        if (IsWindowEnabled(h))
+            SendTaskSysCommand(h, SC_RESTORE);
+        else
+            ShowWindowAsync(h, SW_RESTORE);
+        if (!GetWindowRect(h, &wr) || MonitorFromRect(&wr, MONITOR_DEFAULTTONULL) != nullptr)
+            return;
+        if (!GetWindowPlacement(h, &wp))
+            return;
+    }
+    std::vector<MonitorBounds> monitors;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR hm, HDC, LPRECT, LPARAM data) -> BOOL {
+            MONITORINFO mi{sizeof(mi)};
+            if (GetMonitorInfoW(hm, &mi))
+                reinterpret_cast<std::vector<MonitorBounds>*>(data)->push_back({mi.rcMonitor, mi.rcWork});
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&monitors));
+    MONITORINFO primaryInfo{sizeof(primaryInfo)};
+    if (!GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &primaryInfo))
+        return;
+    const OffscreenRestorePlan plan = ComputeOffscreenRestorePlan(wr, wp.rcNormalPosition, wp.flags, monitors, {primaryInfo.rcMonitor, primaryInfo.rcWork});
+    if (!plan.shouldRestore)
+        return;
+    wp.flags |= WPF_ASYNCWINDOWPLACEMENT;
+    wp.showCmd = plan.showCmd;
+    wp.rcNormalPosition = plan.workspaceRect;
+    if (!SetWindowPlacement(h, &wp)) {
+        const DWORD err = GetLastError();
+        static std::unordered_set<HWND> loggedFailed;
+        if (loggedFailed.size() >= 64)
+            loggedFailed.clear();
+        if (loggedFailed.insert(h).second)
+            Log(L"tasks: SetWindowPlacement failed for off-screen window 0x%p (%lu)", static_cast<void*>(h), err);
+    }
+    if (GetWindowRect(h, &wr) && MonitorFromRect(&wr, MONITOR_DEFAULTTONULL) == nullptr)
+        ShowWindowAsync(h, SW_RESTORE);
+}
+
+} // namespace
 
 void RaiseTaskWindow(HWND h, HWND ui, UINT restoreMsg, const std::function<void(HWND)>& deferActivate, const std::function<bool(HWND)>& isPending,
                      bool postRestore)
@@ -440,7 +498,9 @@ void RaiseTaskWindow(HWND h, HWND ui, UINT restoreMsg, const std::function<void(
         case WindowRestoreMethod::AsyncRestore: ShowWindowAsync(h, SW_RESTORE); break;
         case WindowRestoreMethod::AsyncShowMaximized: ShowWindowAsync(h, SW_SHOWMAXIMIZED); break;
         }
-        if (IsIconic(h)) {
+        // Not up yet, or up but not yet back in its place (Settling): brought to front once it is.
+        RECT now{};
+        if (IsIconic(h) || (GetWindowRect(h, &now) && AtMinimizedSpot(now))) {
             if (onUi) {
                 if (deferActivate)
                     deferActivate(h);
@@ -450,6 +510,7 @@ void RaiseTaskWindow(HWND h, HWND ui, UINT restoreMsg, const std::function<void(
             return;
         }
     }
+    RestoreOffscreenWindowIfNeeded(h);
     const bool ownerEnabled = IsWindowEnabled(h) != FALSE;
     auto candidate = [](HWND w) -> ActivationCandidate { return {w, w && IsWindowVisible(w) != FALSE, w && IsWindowEnabled(w) != FALSE}; };
     const HWND enabledPopup = ownerEnabled ? nullptr : GetWindow(h, GW_ENABLEDPOPUP);

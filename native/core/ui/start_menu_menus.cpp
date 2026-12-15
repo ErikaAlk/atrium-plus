@@ -1,5 +1,7 @@
 // Start menu's popup menus and Windows Start sync.
 #include "ui/start_menu.h"
+#include "design_tokens.h"
+#include "ui/start_menu_power_geom.h"
 
 #include "localization.h"
 #include "log.h"
@@ -7,12 +9,13 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace atrium {
 
 namespace {
 
-D2D1_COLOR_F Alpha(D2D1_COLOR_F c, float a) { return D2D1::ColorF(c.r, c.g, c.b, c.a * a); }
+using kit::Alpha;
 
 constexpr int kOpen = 1, kPinBar = 2, kPinStart = 3, kRemove = 4, kOutOfFolder = 5, kRename = 6, kUngroup = 7, kRemoveFolder = 8, kReset = 9, kHide = 10,
               kUnhide = 11, kShowHidden = 12, kAdmin = 13, kLocation = 14, kSyncPins = 15, kSyncFolders = 16, kSyncBoth = 17, kSize = 18,
@@ -37,6 +40,47 @@ bool TileHasApp(const std::vector<StartTile>& tiles, const std::wstring& id)
         if (t.id == id || std::ranges::any_of(t.apps, [&](const StartTile& a) { return a.id == id; }))
             return true;
     return false;
+}
+
+void AppendAppContextEntries(std::vector<MenuEntry>& entries, const CatalogApp& app, bool onStart, bool inFolder, bool hidden)
+{
+    entries.push_back({Tr(L"Open"), kOpen});
+    if (!AppCatalog::FileLocation(app).empty()) {
+        entries.push_back({Tr(L"Run as administrator"), kAdmin});
+        entries.push_back({Tr(L"Open File Location"), kLocation});
+    }
+    entries.push_back({});
+    if (!app.searchOnly || !AppCatalog::FileLocation(app).empty())
+        entries.push_back({Tr(L"Pin to taskbar"), kPinBar});
+    if (!onStart) {
+        entries.push_back({Tr(L"Pin to Start"), kPinStart});
+    } else {
+        entries.push_back({Tr(L"Rename"), kRename});
+        if (inFolder)
+            entries.push_back({Tr(L"Remove from folder"), kOutOfFolder});
+        entries.push_back({Tr(L"Remove from Start"), kRemove});
+    }
+    entries.push_back(hidden ? MenuEntry{Tr(L"Unhide"), kUnhide} : MenuEntry{Tr(L"Hide"), kHide});
+}
+
+void AppendMenuSizeEntries(std::vector<MenuEntry>& entries, int grid, int room, int iconSize, bool hasHidden, bool custom)
+{
+    const wchar_t* const kNames[] = {Tr(L"Small"), Tr(L"Medium"), Tr(L"Large"), Tr(L"Huge")};
+    entries.push_back({Tr(L"Menu size"), 0, false, true, true});
+    for (int g = 0; g <= room; ++g)
+        entries.push_back({kNames[g], kSize + g, g == grid});
+    entries.push_back({});
+    entries.push_back({Tr(L"Icon size"), 0, false, true, true});
+    for (int icon = 0; icon < StartLayout::kSizes; ++icon)
+        entries.push_back({kNames[icon], kIcon + icon, icon == iconSize});
+    if (hasHidden) {
+        entries.push_back({});
+        entries.push_back({Tr(L"Show hidden apps"), kShowHidden});
+    }
+    if (custom) {
+        entries.push_back({});
+        entries.push_back({Tr(L"Restore Windows Start pins"), kReset});
+    }
 }
 
 void MergeWindowsFolder(std::vector<StartTile>& tiles, const CatalogFolder& f, bool win10Both, const std::vector<std::wstring>& hidden, size_t& apps,
@@ -84,6 +128,8 @@ void StartMenu::OpenSyncMenu()
         for (MenuEntry& e : entries)
             e.disabled = true;
     menuOpen_ = true;
+    hover_.clear();
+    nameTips_.clear();
     menu->Open(
         std::move(entries), at, MenuPlace::Below,
         [this](int cmd) {
@@ -98,8 +144,11 @@ void StartMenu::OpenSyncMenu()
 // it is; hidden apps stay hidden.
 void StartMenu::SyncFromWindows(bool pins, bool folders, bool refresh)
 {
-    if (refresh && catalog_.StartMenuUsesXml())
-        pendingSync_ = {true, pins, folders}, catalog_.Refresh(true);
+    if (refresh && (catalog_.StartMenuUsesXml() || pins)) {
+        const uint64_t targetGen = catalog_.Refresh(true);
+        pendingSync_ = {true, pins, folders, targetGen};
+        return;
+    }
     pins_ = catalog_.StartPins();
     const bool win10Both = pins && folders && catalog_.StartMenuUsesXml();
     const std::vector<CatalogFolder> windowsFolders = win10Both ? catalog_.StartPinGroups() : folders ? catalog_.StartFolders() : std::vector<CatalogFolder>{};
@@ -153,43 +202,12 @@ std::vector<MenuEntry> StartMenu::BuildContextEntries(const std::wstring& id, Ca
         else
             app = rows[i].app, isApp = true;
     }
-    if (isApp) {
-        entries.push_back({Tr(L"Open"), kOpen});
-        if (!AppCatalog::FileLocation(app).empty()) {
-            entries.push_back({Tr(L"Run as administrator"), kAdmin});
-            entries.push_back({Tr(L"Open File Location"), kLocation});
-        }
-        entries.push_back({});
-        entries.push_back({Tr(L"Pin to taskbar"), kPinBar});
-        if (!OnStart(app.id)) {
-            entries.push_back({Tr(L"Pin to Start"), kPinStart});
-        } else {
-            entries.push_back({Tr(L"Rename"), kRename});
-            if (inFolder)
-                entries.push_back({Tr(L"Remove from folder"), kOutOfFolder});
-            entries.push_back({Tr(L"Remove from Start"), kRemove});
-        }
-        entries.push_back(Hidden(app.id) ? MenuEntry{Tr(L"Unhide"), kUnhide} : MenuEntry{Tr(L"Hide"), kHide});
-    } else if (!folderKey.empty()) {
+    if (isApp)
+        AppendAppContextEntries(entries, app, OnStart(app.id), inFolder, Hidden(app.id));
+    else if (!folderKey.empty())
         entries = {{Tr(L"Open"), kOpen}, {Tr(L"Rename"), kRename}, {}, {Tr(L"Ungroup folder"), kUngroup}, {Tr(L"Remove from Start"), kRemoveFolder}};
-    } else if (id.empty() && !Listing() && folder_ < 0) {
-        const wchar_t* const kNames[] = {Tr(L"Small"), Tr(L"Medium"), Tr(L"Large"), Tr(L"Huge")};
-        entries.push_back({Tr(L"Menu size"), 0, false, true, true});
-        for (int grid = 0; grid <= room_; ++grid)
-            entries.push_back({kNames[grid], kSize + grid, grid == grid_});
-        entries.push_back({});
-        entries.push_back({Tr(L"Icon size"), 0, false, true, true});
-        for (int icon = 0; icon < StartLayout::kSizes; ++icon)
-            entries.push_back({kNames[icon], kIcon + icon, icon == layout_.icon});
-        if (!layout_.hidden.empty()) {
-            entries.push_back({});
-            entries.push_back({Tr(L"Show hidden apps"), kShowHidden});
-        }
-        if (layout_.custom) {
-            entries.push_back({});
-            entries.push_back({Tr(L"Restore Windows Start pins"), kReset});
-        }
-    }
+    else if (id.empty() && !Listing() && folder_ < 0)
+        AppendMenuSizeEntries(entries, grid_, room_, layout_.icon, !layout_.hidden.empty(), layout_.custom);
     return entries;
 }
 
@@ -230,10 +248,7 @@ void StartMenu::RunContextCommand(int cmd, const CatalogApp& app, const std::wst
         break;
     case kLocation:
         Close(true);
-        if (PIDLIST_ABSOLUTE item = ILCreateFromPathW(AppCatalog::FileLocation(app).c_str())) {
-            SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
-            ILFree(item);
-        }
+        QueueLocation(app);
         break;
     case kPinBar:
         if (onPin)
@@ -297,6 +312,8 @@ void StartMenu::ContextMenu(const std::wstring& id, POINT screen)
         return;
     const std::wstring openKey = folder_ >= 0 ? tiles_[size_t(folder_)].key : L"";
     menuOpen_ = true;
+    hover_.clear();
+    nameTips_.clear();
     menu->Open(
         std::move(entries), screen, MenuPlace::Below, [this, app, folderKey, openKey](int cmd) { RunContextCommand(cmd, app, folderKey, openKey); },
         [this] { FinishMenuClose(surface_, menu, menuOpen_, [this] { Close(false); }); });
@@ -307,6 +324,8 @@ void StartMenu::StartNaming(const std::wstring& key)
 {
     auto begin = [&](const std::wstring& k, const std::wstring& hit, const std::wstring& draft) {
         naming_ = true, namingKey_ = k, namingHit_ = hit, nameDraft_ = draft;
+        hover_.clear();
+        nameTips_.clear();
         surface_.Invalidate();
     };
     if (key.empty() || key.starts_with(L"folder:")) {
@@ -438,21 +457,20 @@ void StartMenu::PaintPowerCard(Canvas& c, const Theme& t, std::vector<ShapeDip>&
 void StartMenu::PaintPower(Canvas& c, const Theme& t)
 {
     D2D1_RECT_F card = PowerRect();
+    const float k = 0.5f + 0.5f * powerGrow_;
     // The rows grow with the card from its corner; they fade in a little behind it.
-    c.BeginGroup(std::clamp((powerGrow_ - 0.15f) / 0.6f, 0.f, 1.f), 0.5f + 0.5f * powerGrow_, card.right, card.bottom);
+    c.BeginGroup(std::clamp((powerGrow_ - 0.15f) / 0.6f, 0.f, 1.f), k, card.right, card.bottom);
     constexpr float kRowInset = 8;
-    const float rowR = std::max(4.f, PowerRadius() - kRowInset); // nested in the card's corners
+    const float rowR = std::max(design::kRadiusConcentricMin, PowerRadius() - kRowInset); // nested in the card's corners
     for (int i = 0; i < int(power_.size()); ++i) {
         D2D1_RECT_F row = D2D1::RectF(card.left + kRowInset, card.top + kPowerPad + kPowerRowH * float(i), card.right - kRowInset,
                                       card.top + kPowerPad + kPowerRowH * float(i + 1));
         std::wstring id = L"pw:" + std::to_wstring(i);
-        float hv = Hover(c, id, hover_ == id || powerSel_ == i);
-        if (hv > 0)
-            c.Fill(row, rowR, powerSel_ == i && hover_ != id ? Alpha(t.accent, 0.24f * hv) : Alpha(t.hover, hv));
-        c.Glyph(power_[size_t(i)].glyph, D2D1::RectF(row.left + 6, row.top, row.left + 38, row.bottom), 15, t.text);
-        c.Text(power_[size_t(i)].name, D2D1::RectF(row.left + 44, row.top, row.right - 8, row.bottom), 14, t.text);
+        kit::State s = states_.Of(c, id, hover_ == id, pressed_ == id);
+        s.selected = powerSel_ == i;
+        kit::Row(c, t, row, rowR, {power_[size_t(i)].icon, power_[size_t(i)].name, {}}, s);
         if (powerOpen_)
-            hits_.push_back({row, id});
+            hits_.push_back({ScaleRectAbout(row, card.right, card.bottom, k), id});
     }
     c.EndGroup();
 }

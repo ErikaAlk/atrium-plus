@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cwctype>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -102,16 +103,25 @@ template<typename HandlerT, typename OpT> struct AsyncWaitHandler : winrt::imple
     }
 };
 
+inline winrt::handle DuplicateEventHandle(HANDLE source)
+{
+    HANDLE dup = nullptr;
+    if (source && DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return winrt::handle{dup};
+    return {};
+}
+
 template<typename HandlerT, typename SenderT, typename ArgsT> struct WakeEventHandler
     : winrt::implements<WakeEventHandler<HandlerT, SenderT, ArgsT>, HandlerT, IAgileObject> {
-    HANDLE wake = nullptr;
-    std::atomic<bool>* flag = nullptr;
-    explicit WakeEventHandler(HANDLE w, std::atomic<bool>* f = nullptr) : wake(w), flag(f) {}
+    winrt::handle wake;
+    std::shared_ptr<std::atomic<bool>> flag;
+    explicit WakeEventHandler(HANDLE w, std::shared_ptr<std::atomic<bool>> f = nullptr) : wake(DuplicateEventHandle(w)), flag(std::move(f)) {}
     HRESULT STDMETHODCALLTYPE Invoke(SenderT* /*sender*/, ArgsT* /*args*/) noexcept override
     {
         if (flag)
             flag->store(true, std::memory_order_release);
-        SetEvent(wake);
+        if (wake)
+            SetEvent(wake.get());
         return S_OK;
     }
 };
@@ -181,32 +191,6 @@ bool ReadStreamBytes(IStream* stream, std::vector<uint8_t>& bytes)
     return SUCCEEDED(hr) && !bytes.empty();
 }
 
-bool DecodeWicSquare(IWICImagingFactory* wic, std::vector<uint8_t>& bytes, IconImage& out)
-{
-    if (!wic || bytes.empty())
-        return false;
-    winrt::com_ptr<IWICStream> wicStream;
-    winrt::com_ptr<IWICBitmapDecoder> decoder;
-    winrt::com_ptr<IWICBitmapFrameDecode> frame;
-    winrt::com_ptr<IWICFormatConverter> converter;
-    if (FAILED(wic->CreateStream(wicStream.put())) || !wicStream || FAILED(wicStream->InitializeFromMemory(bytes.data(), static_cast<DWORD>(bytes.size()))) ||
-        FAILED(wic->CreateDecoderFromStream(wicStream.get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder.put())) || !decoder ||
-        FAILED(decoder->GetFrame(0, frame.put())) || !frame || FAILED(wic->CreateFormatConverter(converter.put())) || !converter ||
-        FAILED(converter->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
-        return false;
-    UINT w = 0, h = 0;
-    if (FAILED(converter->GetSize(&w, &h)) || w == 0 || h == 0 || w > 8192 || h > 8192)
-        return false;
-    IconImage raw;
-    raw.width = static_cast<int>(w);
-    raw.height = static_cast<int>(h);
-    raw.bgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
-    if (FAILED(converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(raw.bgra.size()), raw.bgra.data())))
-        return false;
-    out = CropToSquare(raw, kArtworkSizePx);
-    return !out.Empty();
-}
-
 bool SnapshotChanged(const MediaSnapshot& a, const MediaSnapshot& b)
 {
     return TimelineChanged(a.timeline, b.timeline) || a.active != b.active || a.sessionId != b.sessionId || a.appId != b.appId || a.appName != b.appName ||
@@ -228,7 +212,10 @@ struct TrackedSession {
     winrt::com_ptr<IUnknown> identity;
     std::wstring id, appId, title, artist, album;
     EventRegistrationToken playbackToken{}, mediaToken{}, timelineToken{};
-    std::atomic<bool> mediaDirty{true}, timelineDirty{false};
+    std::shared_ptr<std::atomic<bool>> mediaDirty{std::make_shared<std::atomic<bool>>(true)};
+    std::shared_ptr<std::atomic<bool>> timelineDirty{std::make_shared<std::atomic<bool>>(false)};
+    int mediaFailCount = 0;
+    double mediaRetryAfterMs = 0.0;
     double lastPlayingMs = 0.0;
     std::shared_ptr<const IconImage> artwork;
     uint64_t artworkHash = 0;
@@ -440,10 +427,10 @@ private:
                     wake_.handle);
             auto mdHandler =
                 winrt::make<WakeEventHandler<MediaChangedHandler, Wmc::IGlobalSystemMediaTransportControlsSession, Wmc::IMediaPropertiesChangedEventArgs>>(
-                    wake_.handle, &ts->mediaDirty);
+                    wake_.handle, ts->mediaDirty);
             auto tlHandler = winrt::make<
                 WakeEventHandler<TimelineChangedHandler, Wmc::IGlobalSystemMediaTransportControlsSession, Wmc::ITimelinePropertiesChangedEventArgs>>(
-                wake_.handle, &ts->timelineDirty);
+                wake_.handle, ts->timelineDirty);
             s->add_PlaybackInfoChanged(pbHandler.get(), &ts->playbackToken);
             s->add_MediaPropertiesChanged(mdHandler.get(), &ts->mediaToken);
             s->add_TimelinePropertiesChanged(tlHandler.get(), &ts->timelineToken);
@@ -456,14 +443,22 @@ private:
         return true;
     }
 
-    void ReadMediaProperties(TrackedSession& ts)
+    void ReadMediaProperties(TrackedSession& ts, double nowMs)
     {
         winrt::com_ptr<MediaPropsOp> op;
         winrt::com_ptr<Wmc::IGlobalSystemMediaTransportControlsSessionMediaProperties> props;
         if (FAILED(ts.session->TryGetMediaPropertiesAsync(op.put())) || !op || !AwaitAsync<MediaPropsHandler>(op.get(), stopEvent_.handle, kAsyncTimeoutMs) ||
-            stop_.load(std::memory_order_acquire) || FAILED(op->GetResults(props.put())) || !props)
+            stop_.load(std::memory_order_acquire) || FAILED(op->GetResults(props.put())) || !props) {
+            if (!stop_.load(std::memory_order_acquire) && ts.mediaFailCount < 3) {
+                ++ts.mediaFailCount;
+                ts.mediaRetryAfterMs = nowMs + 2000.0;
+            } else {
+                ts.mediaRetryAfterMs = 0.0;
+            }
             return;
-        ts.mediaDirty.store(false, std::memory_order_release);
+        }
+        ts.mediaFailCount = 0;
+        ts.mediaRetryAfterMs = 0.0;
 
         auto readStr = [&](HRESULT (STDMETHODCALLTYPE Wmc::IGlobalSystemMediaTransportControlsSessionMediaProperties::*fn)(HSTRING*)) {
             HSTRING hs = nullptr;
@@ -509,7 +504,7 @@ private:
         if (!wic_)
             CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wic_.put()));
         IconImage img;
-        if (DecodeWicSquare(wic_.get(), bytes, img)) {
+        if (DecodeWicSquareImage(wic_.get(), bytes, kArtworkSizePx, img)) {
             ts.artwork = std::make_shared<const IconImage>(std::move(img));
             ts.artworkHash = hash;
             ts.artworkBytes = bytes.size();
@@ -520,9 +515,15 @@ private:
 
     bool ReadSessionSnapshot(TrackedSession& ts, bool isSystemCurrent, MediaSnapshot& outSnap, MediaSessionSummary& outSummary)
     {
-        const bool timelineUpdated = ts.timelineDirty.exchange(false, std::memory_order_acq_rel);
-        if (ts.mediaDirty.load(std::memory_order_acquire))
-            ReadMediaProperties(ts);
+        const double nowMs = ClockMs();
+        const bool timelineUpdated = ts.timelineDirty->exchange(false, std::memory_order_acq_rel);
+        const bool dirty = ts.mediaDirty->exchange(false, std::memory_order_acq_rel);
+        if (dirty) {
+            ts.mediaFailCount = 0;
+            ts.mediaRetryAfterMs = 0.0;
+        }
+        if (dirty || (ts.mediaRetryAfterMs > 0.0 && nowMs >= ts.mediaRetryAfterMs))
+            ReadMediaProperties(ts, nowMs);
 
         outSnap.sessionId = ts.id;
         outSnap.appId = ts.appId;
@@ -558,7 +559,6 @@ private:
             }
         }
 
-        const double nowMs = ClockMs();
         const bool playing = outSnap.state == MediaPlaybackState::Playing;
         if (playing)
             ts.lastPlayingMs = nowMs;
@@ -754,7 +754,7 @@ private:
             const bool hasActivePlayingSession = lastPosted_.active && lastPosted_.state == MediaPlaybackState::Playing;
             const bool wantSample = hasActivePlayingSession && samplingActive_.load(std::memory_order_acquire);
             if (wantSample || lastPeakPlaying_) {
-                const float peak = wantSample ? meter_.Sample(lastPosted_.appId) : 0.0f;
+                const float peak = wantSample ? meter_.Sample(lastPosted_.appId) : (meter_.ResetSilence(), 0.0f);
                 lastPeakPlaying_ = wantSample;
                 if (onPeak_)
                     onPeak_(peak, wantSample);

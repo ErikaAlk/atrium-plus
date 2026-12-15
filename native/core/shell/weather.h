@@ -46,6 +46,25 @@ struct Weather {
     std::wstring error;             // why there is none (shown while !ok)
     double lat = 0, lon = 0;        // where it is for (kept: the place again when no service can say)
     bool placed = false;
+    int utcOffsetSeconds = 0;
+    bool hasUtcOffset = false;
+    bool cacheManual = false;
+    std::wstring cacheCountry;
+    std::wstring cacheRegion;
+    std::wstring cacheCity;
+    std::wstring cacheCoords;
+    std::wstring cacheLang;
+};
+
+struct WeatherLocationOverride {
+    bool manual = false;
+    std::wstring country;
+    std::wstring region;
+    std::wstring city;
+    double lat = 1000;
+    double lon = 1000;
+
+    bool operator==(const WeatherLocationOverride&) const = default;
 };
 
 // "晴", "多云", "小雨"…
@@ -54,7 +73,11 @@ std::wstring WeatherCachePath();
 
 // Pure parsing helpers exposed for unit tests.
 bool IsValidWeatherCoords(double lat, double lon);
+bool ParseWeatherCoords(const std::wstring& text, double& lat, double& lon);
 bool ParseWeatherLocationJson(const std::string& body, int serviceIndex, double& lat, double& lon, std::wstring& city);
+bool WeatherCacheMatches(const Weather& w, const WeatherLocationOverride& loc, bool english);
+bool ParseWeatherGeocodingJson(const std::string& body, double& lat, double& lon, std::wstring& resolvedCity, const std::wstring& preferredCountry = {},
+                               const std::wstring& preferredRegion = {});
 bool ParseWeatherForecastJson(const std::string& body, double lat, double lon, const std::wstring& city, bool english, Weather& out);
 std::wstring WeatherToJsonString(const Weather& w);
 bool WeatherFromJsonString(const std::wstring& text, Weather& out);
@@ -71,6 +94,7 @@ public:
     WeatherSource& operator=(const WeatherSource&) = delete;
 
     void SetActive(bool on); // fetch only while a weather widget shows
+    void SetLocation(const WeatherLocationOverride& location);
     void Refresh();          // the labels are language-specific: fetch again after a language change
     Weather Latest();
 

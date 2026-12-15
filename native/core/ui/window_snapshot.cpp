@@ -1,24 +1,19 @@
 #include "ui/window_snapshot.h"
 
 #include "log.h"
-#include "render/gpu.h"
-#include "settings.h"
+#include "shell/process_integrity.h"
+#include "render/window_capture.h"
 #include "win32_path.h"
 
 #include <dwmapi.h>
-#include <windows.graphics.capture.h>
-#include <windows.graphics.capture.interop.h>
-#include <windows.graphics.directx.direct3d11.interop.h>
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Graphics.Capture.h>
-#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <roapi.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <numbers>
-#include <memory>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 namespace atrium {
@@ -28,45 +23,16 @@ namespace {
 // Coverage of a rounded rectangle (0..w, 0..h, corners r) at the centre of pixel (x, y).
 float RoundedCoverage(int x, int y, int w, int h, float r)
 {
+    if (x < 0 || x >= w || y < 0 || y >= h)
+        return 0.f;
+    r = std::clamp(r, 0.f, 0.5f * float(std::min(w, h)));
     if (r <= 0.5f)
         return 1.f;
-    float px = float(x) + 0.5f, py = float(y) + 0.5f;
-    float cx = std::clamp(px, r, float(w) - r), cy = std::clamp(py, r, float(h) - r);
-    float d = std::hypot(px - cx, py - cy);
-    return std::clamp(r + 0.5f - d, 0.f, 1.f);
-}
-
-// Area average of `src` (sw x sh BGRA, stride sw) into tw x th.
-enum class SnapshotAlpha { Opaque, Premultiplied };
-
-std::vector<uint8_t> Shrink(const uint8_t* src, int sw, int sh, int stride, int tw, int th,
-                            SnapshotAlpha alpha = SnapshotAlpha::Opaque)
-{
-    std::vector<uint32_t> sum(size_t(tw) * th * 4, 0), count(size_t(tw) * th, 0);
-    std::vector<int> col(static_cast<size_t>(sw));
-    for (int x = 0; x < sw; ++x)
-        col[size_t(x)] = std::min(tw - 1, int(int64_t(x) * tw / sw));
-    for (int y = 0; y < sh; ++y) {
-        const int ty = std::min(th - 1, int(int64_t(y) * th / sh));
-        const uint8_t* row = src + size_t(y) * stride;
-        uint32_t* s = sum.data() + size_t(ty) * tw * 4;
-        uint32_t* n = count.data() + size_t(ty) * tw;
-        for (int x = 0; x < sw; ++x) {
-            const int tx = col[size_t(x)];
-            for (int c = 0; c < 4; ++c)
-                s[tx * 4 + c] += row[x * 4 + c];
-            ++n[tx];
-        }
-    }
-    std::vector<uint8_t> out(size_t(tw) * th * 4);
-    for (size_t i = 0; i < size_t(tw) * th; ++i) {
-        const uint32_t n = std::max<uint32_t>(1, count[i]);
-        for (int c = 0; c < 4; ++c)
-            out[i * 4 + c] = uint8_t(sum[i * 4 + c] / n);
-        if (alpha == SnapshotAlpha::Opaque)
-            out[i * 4 + 3] = 255;
-    }
-    return out;
+    const float px = float(x) + 0.5f, py = float(y) + 0.5f;
+    if ((px >= r && px <= float(w) - r) || (py >= r && py <= float(h) - r))
+        return 1.f;
+    const float cx = px < r ? r : float(w) - r, cy = py < r ? r : float(h) - r;
+    return std::clamp(r + 0.5f - std::hypot(px - cx, py - cy), 0.f, 1.f);
 }
 
 // All-zero buffers and near-uniform frames (not yet drawn) are blank; 32+ differing pixels indicate content.
@@ -91,51 +57,97 @@ bool Blank(const uint8_t* src, int w, int h, int stride)
 IconImage SoftShadow(int w, int h)
 {
     const int pad = kShadowPad / 2, sw = std::max(1, w / 2), sh = std::max(1, h / 2);
-    IconImage s;
-    s.width = sw + 2 * pad;
-    s.height = sh + 2 * pad;
-    s.bgra.assign(size_t(s.width) * s.height * 4, 0);
+    const int outW = sw + 2 * pad, outH = sh + 2 * pad;
+    std::vector<uint8_t> px(size_t(outW) * outH * 4, 0);
     const float sigma = float(pad) / 2.6f;
     auto edge = [&](float v, float len) {
         auto erfAt = [&](float t) { return 0.5f * (1 + std::erf(t / (sigma * std::numbers::sqrt2_v<float>))); };
         return erfAt(v) - erfAt(v - len);
     };
-    std::vector<float> fx(static_cast<size_t>(s.width)), fy(static_cast<size_t>(s.height));
-    for (int x = 0; x < s.width; ++x)
+    std::vector<float> fx(static_cast<size_t>(outW)), fy(static_cast<size_t>(outH));
+    for (int x = 0; x < outW; ++x)
         fx[size_t(x)] = edge(float(x) + 0.5f - float(pad), float(sw));
-    for (int y = 0; y < s.height; ++y)
+    for (int y = 0; y < outH; ++y)
         fy[size_t(y)] = edge(float(y) + 0.5f - float(pad), float(sh));
-    for (int y = 0; y < s.height; ++y)
-        for (int x = 0; x < s.width; ++x)
-            s.bgra[(size_t(y) * s.width + x) * 4 + 3] = uint8_t(std::lround(255 * std::clamp(fx[size_t(x)] * fy[size_t(y)], 0.f, 1.f)));
-    return s;
+    for (int y = 0; y < outH; ++y)
+        for (int x = 0; x < outW; ++x)
+            px[(size_t(y) * outW + x) * 4 + 3] = uint8_t(std::lround(255 * std::clamp(fx[size_t(x)] * fy[size_t(y)], 0.f, 1.f)));
+    return IconImage::FromBgra(outW, outH, std::move(px));
 }
 
-namespace {
-
-WindowPicture Finish(std::vector<uint8_t> pixels, int w, int h, float radius, bool shadow = true)
+WindowPicture BuildWindowPictureFromBgra(const uint8_t* src, int sw, int sh, int stride, int tw, int th, float radius, bool shadow)
 {
+    if (!src || sw <= 0 || sh <= 0 || tw <= 0 || th <= 0 || stride < sw * 4)
+        return {};
     WindowPicture p;
-    p.width = w;
-    p.height = h;
-    p.image.width = w + 2 * kPicturePad;
-    p.image.height = h + 2 * kPicturePad;
-    p.image.bgra.assign(size_t(p.image.width) * p.image.height * 4, 0);
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-            const float a = RoundedCoverage(x, y, w, h, radius);
-            const uint8_t* s = &pixels[(size_t(y) * w + x) * 4];
-            uint8_t* d = &p.image.bgra[(size_t(y + kPicturePad) * p.image.width + x + kPicturePad) * 4];
-            d[0] = uint8_t(std::lround(s[0] * a));
-            d[1] = uint8_t(std::lround(s[1] * a));
-            d[2] = uint8_t(std::lround(s[2] * a));
-            d[3] = uint8_t(std::lround(s[3] * a));
+    p.width = tw;
+    p.height = th;
+    const int outW = tw + 2 * kPicturePad, outH = th + 2 * kPicturePad;
+    std::vector<uint8_t> bgra(size_t(outW) * outH * 4, 0);
+    auto writePixel = [&](int x, int y, uint8_t b, uint8_t g, uint8_t r) {
+        uint8_t* d = &bgra[(size_t(y + kPicturePad) * outW + x + kPicturePad) * 4];
+        const float a = radius <= 0.5f ? 1.f : RoundedCoverage(x, y, tw, th, radius);
+        if (a >= 1.f) {
+            d[0] = b;
+            d[1] = g;
+            d[2] = r;
+            d[3] = 255;
+            return;
         }
+        d[0] = uint8_t(std::lround(b * a));
+        d[1] = uint8_t(std::lround(g * a));
+        d[2] = uint8_t(std::lround(r * a));
+        d[3] = uint8_t(std::lround(255 * a));
+    };
+    if (sw == tw && sh == th) {
+        for (int y = 0; y < th; ++y) {
+            const uint8_t* row = src + size_t(y) * stride;
+            for (int x = 0; x < tw; ++x) {
+                const uint8_t* s = row + size_t(x) * 4;
+                writePixel(x, y, s[0], s[1], s[2]);
+            }
+        }
+    } else {
+        std::vector<int> col(static_cast<size_t>(sw));
+        for (int x = 0; x < sw; ++x)
+            col[size_t(x)] = std::min(tw - 1, int(int64_t(x) * tw / sw));
+        std::vector<uint64_t> rowSum(size_t(tw) * 3, 0);
+        std::vector<uint32_t> rowCount(size_t(tw), 0);
+        auto flushRow = [&](int ty) {
+            for (int tx = 0; tx < tw; ++tx) {
+                const uint32_t n = std::max<uint32_t>(1, rowCount[size_t(tx)]);
+                const size_t idx = size_t(tx) * 3;
+                writePixel(tx, ty, uint8_t(rowSum[idx] / n), uint8_t(rowSum[idx + 1] / n), uint8_t(rowSum[idx + 2] / n));
+            }
+            std::ranges::fill(rowSum, 0);
+            std::ranges::fill(rowCount, 0);
+        };
+        int curTy = 0;
+        for (int y = 0; y < sh; ++y) {
+            const int ty = std::min(th - 1, int(int64_t(y) * th / sh));
+            while (curTy < ty)
+                flushRow(curTy++);
+            const uint8_t* row = src + size_t(y) * stride;
+            for (int x = 0; x < sw; ++x) {
+                const size_t tx = size_t(col[size_t(x)]);
+                const uint8_t* s = row + size_t(x) * 4;
+                rowSum[tx * 3] += s[0];
+                rowSum[tx * 3 + 1] += s[1];
+                rowSum[tx * 3 + 2] += s[2];
+                ++rowCount[tx];
+            }
+        }
+        while (curTy < th)
+            flushRow(curTy++);
+    }
+    p.image = IconImage::FromBgra(outW, outH, std::move(bgra));
     if (shadow)
-        p.shadow = SoftShadow(w, h);
+        p.shadow = SoftShadow(tw, th);
     p.ok = true;
     return p;
 }
+
+namespace {
 
 // The window's own corners, px: rounded on Windows 11 (unless maximized, or the app asks otherwise),
 // square before.
@@ -160,77 +172,6 @@ float CornerRadius(HWND window)
 
 bool CanPrintWindow(HWND window) { return IsWindow(window) && !IsIconic(window) && IsWindowVisible(window) && !IsHungAppWindow(window); }
 
-// 从合成器读取单个窗口，避免要求应用重新绘制窗口内容。
-WindowPicture CaptureComposed(HWND window, int largeMax, Gpu& gpu)
-{
-    namespace capture = winrt::Windows::Graphics::Capture;
-    namespace dx = winrt::Windows::Graphics::DirectX;
-    if (!IsWindowVisible(window) || IsIconic(window))
-        return {};
-    if (!gpu.device)
-        gpu = Gpu::ForMonitor(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST));
-    auto interop = winrt::get_activation_factory<capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
-    capture::GraphicsCaptureItem item{nullptr};
-    if (FAILED(interop->CreateForWindow(window, winrt::guid_of<capture::GraphicsCaptureItem>(), winrt::put_abi(item))))
-        return {};
-    const auto size = item.Size();
-    if (size.Width <= 0 || size.Height <= 0)
-        return {};
-    winrt::com_ptr<IInspectable> inspectable;
-    winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(gpu.device.as<IDXGIDevice>().get(), inspectable.put()));
-    auto pool = capture::Direct3D11CaptureFramePool::CreateFreeThreaded(inspectable.as<dx::Direct3D11::IDirect3DDevice>(),
-                                                                        dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size);
-    auto ready = std::make_shared<winrt::handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-    auto subscription = pool.FrameArrived(winrt::auto_revoke, [ready](auto&&, auto&&) { SetEvent(ready->get()); });
-    auto session = pool.CreateCaptureSession(item);
-    auto cursor = session.try_as<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession2>();
-    auto border = session.try_as<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession3>();
-    auto start = session.as<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession>();
-    if (!cursor || !border || FAILED(cursor->put_IsCursorCaptureEnabled(false)) || FAILED(border->put_IsBorderRequired(false)) ||
-        FAILED(start->StartCapture()))
-        return {};
-    const bool arrived = WaitForSingleObject(ready->get(), 300) == WAIT_OBJECT_0;
-    capture::Direct3D11CaptureFrame frame{nullptr};
-    auto frames = pool.as<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool>();
-    if (arrived)
-        frames->TryGetNextFrame(reinterpret_cast<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame**>(winrt::put_abi(frame)));
-    session.Close();
-    if (!frame || frame.ContentSize().Width != size.Width || frame.ContentSize().Height != size.Height)
-        return {};
-    auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-    winrt::com_ptr<ID3D11Texture2D> texture, staging;
-    winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(texture.put())));
-    D3D11_TEXTURE2D_DESC desc{};
-    texture->GetDesc(&desc);
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.BindFlags = desc.MiscFlags = 0;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    winrt::check_hresult(gpu.device->CreateTexture2D(&desc, nullptr, staging.put()));
-    gpu.context->CopyResource(staging.get(), texture.get());
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    winrt::check_hresult(gpu.context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped));
-    const float scale = std::min(1.f, float(largeMax) / float(std::max(size.Width, size.Height)));
-    const int w = std::max(1, int(std::lround(size.Width * scale))), h = std::max(1, int(std::lround(size.Height * scale)));
-    auto pixels = Shrink(static_cast<const uint8_t*>(mapped.pData), size.Width, size.Height, int(mapped.RowPitch), w, h,
-                         SnapshotAlpha::Premultiplied);
-    gpu.context->Unmap(staging.get(), 0);
-    wchar_t windowClass[64]{};
-    GetClassNameW(window, windowClass, int(std::size(windowClass)));
-    if (wcscmp(windowClass, L"AtriumFinderWindow") == 0) {
-        // 访达的玻璃透明度属于静止窗口。动画使用实色图像，外轮廓沿用访达的圆角。
-        for (size_t i = 0; i < pixels.size(); i += 4) {
-            const unsigned alpha = pixels[i + 3];
-            if (!alpha) continue;
-            for (int c = 0; c < 3; ++c)
-                pixels[i + c] = uint8_t(std::min(255u, (pixels[i + c] * 255u + alpha / 2) / alpha));
-            pixels[i + 3] = 255;
-        }
-        const float radius = IsZoomed(window) ? 0.f : float(LoadSettings().cornerRadius) * GetDpiForWindow(window) / 96.f;
-        return Finish(std::move(pixels), w, h, std::min(radius * scale, std::min(w, h) * .5f), false);
-    }
-    return Finish(std::move(pixels), w, h, CornerRadius(window) * scale, false);
-}
-
 void LogCaptureFailure(std::unordered_set<HWND>& logged, HWND window, const wchar_t* reason, int w, int h, DWORD err = 0)
 {
     if (!logged.insert(window).second)
@@ -243,21 +184,33 @@ void LogCaptureFailure(std::unordered_set<HWND>& logged, HWND window, const wcha
     Log(L"snapshot: %s for %p err=%lu exe=%s class=%s size=%dx%d", reason, window, err, exe.empty() ? L"?" : exe.c_str(), cls[0] ? cls : L"?", w, h);
 }
 
-WindowPicture Capture(HWND window, int maxWidth, int maxHeight, float radius, int largeMax, WindowPicture* large, std::unordered_set<HWND>& logged)
+WindowPicture BuildPictures(HWND window, const uint8_t* src, int pw, int ph, int stride, int maxWidth, int maxHeight, float radius, int largeMax,
+                            WindowPicture* large)
 {
-    if (!CanPrintWindow(window)) {
-        RECT win{};
-        GetWindowRect(window, &win);
-        LogCaptureFailure(logged, window, L"CanPrintWindow false", win.right - win.left, win.bottom - win.top);
+    const float f = std::min({1.f, float(maxWidth) / float(pw), float(maxHeight) / float(ph)});
+    const int tw = std::max(1, int(std::lround(pw * f))), th = std::max(1, int(std::lround(ph * f)));
+    WindowPicture result = BuildWindowPictureFromBgra(src, pw, ph, stride, tw, th, radius);
+    if (largeMax > 0 && large) {
+        // Near the window's own size, with its own corners: where it flies to its place.
+        const float g = std::min(1.f, float(largeMax) / float(std::max(pw, ph)));
+        const int lw = std::max(1, int(std::lround(pw * g))), lh = std::max(1, int(std::lround(ph * g)));
+        const float cr = CornerRadius(window) * g;
+        *large = BuildWindowPictureFromBgra(src, pw, ph, stride, lw, lh, cr, false);
+        large->corner = cr;
+    }
+    return result;
+}
+
+WindowPicture TryPrintWindow(HWND window, const RECT& win, const RECT& frame, int maxWidth, int maxHeight, float radius, int largeMax, WindowPicture* large,
+                             HANDLE stopEvent, bool& printed, DWORD& pwErr)
+{
+    if ((stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) || !CanPrintWindow(window))
+        return {};
+    DWORD_PTR ping = 0;
+    if (!SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 150, &ping)) {
+        pwErr = GetLastError();
         return {};
     }
-    RECT win{}, frame{};
-    if (!GetWindowRect(window, &win) || win.right <= win.left || win.bottom <= win.top)
-        return {};
-    if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))) || frame.right <= frame.left || frame.bottom <= frame.top)
-        frame = win;
-    if (int64_t(win.right) - win.left > 16384 || int64_t(win.bottom) - win.top > 16384)
-        return {};
     const int ww = win.right - win.left, wh = win.bottom - win.top;
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
@@ -279,13 +232,11 @@ WindowPicture Capture(HWND window, int maxWidth, int maxHeight, float radius, in
     }
     HGDIOBJ old = SelectObject(dc, dib);
     // PW_RENDERFULLCONTENT: what DWM shows, also of windows drawn with the GPU.
-    bool printed = false;
-    if (!CanPrintWindow(window))
-        LogCaptureFailure(logged, window, L"CanPrintWindow false", ww, wh);
-    else if (!PrintWindow(window, dc, 2))
-        LogCaptureFailure(logged, window, L"PrintWindow FALSE", ww, wh, GetLastError());
-    else
-        printed = true;
+    if (CanPrintWindow(window)) {
+        printed = PrintWindow(window, dc, 2) != FALSE;
+        if (!printed)
+            pwErr = GetLastError();
+    }
     GdiFlush();
     WindowPicture result;
     if (printed) {
@@ -295,21 +246,9 @@ WindowPicture Capture(HWND window, int maxWidth, int maxHeight, float radius, in
         const int pw = part.right - part.left, ph = part.bottom - part.top;
         const uint8_t* src = static_cast<const uint8_t*>(bits) + (size_t(part.top) * ww + part.left) * 4;
         // Nothing came (some windows cannot be printed), or one plain colour (a window that has not
-        // drawn itself yet): no picture.
-        if (pw > 0 && ph > 0 && Blank(src, pw, ph, ww * 4)) {
-            LogCaptureFailure(logged, window, L"Blank", pw, ph);
-        } else if (pw > 0 && ph > 0) {
-            const float f = std::min({1.f, float(maxWidth) / float(pw), float(maxHeight) / float(ph)});
-            const int tw = std::max(1, int(std::lround(pw * f))), th = std::max(1, int(std::lround(ph * f)));
-            result = Finish(Shrink(src, pw, ph, ww * 4, tw, th), tw, th, radius);
-            if (largeMax > 0 && large) {
-                // Near the window's own size, with its own corners: where it flies to its place.
-                const float g = std::min(1.f, float(largeMax) / float(std::max(pw, ph)));
-                const int lw = std::max(1, int(std::lround(pw * g))), lh = std::max(1, int(std::lround(ph * g)));
-                *large = Finish(Shrink(src, pw, ph, ww * 4, lw, lh), lw, lh, CornerRadius(window) * g, false);
-                large->corner = CornerRadius(window) * g;
-            }
-        }
+        // drawn itself yet): fall back to Windows.Graphics.Capture.
+        if (pw > 0 && ph > 0 && !Blank(src, pw, ph, ww * 4))
+            result = BuildPictures(window, src, pw, ph, ww * 4, maxWidth, maxHeight, radius, largeMax, large);
     }
     SelectObject(dc, old);
     DeleteObject(dib);
@@ -317,32 +256,12 @@ WindowPicture Capture(HWND window, int maxWidth, int maxHeight, float radius, in
     return result;
 }
 
-} // namespace
-
-WindowPicture Smaller(const WindowPicture& picture, int largeMax)
-{
-    if (!picture.ok || std::max(picture.width, picture.height) <= largeMax)
-        return picture;
-    const float g = float(largeMax) / float(std::max(picture.width, picture.height));
-    const int w = std::max(1, int(std::lround(picture.width * g))), h = std::max(1, int(std::lround(picture.height * g)));
-    const int stride = picture.image.width * 4;
-    const uint8_t* src = picture.image.bgra.data() + size_t(kPicturePad) * stride + size_t(kPicturePad) * 4;
-    WindowPicture out = Finish(Shrink(src, picture.width, picture.height, stride, w, h), w, h, picture.corner * g, false);
-    out.corner = picture.corner * g;
-    return out;
-}
-
-bool CopyVisibleFinderColors(HWND window, RECT frame, WindowPicture& picture)
+bool FinderFullyVisible(HWND window, const RECT& frame)
 {
     wchar_t name[64]{};
     GetClassNameW(window, name, int(std::size(name)));
-    if (wcscmp(name, L"AtriumFinderWindow") || GetForegroundWindow() != window)
-        return false;
     DWORD affinity{};
-    if (!GetWindowDisplayAffinity(window, &affinity) || affinity != WDA_NONE)
-        return false;
-    const int width = frame.right - frame.left, height = frame.bottom - frame.top;
-    if (width <= 0 || height <= 0 || !picture.ok)
+    if (wcscmp(name, L"AtriumFinderWindow") || GetForegroundWindow() != window || !GetWindowDisplayAffinity(window, &affinity) || affinity != WDA_NONE)
         return false;
     MONITORINFO monitor{sizeof(monitor)};
     RECT overlap{};
@@ -364,34 +283,203 @@ bool CopyVisibleFinderColors(HWND window, RECT frame, WindowPicture& picture)
             continue;
         return false;
     }
+    return true;
+}
+
+// 用桌面已合成的颜色保留访达的透明玻璃背景，窗口移动或受到遮挡时舍弃该帧。
+void CopyVisibleFinderColors(HWND window, const RECT& frame, CapturedWindowFrame& captured)
+{
+    if (!FinderFullyVisible(window, frame))
+        return;
     HDC screen = GetDC(nullptr);
+    if (!screen)
+        return;
     HDC copy = CreateCompatibleDC(screen);
     BITMAPINFO info{};
-    info.bmiHeader = {sizeof(BITMAPINFOHEADER), picture.width, -picture.height, 1, 32, BI_RGB};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), captured.width, -captured.height, 1, 32, BI_RGB};
     void* bits = nullptr;
-    HBITMAP bitmap = CreateDIBSection(copy, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-    HGDIOBJ original = bitmap && copy ? SelectObject(copy, bitmap) : nullptr;
-    bool copied = false;
-    if (original) {
+    HBITMAP bitmap = copy ? CreateDIBSection(copy, &info, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    HGDIOBJ original = bitmap ? SelectObject(copy, bitmap) : nullptr;
+    if (original && original != HGDI_ERROR) {
         SetStretchBltMode(copy, HALFTONE);
         SetBrushOrgEx(copy, 0, 0, nullptr);
-        copied = StretchBlt(copy, 0, 0, picture.width, picture.height, screen, frame.left, frame.top,
-                            width, height, SRCCOPY | CAPTUREBLT) && GdiFlush();
-        if (copied) {
-            auto* rgb = static_cast<const uint8_t*>(bits);
-            for (int y = 0; y < picture.height; ++y) {
-                uint8_t* dest = picture.image.bgra.data() + 4 * (size_t(y + kPicturePad) * picture.image.width + kPicturePad);
-                for (int x = 0; x < picture.width; ++x, rgb += 4, dest += 4)
-                    for (int c = 0; c < 3; ++c)
-                        dest[c] = uint8_t((rgb[c] * dest[3] + 127) / 255);
-            }
-        }
+        RECT current{};
+        if (StretchBlt(copy, 0, 0, captured.width, captured.height, screen, frame.left, frame.top, frame.right - frame.left, frame.bottom - frame.top, SRCCOPY) &&
+            GdiFlush() && SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &current, sizeof(current))) &&
+            EqualRect(&frame, &current) && FinderFullyVisible(window, frame))
+            std::copy_n(static_cast<const uint8_t*>(bits), size_t(captured.width) * captured.height * 4, captured.bgra.begin());
         SelectObject(copy, original);
     }
-    if (bitmap) DeleteObject(bitmap);
-    if (copy) DeleteDC(copy);
+    if (bitmap)
+        DeleteObject(bitmap);
+    if (copy)
+        DeleteDC(copy);
     ReleaseDC(nullptr, screen);
-    return copied;
+}
+
+WindowPicture Capture(HWND window, int maxWidth, int maxHeight, float radius, int largeMax, WindowPicture* large, std::unordered_set<HWND>& logged,
+                      WindowFrameCapturer& capturer, HANDLE stopEvent, WindowSnapshots::Source source)
+{
+    if (WindowHasHigherIntegrity(window)) {
+        RECT win{};
+        GetWindowRect(window, &win);
+        LogCaptureFailure(logged, window, L"skipped (higher integrity / UIPI)", win.right - win.left, win.bottom - win.top, ERROR_ACCESS_DENIED);
+        return {};
+    }
+    if (!CanPrintWindow(window)) {
+        RECT win{};
+        GetWindowRect(window, &win);
+        LogCaptureFailure(logged, window, L"CanPrintWindow false", win.right - win.left, win.bottom - win.top);
+        return {};
+    }
+    RECT win{}, frame{};
+    if (!GetWindowRect(window, &win) || win.right <= win.left || win.bottom <= win.top)
+        return {};
+    if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))) || frame.right <= frame.left || frame.bottom <= frame.top)
+        frame = win;
+    if (int64_t(win.right) - win.left > 16384 || int64_t(win.bottom) - win.top > 16384)
+        return {};
+    const int ww = win.right - win.left, wh = win.bottom - win.top;
+    bool printed = false;
+    DWORD pwErr = 0;
+    if (source == WindowSnapshots::Source::Print) {
+        WindowPicture result = TryPrintWindow(window, win, frame, maxWidth, maxHeight, radius, largeMax, large, stopEvent, printed, pwErr);
+        if (result.ok)
+            return result;
+    }
+    if (!CanPrintWindow(window)) {
+        LogCaptureFailure(logged, window, L"CanPrintWindow false", ww, wh);
+        return {};
+    }
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0)
+        return {};
+    CapturedWindowFrame wgcFrame;
+    HRESULT wgcHr = S_OK;
+    if (capturer.Capture(window, stopEvent, 180, wgcFrame, &wgcHr) && wgcFrame.width > 0 && wgcFrame.height > 0 &&
+        !Blank(wgcFrame.bgra.data(), wgcFrame.width, wgcFrame.height, wgcFrame.width * 4)) {
+        if (source == WindowSnapshots::Source::Compositor)
+            CopyVisibleFinderColors(window, frame, wgcFrame);
+        return BuildPictures(window, wgcFrame.bgra.data(), wgcFrame.width, wgcFrame.height, wgcFrame.width * 4, maxWidth, maxHeight, radius, largeMax, large);
+    }
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0)
+        return {};
+    const wchar_t* reason = !printed ? L"PrintWindow+WGC failed" : (wgcFrame.width > 0 ? L"Blank (PrintWindow+WGC)" : L"Blank+WGC failed");
+    LogCaptureFailure(logged, window, source == WindowSnapshots::Source::Compositor ? L"WGC failed" : reason, ww, wh,
+                      FAILED(wgcHr) ? static_cast<DWORD>(wgcHr) : pwErr);
+    return {};
+}
+
+} // namespace
+
+bool QueryWindowSnapshotKey(HWND window, uint64_t generation, WindowSnapshotKey& out)
+{
+    out = {};
+    if (!window || !IsWindow(window))
+        return false;
+    DWORD pid = 0;
+    if (GetWindowThreadProcessId(window, &pid) == 0 || pid == 0)
+        return false;
+    out = WindowSnapshotKey{window, pid, generation};
+    return true;
+}
+
+WindowPictureCache::WindowPictureCache(size_t maxBytes) : maxBytes_(maxBytes) {}
+
+bool WindowPictureCache::Put(const WindowSnapshotKey& key, const RECT& frame, std::shared_ptr<const WindowPicture> picture)
+{
+    if (!key.window || !picture || !picture->ok)
+        return false;
+    const size_t bytes = picture->image.ByteSize() + picture->shadow.ByteSize();
+    if (maxBytes_ == 0 || bytes > maxBytes_)
+        return false;
+    Erase(key.window);
+    Entry entry;
+    entry.key = key;
+    entry.frame = frame;
+    entry.picture = std::move(picture);
+    entry.byteSize = bytes;
+    entry.lastUsedSeq = ++nextSeq_;
+    totalBytes_ += bytes;
+    entries_.emplace(key.window, std::move(entry));
+    EvictToBudget();
+    return true;
+}
+
+const WindowPictureCache::Entry* WindowPictureCache::Find(HWND window, DWORD pid, uint64_t minGeneration)
+{
+    const auto it = entries_.find(window);
+    if (it == entries_.end())
+        return nullptr;
+    if (it->second.key.pid != pid) {
+        totalBytes_ -= it->second.byteSize;
+        entries_.erase(it);
+        return nullptr;
+    }
+    if (it->second.key.generation < minGeneration)
+        return nullptr;
+    it->second.lastUsedSeq = ++nextSeq_;
+    return &it->second;
+}
+
+bool WindowPictureCache::Touch(HWND window, DWORD pid)
+{
+    const auto it = entries_.find(window);
+    if (it == entries_.end())
+        return false;
+    if (it->second.key.pid != pid) {
+        totalBytes_ -= it->second.byteSize;
+        entries_.erase(it);
+        return false;
+    }
+    it->second.lastUsedSeq = ++nextSeq_;
+    return true;
+}
+
+bool WindowPictureCache::Erase(HWND window)
+{
+    const auto it = entries_.find(window);
+    if (it == entries_.end())
+        return false;
+    totalBytes_ -= it->second.byteSize;
+    entries_.erase(it);
+    return true;
+}
+
+void WindowPictureCache::Clear()
+{
+    entries_.clear();
+    totalBytes_ = 0;
+}
+
+void WindowPictureCache::SetMaxBytes(size_t maxBytes)
+{
+    maxBytes_ = maxBytes;
+    EvictToBudget();
+}
+
+void WindowPictureCache::EvictToBudget()
+{
+    while (totalBytes_ > maxBytes_ && !entries_.empty()) {
+        auto lru = entries_.begin();
+        for (auto it = std::next(entries_.begin()); it != entries_.end(); ++it)
+            if (it->second.lastUsedSeq < lru->second.lastUsedSeq)
+                lru = it;
+        totalBytes_ -= lru->second.byteSize;
+        entries_.erase(lru);
+    }
+}
+
+WindowPicture Smaller(const WindowPicture& picture, int largeMax)
+{
+    if (!picture.ok || std::max(picture.width, picture.height) <= largeMax)
+        return picture;
+    const float g = float(largeMax) / float(std::max(picture.width, picture.height));
+    const int w = std::max(1, int(std::lround(picture.width * g))), h = std::max(1, int(std::lround(picture.height * g)));
+    const int stride = picture.image.width * 4;
+    const uint8_t* src = picture.image.Data() + size_t(kPicturePad) * stride + size_t(kPicturePad) * 4;
+    WindowPicture out = BuildWindowPictureFromBgra(src, picture.width, picture.height, stride, w, h, picture.corner * g, false);
+    out.corner = picture.corner * g;
+    return out;
 }
 
 WindowPicture PlaceholderPicture(const IconImage& icon, int width, int height, bool dark)
@@ -404,78 +492,162 @@ WindowPicture PlaceholderPicture(const IconImage& icon, int width, int height, b
     }
     if (!icon.Empty()) {
         // The icon (premultiplied) over the panel, in the middle.
+        const uint8_t* iconData = icon.Data();
         const int ox = (width - icon.width) / 2, oy = (height - icon.height) / 2;
         for (int y = 0; y < icon.height; ++y)
             for (int x = 0; x < icon.width; ++x) {
                 const int dx = ox + x, dy = oy + y;
                 if (dx < 0 || dy < 0 || dx >= width || dy >= height)
                     continue;
-                const uint8_t* s = &icon.bgra[(size_t(y) * icon.width + x) * 4];
+                const uint8_t* s = &iconData[(size_t(y) * icon.width + x) * 4];
                 uint8_t* d = &px[(size_t(dy) * width + dx) * 4];
                 const int inv = 255 - s[3];
                 for (int c = 0; c < 3; ++c)
                     d[c] = uint8_t(std::min(255, s[c] + d[c] * inv / 255));
             }
     }
-    return Finish(std::move(px), width, height, float(std::max(6, width / 24)));
+    return BuildWindowPictureFromBgra(px.data(), width, height, width * 4, width, height, float(std::max(6, width / 24)));
 }
 
-WindowSnapshots::WindowSnapshots(HWND notify, UINT message, Source source) : notify_(notify), message_(message), source_(source), worker_([this] { Worker(); }) {}
+WindowSnapshots::WindowSnapshots(HWND notify, UINT message, Source source)
+    : notify_(notify),
+      message_(message),
+      source_(source),
+      stopEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+      doneEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+      worker_([this] { Worker(); })
+{
+}
 
 WindowSnapshots::~WindowSnapshots()
 {
-    std::unique_lock lk(lock_);
-    stop_ = true;
-    lk.unlock();
-    cv_.notify_all();
+    SignalStop();
     if (worker_.joinable())
         worker_.join();
+    if (stopEvent_)
+        CloseHandle(stopEvent_);
+    if (doneEvent_)
+        CloseHandle(doneEvent_);
 }
 
-void WindowSnapshots::Request(HWND window, int maxWidth, int maxHeight, float radius, int largeMax)
+void WindowSnapshots::SignalStop()
+{
+    {
+        std::lock_guard lk(lock_);
+        stop_ = true;
+        queue_.clear();
+        shrinkQueue_.clear();
+        inFlightWindow_ = nullptr;
+    }
+    if (stopEvent_)
+        SetEvent(stopEvent_);
+    cv_.notify_all();
+}
+
+bool WindowSnapshots::WaitStop(DWORD timeoutMs) const { return !doneEvent_ || WaitForSingleObject(doneEvent_, timeoutMs) == WAIT_OBJECT_0; }
+
+void WindowSnapshots::Request(HWND window, int maxWidth, int maxHeight, float radius, int largeMax, bool urgent, uint64_t requestId)
 {
     // PrintWindow waits for the window's thread: a hung one would hold the worker and its bitmap for good.
     if (!window || IsIconic(window) || IsHungAppWindow(window))
         return;
+    WindowSnapshotKey snapKey{};
+    QueryWindowSnapshotKey(window, 0, snapKey);
     std::unique_lock lk(lock_);
-    if (stop_ || !notify_ || pending_.contains(window) || queue_.size() >= 32)
+    if (stop_ || !notify_)
         return;
-    pending_.insert(window);
-    queue_.push_back(Job{window, maxWidth, maxHeight, largeMax, radius});
+    const auto queued = std::ranges::find_if(queue_, [window](const Job& j) { return j.window == window; });
+    if (queued != queue_.end()) {
+        if (!urgent)
+            return;
+        queue_.erase(queued);
+    } else if (!urgent && (window == inFlightWindow_ || queue_.size() >= 32)) {
+        return;
+    }
+    if (urgent && queue_.size() >= 32)
+        queue_.pop_back();
+    const Job job{window, maxWidth, maxHeight, largeMax, radius, snapKey, requestId};
+    if (urgent)
+        queue_.push_front(job);
+    else
+        queue_.push_back(job);
+    lk.unlock();
+    cv_.notify_one();
+}
+
+void WindowSnapshots::RequestShrink(HWND window, unsigned gen, std::shared_ptr<const WindowPicture> large, int largeMax)
+{
+    if (!window || gen == 0 || !large || !large->ok || largeMax <= 0)
+        return;
+    std::unique_lock lk(lock_);
+    if (stop_ || !notify_)
+        return;
+    ShrinkJob job{window, gen, std::move(large), largeMax};
+    auto it = std::ranges::find_if(shrinkQueue_, [window](const ShrinkJob& j) { return j.window == window; });
+    if (it != shrinkQueue_.end())
+        *it = std::move(job);
+    else
+        shrinkQueue_.push_back(std::move(job));
     lk.unlock();
     cv_.notify_one();
 }
 
 void WindowSnapshots::Worker()
 {
+    struct DoneSignal {
+        HANDLE event = nullptr;
+        explicit DoneSignal(HANDLE e) : event(e) {}
+        DoneSignal(const DoneSignal&) = delete;
+        DoneSignal& operator=(const DoneSignal&) = delete;
+        ~DoneSignal()
+        {
+            if (event)
+                SetEvent(event);
+        }
+    } doneSignal(doneEvent_);
     // Physical px of every monitor, as the window's own picture is.
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    winrt::init_apartment(winrt::apartment_type::multi_threaded);
-    Gpu gpu;
+    const HRESULT roHr = RoInitialize(RO_INIT_MULTITHREADED);
     std::unordered_set<HWND> loggedFailures;
+    WindowFrameCapturer capturer;
     for (;;) {
         Job job{};
+        ShrinkJob sjob{};
+        bool isCapture = false;
         {
             std::unique_lock lk(lock_);
-            cv_.wait(lk, [this] { return stop_ || !queue_.empty(); });
+            cv_.wait(lk, [this] { return stop_ || !queue_.empty() || !shrinkQueue_.empty(); });
             if (stop_)
-                return;
-            job = queue_.front();
-            queue_.pop_front();
+                break;
+            if (!queue_.empty()) {
+                isCapture = true;
+                job = queue_.front();
+                queue_.pop_front();
+                inFlightWindow_ = job.window;
+            } else {
+                sjob = std::move(shrinkQueue_.front());
+                shrinkQueue_.pop_front();
+            }
         }
-        WindowPicture large, p;
-        if (source_ == Source::Compositor) {
-            large = CaptureComposed(job.window, job.largeMax, gpu);
+        if (isCapture) {
+            WindowPicture large, p = Capture(job.window, job.maxWidth, job.maxHeight, job.radius, job.largeMax, &large, loggedFailures, capturer, stopEvent_, source_);
+            std::lock_guard g(lock_);
+            inFlightWindow_ = nullptr;
+            if (stop_ || !notify_)
+                break;
+            done_.push_back(Result{job.window, std::move(p), std::move(large), 0, job.key, job.requestId});
+            PostMessageW(notify_, message_, 0, 0);
         } else {
-            p = Capture(job.window, job.maxWidth, job.maxHeight, job.radius, job.largeMax, &large, loggedFailures);
+            WindowPicture shrunk = Smaller(*sjob.large, sjob.largeMax);
+            std::lock_guard g(lock_);
+            if (stop_ || !notify_)
+                break;
+            done_.push_back(Result{sjob.window, {}, std::move(shrunk), sjob.gen});
+            PostMessageW(notify_, message_, 0, 0);
         }
-        std::lock_guard g(lock_);
-        pending_.erase(job.window);
-        if (stop_ || !notify_)
-            return;
-        done_.push_back(Result{job.window, std::move(p), std::move(large)});
-        PostMessageW(notify_, message_, 0, 0);
     }
+    if (SUCCEEDED(roHr))
+        RoUninitialize();
 }
 
 std::vector<WindowSnapshots::Result> WindowSnapshots::Take()

@@ -9,6 +9,8 @@ namespace Atrium.Settings;
 public sealed partial class SliderTile : UserControl
 {
     private string _unit = "";
+    internal string SearchTitle => TitleText.Text;
+    internal Slider SearchTarget => Track;
     private string? _maxLabel;
     private double _min, _max;
 
@@ -28,6 +30,15 @@ public sealed partial class SliderTile : UserControl
         TitleText.Text = title;
         Track.Minimum = min; Track.Maximum = max; Track.StepFrequency = step;
         AutomationProperties.SetName(Track, title);
+    }
+
+    public void SetRange(double min, double max)
+    {
+        _min = min;
+        _max = Math.Max(min, max);
+        Track.Minimum = _min;
+        Track.Maximum = _max;
+        Refresh(Track.Value);
     }
 
     // In the inspector: a plain row, no card (lit while in use all the same).

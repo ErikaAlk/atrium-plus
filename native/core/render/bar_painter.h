@@ -14,7 +14,10 @@
 #include "bar_extras_painter.h"
 #include "glass_panel.h"
 #include "hover_wave.h"
+#include "icon.h"
 #include "ime_glyph.h"
+#include "round_stroke.h"
+#include "wifi_glyph.h"
 
 #include <d2d1_3.h>
 #include <dwrite_3.h>
@@ -22,6 +25,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -40,7 +44,7 @@ struct SceneItem {
     bool running = false;
     bool active = false;
     bool attention = false;
-    std::wstring glyph;        // Segoe Fluent Icons glyph instead of an image (bar entries)
+    std::optional<Icon> symbol; // an Atrium icon instead of an image (bar entries)
     int badge = 0;             // > 0: count badge on the icon (unread notifications)
     double bounceMs = 0;       // ClockMs() when a launch bounce started; 0 = none
 };
@@ -56,6 +60,7 @@ struct BarScene {
     std::vector<SceneItem> extras; // Atrium logo (#start), overflow (#more), tray (#tray), status (#status), notifications (#notify)
     SystemStatus status;           // drawn by the #status entry
     bool statusIcons = false;      // as the Windows taskbar's three icons rather than the ring (statusStyle)
+    float statusPitch = 0;         // those icons' distance: the apps' plate and gap (px)
     // The input method entry (#ime): the foreground window's input (中/あ/가, a/A), fading in over
     // the glyph before it since imeMs (ClockMs).
     std::wstring imeGlyph, imePrevGlyph;
@@ -121,7 +126,9 @@ public:
     static constexpr double kSlideOutMs = 300, kSlideInMs = 420;
 
     // Advances animations to `nowMs` (ClockMs); reports which channels are still moving.
-    BarAnimation Animate(const BarScene& scene, double nowMs);
+    BarAnimation Animate(const BarScene& scene, double nowMs, uint64_t sceneGen = 0);
+    // Select one foreground for the clock and all system entries. Apps keep their own ink.
+    bool StatusInk(const BarScene& scene, const Readback& backdrop, const Settings& settings, bool previous);
     // Each running dot follows only the backdrop at its displayed position.
     bool UpdateDotInk(const BarScene& scene, const Readback& backdrop, const Settings& settings, double nowMs);
     const BarFrame& Frame() const { return frame_; }
@@ -140,7 +147,7 @@ private:
     void StepWave(const BarScene& scene, double dt, BarAnimation& anim);
     bool StepSingleItemMotion(const BarScene& scene, const std::wstring& key, const SceneItem* item, double nowMs, double dt, bool snap);
     bool StepItemMotions(const BarScene& scene, double nowMs, double dt, bool snap);
-    bool PruneLeavingItems(const BarScene& scene, double dt, bool snap);
+    bool PruneLeavingItems(const BarScene& scene, double dt, bool snap, bool rebuildLastApps);
     bool StepRipple(const BarScene& scene, double nowMs);
     bool TryDrawMusicClip(ID2D1DeviceContext2* d2d, const BarScene& scene, Ink ink, const std::wstring& contentKey, ID2D1Image* target, D2D1_SIZE_U size);
     // The status icon in `r` (icon height): a ring open at the bottom with the
@@ -149,8 +156,10 @@ private:
     // shows it and a speaker or a sun takes the fan's place (StatusMotion).
     void DrawStatus(ID2D1DeviceContext2* d2d, const SystemStatus& st, D2D1_RECT_F r, ID2D1SolidColorBrush* brush, D2D1_COLOR_F ink, bool darkInk);
     // The same as the Windows taskbar shows it: the network, the speaker and the battery side by
-    // side in `r` (its height the icons'), redrawn in the bar's ink.
-    void DrawStatusIcons(ID2D1DeviceContext2* d2d, const SystemStatus& st, D2D1_RECT_F r, ID2D1SolidColorBrush* brush, D2D1_COLOR_F ink, bool darkInk);
+    // side, `pitch` apart about the centre of `r` (an icon's box), redrawn in the bar's ink.
+    void DrawStatusIcons(ID2D1DeviceContext2* d2d, const SystemStatus& st, D2D1_RECT_F r, float pitch, ID2D1SolidColorBrush* brush, D2D1_COLOR_F ink);
+    void DrawStatusSpeakerIcon(ID2D1DeviceContext2* d2d, ID2D1Factory* factory, ID2D1StrokeStyle* round, ID2D1SolidColorBrush* brush, D2D1_COLOR_F ink, float l,
+                               float mid, float h, float stroke, const SystemStatus& st);
     float MapX(float u) const; // base x -> displayed x under the magnification
 
     struct Motion {
@@ -165,6 +174,7 @@ private:
         float dot = 0;       // 0..1, the running dot
         float alert = 0;     // 0..1, the app asks for attention (its plate lit, as the system taskbar's button)
         double alertSince = -1; // when it started asking (the first seconds pulse)
+        float backing = 0, backingTarget = 0; // signed opacity: brighten (+) or darken (-) this system plate
         bool darkDot = false;
         InkFade dotInk;
         bool leaving = false; // the app went away: `ghost` shrinks and fades out where it was
@@ -178,15 +188,39 @@ private:
     BarExtrasPainter extras_;
     ImeGlyphCache imeCache_;
     MusicBars music_;
-    struct StatusArc {
-        winrt::com_ptr<ID2D1PathGeometry> path;
-        float sweep = -1;
-    } ringTrack_, ringLevel_;
-    winrt::com_ptr<ID2D1PathGeometry> chargingBolt_;
+    // Device-independent geometries scoped to the painter and invalidated if the factory changes.
+    struct StatusGeometryCache {
+        struct ArcEntry {
+            winrt::com_ptr<ID2D1PathGeometry> path;
+            float sweep = -1;
+        };
+        winrt::com_ptr<ID2D1Factory> factory;
+        ArcEntry ringTrack, ringLevel;
+        winrt::com_ptr<ID2D1PathGeometry> chargingBolt;
+        winrt::com_ptr<ID2D1PathGeometry> speakerCone;
+        winrt::com_ptr<ID2D1PathGeometry> speakerWave;
+
+        void SyncFactory(ID2D1Factory* f)
+        {
+            if (factory.get() == f)
+                return;
+            ringTrack = {};
+            ringLevel = {};
+            chargingBolt = nullptr;
+            speakerCone = nullptr;
+            speakerWave = nullptr;
+            factory.copy_from(f);
+        }
+    } statusGeo_;
     std::map<std::wstring, Motion> motion_;
     std::map<uint64_t, winrt::com_ptr<ID2D1Bitmap1>> bitmaps_;
     std::vector<uint64_t> usedBitmaps_; // scratch storage for one DrawContent
     std::map<std::tuple<int, int, std::wstring>, winrt::com_ptr<IDWriteTextFormat>> formats_;
+    RoundStrokeCache roundStroke_;
+    WifiGlyphCache wifiGlyphs_;
+    IconCache icons_;
+    uint64_t lastSceneGen_ = 0;
+    bool lastAnimActive_ = true;
     double lastMs_ = 0;
     BarEdge lastEdge_ = BarEdge::Bottom, layerEdge_ = BarEdge::Bottom;
     float lastWindowW_ = 0, lastTop_ = 0, lastBottom_ = 0;

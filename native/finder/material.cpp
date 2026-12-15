@@ -92,7 +92,7 @@ struct Surface {
         bool elsewhere;
         legacyExclusion = window;
         atrium::SetCaptureExclusion(window, true);
-        source = atrium::DuplicationCapture::Create(gpu, monitor, frameEvent.get(), why, elsewhere);
+        source = atrium::DuplicationCapture::Create(gpu, monitor, why, elsewhere);
         if (!source && !atrium::DuplicationCapture::Temporary(why)) {
             atrium::SetCaptureExclusion(window, false);
             source = std::make_unique<atrium::MonitorCapture>(gpu, monitor, frameEvent.get());

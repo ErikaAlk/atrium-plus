@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <vector>
 
 namespace atrium {
 
@@ -49,6 +50,28 @@ inline bool WaitRenderShutdown(HANDLE thread, HWND visual, UINT captureMsg, DWOR
         if (wait == WAIT_FAILED)
             return false;
     }
+}
+
+template<class Container, class SignalFn, class WaitFn> bool StopWithinDeadline(const Container& items, DWORD timeoutMs, SignalFn&& signal, WaitFn&& wait)
+{
+    for (const auto& item : items)
+        signal(item);
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    return std::ranges::all_of(items, [&](const auto& item) {
+        const ULONGLONG now = GetTickCount64();
+        return wait(item, now < deadline ? DWORD(deadline - now) : 0);
+    });
+}
+
+template<class T, class WaitFn> void CollectSlowWithinDeadline(std::vector<T>& retired, std::vector<T>& slow, DWORD timeoutMs, WaitFn&& wait)
+{
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    for (auto& item : retired) {
+        const ULONGLONG now = GetTickCount64();
+        if (!wait(item, now < deadline ? DWORD(deadline - now) : 0))
+            slow.push_back(std::move(item));
+    }
+    retired.clear();
 }
 
 } // namespace atrium

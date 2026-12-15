@@ -7,8 +7,8 @@
 #pragma once
 
 #include "bar_edge.h"
-#include "motion.h"
 #include "shell/task_model.h"
+#include "ui/kit.h"
 #include "ui/surface.h"
 #include "ui/window_peek.h"
 
@@ -53,7 +53,6 @@ private:
         D2D1_RECT_F rect{};   // the card, content DIP
         D2D1_RECT_F image{};  // where the window's picture goes, content DIP
         D2D1_RECT_F close{};  // its close button, content DIP
-        motion::Follow hover;
     };
 
     struct FadingGroup {
@@ -89,6 +88,8 @@ private:
     double moveStart_ = 0;
     unsigned blendFrames_ = 0;
     IconImage icon_;
+    std::wstring iconKey_;
+    uint64_t iconVersion_ = 0;
     POINT anchor_{};
     BarEdge edge_ = BarEdge::Bottom;
     D2D1_SIZE_F size_{};   // DIP
@@ -99,6 +100,7 @@ private:
     float thumbAlpha_ = 0; // the pictures fade in once the glass has popped out
     float closeFrom_ = 0;
     double fadeStart_ = 0;
+    kit::States states_;
     std::unordered_set<HWND> loggedFailures_;
 };
 
