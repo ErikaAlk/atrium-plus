@@ -9,6 +9,11 @@ target_link_libraries(app_processes_tests PRIVATE atrium_core_lib)
 add_test(NAME app_processes COMMAND app_processes_tests)
 set_tests_properties(app_processes PROPERTIES TIMEOUT 20)
 
+add_executable(app_registration_tests start_shortcut.cpp)
+target_link_libraries(app_registration_tests PRIVATE atrium_core_lib)
+add_dependencies(app_registration_tests atrium_core)
+add_test(NAME app_registration COMMAND app_registration_tests "$<TARGET_FILE:atrium_core>" --development)
+
 add_executable(bar_edge_tests bar_edge.cpp)
 target_link_libraries(bar_edge_tests PRIVATE atrium_core_lib)
 add_test(NAME bar_edge COMMAND bar_edge_tests)

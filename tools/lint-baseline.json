@@ -8,7 +8,6 @@
   "core/render/desktop_backdrop.cpp|try": 3,
   "core/settings_server.cpp|goto": 3,
   "core/shell/app_catalog.cpp|try": 1,
-  "core/shell/app_registration.cpp|complexity|RegisterApplication(const std::wstring&)": 56,
   "core/shell/audio_devices.cpp|catch-all": 2,
   "core/shell/audio_devices.cpp|try": 2,
   "core/shell/bluetooth_batteries.cpp|catch-all": 1,
