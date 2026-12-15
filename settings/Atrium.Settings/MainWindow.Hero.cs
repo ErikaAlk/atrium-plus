@@ -489,6 +489,7 @@ public sealed partial class MainWindow
     private void ApplyFrames()
     {
         Interlocked.Exchange(ref _uiPending, 0);
+        if (_session.Closed) return;
         if (Interlocked.Exchange(ref _photoPending, null) is { } bg)
         {
             _photoBmp = new WriteableBitmap(bg.Width, bg.Height);

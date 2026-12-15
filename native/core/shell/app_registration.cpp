@@ -100,24 +100,60 @@ bool ShortcutIconNeedsRepair(const wchar_t* iconPath, int iconIndex, const std::
     return GetFileAttributesW(checkPath) == INVALID_FILE_ATTRIBUTES;
 }
 
-void SyncStartMenuShortcut(const std::wstring& directory, const std::wstring& exe, const std::wstring& previousDirectory)
+HRESULT SaveShortcut(IPersistFile& file, const std::wstring& shortcut, const WIN32_FILE_ATTRIBUTE_DATA* original)
 {
-    PWSTR programs = nullptr;
-    HRESULT hr = SHGetKnownFolderPath(FOLDERID_Programs, KF_FLAG_DEFAULT, nullptr, &programs);
-    std::wstring shortcut = programs ? std::wstring(programs) + L"\\Atrium Plus.lnk" : L"";
-    const std::wstring previousShortcut = programs ? std::wstring(programs) + L"\\Atrium.lnk" : L"";
-    std::wstring legacy = programs ? std::wstring(programs) + L"\\Atrium.Core.lnk" : L"";
-    CoTaskMemFree(programs);
-    winrt::com_ptr<IShellLinkW> link;
-    if (SUCCEEDED(hr))
-        hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(link.put()));
-    if (SUCCEEDED(hr) && SUCCEEDED(link.as<IPersistFile>()->Load(previousShortcut.c_str(), STGM_READ))) {
+    GUID id{};
+    wchar_t name[40]{};
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, ARRAYSIZE(name)))
+        return E_FAIL;
+    const std::wstring pending = shortcut + name + L".lnk";
+    HRESULT hr = file.Save(pending.c_str(), FALSE);
+    if (FAILED(hr))
+        return hr;
+    WIN32_FILE_ATTRIBUTE_DATA current{};
+    if (original && (!GetFileAttributesExW(shortcut.c_str(), GetFileExInfoStandard, &current) || current.dwFileAttributes != original->dwFileAttributes ||
+                     current.nFileSizeLow != original->nFileSizeLow || current.nFileSizeHigh != original->nFileSizeHigh ||
+                     CompareFileTime(&current.ftLastWriteTime, &original->ftLastWriteTime) != 0)) {
+        hr = HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+    } else if (!MoveFileExW(pending.c_str(), shortcut.c_str(), original ? MOVEFILE_REPLACE_EXISTING : 0)) {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+    } else {
+        SHChangeNotify(original ? SHCNE_UPDATEITEM : SHCNE_CREATE, SHCNF_PATHW, shortcut.c_str(), nullptr);
+        return S_OK;
+    }
+    DeleteFileW(pending.c_str());
+    return hr;
+}
+
+} // namespace
+
+void RegisterStartShortcut(const std::wstring& programs, const std::wstring& directory, const std::wstring& previousDirectory)
+{
+    if (programs.empty() || directory.empty())
+        return;
+    const auto exe = directory + L"\\Atrium.exe";
+    const auto shortcut = programs + L"\\Atrium Plus.lnk";
+    const auto previousShortcut = programs + L"\\Atrium.lnk";
+    const auto legacy = programs + L"\\Atrium.Core.lnk";
+    const DWORD attributes = GetFileAttributesW(previousShortcut.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        winrt::com_ptr<IShellLinkW> previous;
         wchar_t target[MAX_PATH]{};
-        link->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH);
-        if (_wcsicmp(target, exe.c_str()) == 0 && MoveFileW(previousShortcut.c_str(), shortcut.c_str()))
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(previous.put()))) &&
+            SUCCEEDED(previous.as<IPersistFile>()->Load(previousShortcut.c_str(), STGM_READ)) &&
+            previous->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH) == S_OK && _wcsicmp(target, exe.c_str()) == 0 &&
+            MoveFileW(previousShortcut.c_str(), shortcut.c_str()))
             SHChangeNotify(SHCNE_RENAMEITEM, SHCNF_PATHW, previousShortcut.c_str(), shortcut.c_str());
     }
-    bool existing = SUCCEEDED(hr) && SUCCEEDED(link.as<IPersistFile>()->Load(shortcut.c_str(), STGM_READ));
+    WIN32_FILE_ATTRIBUTE_DATA original{};
+    const bool existing = GetFileAttributesExW(shortcut.c_str(), GetFileExInfoStandard, &original) != FALSE;
+    if ((!existing && GetLastError() != ERROR_FILE_NOT_FOUND) ||
+        (existing && (original.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY))))
+        return;
+    winrt::com_ptr<IShellLinkW> link;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(link.put()));
+    if (FAILED(hr) || (existing && FAILED(link.as<IPersistFile>()->Load(shortcut.c_str(), STGM_READ))))
+        return;
     wchar_t oldTarget[MAX_PATH]{}, workingDirectory[MAX_PATH]{}, iconPath[MAX_PATH]{};
     int iconIndex = 0;
     if (existing) {
@@ -130,10 +166,8 @@ void SyncStartMenuShortcut(const std::wstring& directory, const std::wstring& ex
             if (SUCCEEDED(hr))
                 hr = link->SetIconLocation(exe.c_str(), 0);
             if (SUCCEEDED(hr))
-                hr = link.as<IPersistFile>()->Save(shortcut.c_str(), TRUE);
-            if (SUCCEEDED(hr))
-                SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, shortcut.c_str(), nullptr);
-            else
+                hr = SaveShortcut(*link.as<IPersistFile>().get(), shortcut, &original);
+            if (FAILED(hr))
                 Log(L"app: could not repair start menu shortcut icon (0x%08X)", unsigned(hr));
             return;
         }
@@ -163,16 +197,13 @@ void SyncStartMenuShortcut(const std::wstring& directory, const std::wstring& ex
             hr = properties->Commit();
     }
     if (SUCCEEDED(hr))
-        hr = link.as<IPersistFile>()->Save(shortcut.c_str(), TRUE);
+        hr = SaveShortcut(*link.as<IPersistFile>().get(), shortcut, existing ? &original : nullptr);
     if (FAILED(hr)) {
         Log(L"app: could not register the start menu shortcut (0x%08X)", unsigned(hr));
         return;
     }
-    SHChangeNotify(existing ? SHCNE_UPDATEITEM : SHCNE_CREATE, SHCNF_PATHW, shortcut.c_str(), nullptr);
     MigrateLegacyShortcut(*link, legacy, directory, exe);
 }
-
-} // namespace
 
 bool IsRegisteredApplication(const std::wstring& directory)
 {
@@ -185,16 +216,15 @@ bool IsRegisteredApplication(const std::wstring& directory)
 
 void RegisterApplication(const std::wstring& directory)
 {
-    if (IsDevelopmentBuild())
-        return;
-    const std::wstring exe = directory + L"\\Atrium.exe";
-    const std::wstring uninstall = directory + L"\\Uninstall.ps1";
-    if (GetFileAttributesW(uninstall.c_str()) == INVALID_FILE_ATTRIBUTES ||
+    if (IsDevelopmentBuild() || directory.empty() || GetFileAttributesW((directory + L"\\Uninstall.ps1").c_str()) == INVALID_FILE_ATTRIBUTES ||
         GetFileAttributesW((directory + L"\\Settings\\Atrium.Settings.exe").c_str()) == INVALID_FILE_ATTRIBUTES)
-        return; // a native-only development build is not an installed app
-
+        return;
+    const auto exe = directory + L"\\Atrium.exe";
     const std::wstring previousDirectory = SyncUninstallRegistry(directory, exe);
-    SyncStartMenuShortcut(directory, exe, previousDirectory);
+    PWSTR programs = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, KF_FLAG_DEFAULT, nullptr, &programs)))
+        RegisterStartShortcut(programs, directory, previousDirectory);
+    CoTaskMemFree(programs);
 }
 
 } // namespace atrium

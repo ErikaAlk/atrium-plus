@@ -22,10 +22,12 @@
 #include "shell/game_pause.h"
 #include "shell/games.h"
 #include "shell/ime_status.h"
+#include "shell/jump_list.h"
 #include "shell/messengers.h"
 #include "shell/notification_listener.h"
 #include "shell/shell_launch.h"
 #include "shell/system_chrome.h"
+#include "shell/system_status.h"
 #include "shell/task_model.h"
 #include "shell/tray_model.h"
 #include "shell/update_checker.h"
@@ -235,7 +237,6 @@ void ApplyDesktopAndSystemSettings(const Settings& s)
     const GenieTiming gt = GenieTimingForSpeed(s.genieSpeed);
     g_app.genie->SetTiming(gt.flightMs, gt.dissolveMs);
     g_app.genie->SetEnabled(s.genieMinimize && s.bar);
-    g_app.genie->UpdateTasks(BarItems());
     g_app.preview->SetPeek(s.windowPeek);
     g_app.control->SetStage(g_app.userSettings.stageManager, s.stageOnRight);
     g_app.control->SetModules(s.controlRows, s.controlButtonSize);
@@ -446,6 +447,8 @@ void ApplyEffectiveSettings(Settings s, bool refreshDisplays)
     ApplyImeSettings(s);
     ApplyMoonriseSettings(s);
     const bool badgesChanged = g_app.displaySettings.barBadges != s.barBadges;
+    if (s.windowsContextMenu && !g_app.displaySettings.windowsContextMenu)
+        StartJumpListIndex(true);
     g_app.desktopDisplay = s.desktopDisplay;
     g_app.displaySettings = s;
     Theme::SetGlass(s.tint, s.transparency);
@@ -467,7 +470,6 @@ void ApplyEffectiveSettings(Settings s, bool refreshDisplays)
         g_app.barOn = s.bar;
         if (!s.bar)
             CloseBarPopups();
-        ForBars([&](Bar& bar) { bar.SetVisible(s.bar); });
         Log(L"modules: bar %s", s.bar ? L"on" : L"off");
     }
     if (refreshDisplays)
@@ -685,7 +687,8 @@ void ConfigureBar(Bar& bar)
     bar.keepShown = [&bar] { return g_app.activeBar == &bar && (BarPopupOpen() || g_app.notes->CenterVisible() || g_app.menu->Visible()); };
     bar.onStatusWheel = [](int notches) {
         AdjustVolume(2 * notches);
-        UpdateStatus();
+        if (g_app.status && !g_app.gamePause.paused)
+            g_app.status->RefreshVolume();
     };
     bar.onFileDragHover = [](const std::wstring& key) { g_app.tasks->Show(key); };
     bar.canOpenFiles = [](const std::wstring& key) { return g_app.tasks->CanOpenFiles(key); };
@@ -945,18 +948,15 @@ void SyncDisplayBars(const Settings& settings, bool refresh, bool workAreaOnly)
                 continue;
             auto bar = std::make_unique<Bar>(g_app.instance, g_app.capturable, display.id);
             ConfigureBar(*bar);
-            bar->Apply(settings);
             bar->SetStatus(g_app.lastStatus);
             bar->SetUnread(g_app.notes->Unread()), bar->SetDoNotDisturb(g_app.notes->DoNotDisturb());
             g_app.secondaryBars.push_back(std::move(bar));
         }
     const auto items = BarItems();
+    if (g_app.genie)
+        g_app.genie->UpdateTasks(items);
     ForBars([&](Bar& bar) {
-        if (refresh)
-            bar.RefreshDisplays(workAreaOnly);
-        bar.Apply(settings);
-        bar.SetItems(items);
-        bar.SetVisible(settings.bar);
+        bar.Apply(settings, items, displays, refresh, workAreaOnly);
     });
     if (!workAreaOnly)
         SyncMenuBars(settings, refresh);

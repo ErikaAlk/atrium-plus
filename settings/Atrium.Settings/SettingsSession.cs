@@ -18,6 +18,7 @@ internal sealed class SettingsSession
 
     public bool HasUnsavedChanges => !Draft.SameAs(Saved);
     public bool HasPinOverflow => Draft.Pins is { Count: > MaxPins };
+    public bool NeedsPreview(BarSettings current) => !Closed && !HasPinOverflow && !Draft.SameAs(current);
 
     public IReadOnlyList<PinnedApp> OverflowPins
     {

@@ -144,29 +144,63 @@ function Resolve-LegacyHashCatalog([string]$ExplicitPath, [string[]]$DefaultCand
         [StringComparer]::OrdinalIgnoreCase)
 }
 
-function Get-PackageFileOwnership([string]$Rel, [string]$FullPath, $ExpectedHashes) {
-    if ($null -eq $ExpectedHashes -or !$ExpectedHashes.ContainsKey($Rel)) { return 'Unowned' }
-    $actualSha = Get-FileSha256 $FullPath
-    if ($ExpectedHashes[$Rel].Contains($actualSha)) { return 'Owned' }
-    return 'Modified'
+function Assert-FinderClosed([string]$Executable) {
+    $active = Get-Process -Name 'AtriumFinder' -ErrorAction SilentlyContinue | Where-Object {
+        [string]::Equals($_.Path, $Executable, [StringComparison]::OrdinalIgnoreCase)
+    }
+    if ($active) { throw '请等待访达完成文件操作，关闭此安装目录的访达窗口后重试卸载。' }
 }
 
-function Remove-PackageFile([string]$Path) {
-    if (!(Test-Path -LiteralPath $Path -PathType Leaf)) { return }
-    try {
-        Remove-Item -LiteralPath $Path -Force
-    } catch [UnauthorizedAccessException] {
-        $attrs = [IO.File]::GetAttributes($Path)
-        if ($attrs -band [IO.FileAttributes]::ReadOnly) {
-            [IO.File]::SetAttributes($Path, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
-        }
-        Remove-Item -LiteralPath $Path -Force
+function Protect-PackageFiles($Files, $Guards) {
+    # 任何文件仍有写入者时，原路径和注册信息均保持不变。
+    foreach ($path in $Files) {
+        $Guards[$path] = [IO.File]::Open($path, 'Open', 'Read', 'Read')
     }
+}
+
+function Stage-PackageFiles($Files, $Hashes, $Guards, $Staged, $Preserved) {
+    foreach ($path in $Files) {
+        $pending = Join-Path ([IO.Path]::GetDirectoryName($path)) ('.atrium-uninstall-' + [Guid]::NewGuid().ToString('N'))
+        $Guards[$path].Dispose()
+        [IO.File]::Move($path, $pending)
+        $Staged.Add($path, $pending)
+        $Guards[$path] = [IO.File]::Open($pending, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+        if ((Get-FileSha256 $pending) -ceq $Hashes[$path]) { continue }
+        if (![IO.File]::Exists($path) -and ![IO.Directory]::Exists($path)) {
+            [IO.File]::Move($pending, $path)
+            $Preserved.Add($path)
+        } else { $Preserved.Add($pending) }
+        $Staged.Remove($path)
+    }
+}
+
+function Restore-StagedFiles($Staged, $Preserved) {
+    foreach ($path in $Staged.Keys) {
+        $pending = $Staged[$path]
+        if (![IO.File]::Exists($pending)) { continue }
+        if (![IO.File]::Exists($path) -and ![IO.Directory]::Exists($path)) {
+            Rename-Item -LiteralPath $pending -NewName ([IO.Path]::GetFileName($path)) -ErrorAction Continue
+        }
+        if ([IO.File]::Exists($pending)) { $Preserved.Add($pending) }
+    }
+}
+
+function Restore-FinderPath([string]$Finder, [string]$ExpectedHash, $Guards, $Staged) {
+    # 访达使用 GetModuleFileNameW 核对关联命令。全部文件暂存成功后，仅访达需要恢复原名运行。
+    if (!$Staged.ContainsKey($Finder)) { throw "访达文件已改变，请检查 $Finder 后重试。" }
+    [IO.File]::Move($Staged[$Finder], $Finder)
+    $Staged.Remove($Finder)
+    $Guards[$Finder].Dispose()
+    Protect-PackageFiles @($Finder) $Guards
+    if ((Get-FileSha256 $Finder) -cne $ExpectedHash) { throw "访达文件已经改变，已保留在 $Finder。" }
 }
 
 $installMutex = $null
 $installMutexAcquired = $false
-$failed = $false
+$failure = $null
+$guards = @{}
+$staged = @{}
+$preserved = New-Object 'System.Collections.Generic.List[string]'
 try {
     $installRoot = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\')
     $coreExe = Join-Path $installRoot 'Atrium.exe'
@@ -205,8 +239,10 @@ try {
 
     # Resolve and verify ownership by path + SHA-256 before stopping running apps or deleting files.
     $filesToDelete = New-Object 'System.Collections.Generic.List[string]'
+    $verifiedHashes = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
     $seenFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     if ($hasManifest) {
+        $manifestHash = Get-FileSha256 $manifestPath
         $ownedHashes = Read-PackageManifest $installRoot '当前安装目录'
         if (!$hasBothExes -and (!$ownedHashes.ContainsKey('Atrium.exe') -or !$ownedHashes.ContainsKey('Settings\Atrium.Settings.exe'))) {
             throw '请从 Atrium Plus 安装目录运行卸载程序。'
@@ -222,9 +258,11 @@ try {
     foreach ($file in @(Get-ChildItem -LiteralPath $installRoot -Recurse -File -Force)) {
         $rel = $file.FullName.Substring($installRoot.Length + 1).Replace('/', '\')
         if ($rel -ieq 'package-manifest.json' -or $rel -ieq 'development.txt') { continue }
-        $ownership = Get-PackageFileOwnership $rel $file.FullName $ownedHashes
-        if ($ownership -eq 'Owned') {
+        if (!$ownedHashes.ContainsKey($rel)) { continue }
+        $actual = Get-FileSha256 $file.FullName
+        if ($ownedHashes[$rel].Contains($actual)) {
             $verifiedOwnedCount++
+            $verifiedHashes.Add($file.FullName, $actual)
             if ($rel -ieq 'Uninstall.ps1') {
                 $selfUninstall = $file.FullName
             } elseif ($rel -ieq 'Settings\legacy-manifests.json' -or $rel -ieq 'legacy-manifests.json') {
@@ -249,12 +287,15 @@ try {
             $norm = Normalize-ManifestRelPath $extra $installRoot
             $full = Join-Path $installRoot $norm
             if ((Test-Path -LiteralPath $full -PathType Leaf) -and $seenFiles.Add($full)) {
+                $verifiedHashes[$full] = if ($extra -eq 'package-manifest.json') { $manifestHash } else { Get-FileSha256 $full }
                 $filesToDelete.Add($full)
             }
         }
     }
     if ($selfUninstall -and $seenFiles.Add($selfUninstall)) { $filesToDelete.Add($selfUninstall) }
 
+    $finder = Join-Path $installRoot 'Finder\AtriumFinder.exe'
+    Assert-FinderClosed $finder
     $settings = @(Get-Process -Name 'Atrium.Settings' -ErrorAction SilentlyContinue | Where-Object {
         try { $_.Path -and [string]::Equals($_.Path, $settingsExe, [StringComparison]::OrdinalIgnoreCase) } catch { $false }
     })
@@ -262,21 +303,29 @@ try {
         try {
             if ($Confirmed) {
                 [AtriumUninstallNative]::PostCloseForUninstall($process.Id)
-                if (!$process.WaitForExit(1000)) {
-                    [void]$process.CloseMainWindow()
-                    if (!$process.WaitForExit(9000)) { throw '请关闭 Atrium Plus 设置中心后重试。' }
-                }
             } else {
                 [void]$process.CloseMainWindow()
-                if (!$process.WaitForExit(10000)) { throw '请关闭 Atrium Plus 设置中心后重试。' }
             }
+            if (!$process.WaitForExit(10000)) { throw '请关闭 Atrium Plus 设置中心后重试。' }
         } finally { $process.Dispose() }
     }
-    if (Test-Path -LiteralPath $coreExe -PathType Leaf) {
+    $running = @(Get-Process -Name 'Atrium' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $coreExe })
+    if ($running.Count) {
+        $instances = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='Atrium.exe'" |
+            Where-Object { $_.ProcessId -in $running.Id -and $_.ExecutablePath -eq $coreExe })
+        if ($instances.Count -ne $running.Count -or ($instances | Where-Object { !$_.CommandLine -or $_.CommandLine.Contains('--data-dir') })) {
+            throw '无法确认此目录中运行的 Atrium 正在使用默认数据目录。请先关闭该实例再卸载。'
+        }
+        if (!$verifiedHashes.ContainsKey($coreExe) -or (Get-FileSha256 $coreExe) -cne $verifiedHashes[$coreExe]) {
+            throw "无法核验正在运行的程序，请手动关闭后重试。文件已保留在 $coreExe。"
+        }
         $quit = Start-Process -FilePath $coreExe -ArgumentList '--exit' -WindowStyle Hidden -PassThru
         try {
             if (!$quit.WaitForExit(15000) -or $quit.ExitCode -ne 0) { throw 'Atrium Plus 未能退出，请关闭后重试。' }
         } finally { $quit.Dispose() }
+        foreach ($process in $running) {
+            if (!$process.WaitForExit(5000)) { throw '请关闭 Atrium Plus 后重试卸载。' }
+        }
     }
     $appKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Atrium'
     $registeredLocation = (Get-ItemProperty -LiteralPath $appKey -ErrorAction SilentlyContinue).InstallLocation
@@ -290,6 +339,9 @@ try {
     $indexerExe = Join-Path $installRoot 'AtriumIndexer.exe'
     $indexerService = Get-Service -Name 'AtriumIndexer' -ErrorAction SilentlyContinue
     if ($ownsSharedInstall -and $indexerService -and (Test-Path -LiteralPath $indexerExe -PathType Leaf)) {
+        if (!$verifiedHashes.ContainsKey($indexerExe) -or (Get-FileSha256 $indexerExe) -cne $verifiedHashes[$indexerExe]) {
+            throw "无法核验增强搜索程序，文件已保留在 $indexerExe。"
+        }
         $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
             [Security.Principal.WindowsBuiltInRole]::Administrator)
         $uninstArgs = @{ FilePath = $indexerExe; ArgumentList = '--uninstall'; WindowStyle = 'Hidden'; PassThru = $true }
@@ -302,6 +354,17 @@ try {
         } finally { $uninst.Dispose() }
     }
 
+    Assert-FinderClosed $finder
+    Protect-PackageFiles $filesToDelete $guards
+    Stage-PackageFiles $filesToDelete $verifiedHashes $guards $staged $preserved
+    if ($verifiedHashes.ContainsKey($finder)) {
+        Restore-FinderPath $finder $verifiedHashes[$finder] $guards $staged
+        $restore = Start-Process -FilePath $finder -ArgumentList '--restore-default' -WindowStyle Hidden -Wait -PassThru
+        try {
+            if ($restore.ExitCode) { throw "无法还原访达的文件夹关联（$($restore.ExitCode)）。" }
+        } finally { $restore.Dispose() }
+        Stage-PackageFiles @($finder) $verifiedHashes $guards $staged $preserved
+    }
     $shell = New-Object -ComObject WScript.Shell
     $programs = [Environment]::GetFolderPath('Programs')
     foreach ($name in @('Atrium Plus.lnk', 'Atrium.lnk', 'Atrium.Core.lnk')) {
@@ -325,18 +388,20 @@ try {
         Remove-ItemProperty -LiteralPath $runKey -Name Atrium
     }
 
-    $finder = Join-Path $installRoot 'Finder\AtriumFinder.exe'
-    if ($filesToDelete.Contains($finder)) {
-        $restore = Start-Process -FilePath $finder -ArgumentList '--restore-default' -WindowStyle Hidden -Wait -PassThru
-        if ($restore.ExitCode) { throw "无法还原访达的文件夹关联（$($restore.ExitCode)）。" }
-    }
+    $packageDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($file in $filesToDelete) {
-        Remove-PackageFile $file
+        if (!$staged.ContainsKey($file)) { continue }
+        Remove-Item -LiteralPath $staged[$file] -Force
+        $guards[$file].Dispose()
+        $staged.Remove($file)
+        $dir = [IO.Path]::GetDirectoryName($file)
+        while ($dir -and $dir -ine $installRoot -and $packageDirs.Add($dir)) {
+            $dir = [IO.Path]::GetDirectoryName($dir)
+        }
     }
-    foreach ($dir in @(Get-ChildItem -LiteralPath $installRoot -Recurse -Directory -Force |
-        Sort-Object { $_.FullName.Length } -Descending)) {
-        if (!(Get-ChildItem -LiteralPath $dir.FullName -Force | Select-Object -First 1)) {
-            try { [IO.Directory]::Delete($dir.FullName, $false) } catch { }
+    foreach ($dir in @($packageDirs | Sort-Object Length -Descending)) {
+        if (!(Get-ChildItem -LiteralPath $dir -Force | Select-Object -First 1)) {
+            try { [IO.Directory]::Delete($dir, $false) } catch { }
         }
     }
     if (![string]::IsNullOrWhiteSpace($normalizedRegistered) -and
@@ -350,15 +415,21 @@ try {
     }
 }
 catch {
-    $failed = $true
-    if ($Quiet) {
-        [Console]::Error.WriteLine($_.Exception.Message)
-    } else {
-        [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Atrium Plus', 'OK', 'Error')
-    }
+    $failure = $_.Exception.Message
 }
 finally {
+    foreach ($guard in $guards.Values) { $guard.Dispose() }
+    Restore-StagedFiles $staged $preserved
     if ($installMutexAcquired) { try { $installMutex.ReleaseMutex() } catch { } }
     if ($installMutex) { $installMutex.Dispose() }
+    if ($null -ne $failure) {
+        if ($Quiet) { [Console]::Error.WriteLine($failure) }
+        else { [void][Windows.Forms.MessageBox]::Show($failure, 'Atrium Plus', 'OK', 'Error') }
+    }
+    if ($preserved.Count) {
+        $message = "卸载期间发生变化或无法核验的文件已保留在：`r`n" + ($preserved -join "`r`n")
+        if ($Quiet) { [Console]::Error.WriteLine($message) }
+        else { [void][Windows.Forms.MessageBox]::Show($message, 'Atrium Plus', 'OK', 'Information') }
+    }
 }
-if ($failed) { exit 1 }
+if ($null -ne $failure) { exit 1 }

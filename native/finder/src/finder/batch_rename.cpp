@@ -4,11 +4,13 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "search_results.h"
 
 namespace {
 namespace fs = std::filesystem;
 struct Rename {
     fs::path source, destination;
+    finder_trash::Target target;
     bool completed = false;
 };
 std::wstring Field(HWND dialog, int id) {
@@ -87,9 +89,9 @@ INT_PTR CALLBACK Dialog(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
     if (id == IDOK) {
         for (auto& row : *rows) {
             if (row.completed || row.source == row.destination) continue;
-            if (!MoveFileW(row.source.c_str(), row.destination.c_str())) {
-                auto error = GetLastError();
+            if (auto error = row.target.Rename(row.source.native(), row.destination.native())) {
                 auto detail = row.source.wstring() + L"\nWindows 错误代码 " + std::to_wstring(error);
+                if (error == ERROR_FILE_INVALID) detail = row.source.wstring() + L"\n所选项目已更换，请重新选择。";
                 MessageBoxW(dialog, detail.c_str(), L"重命名失败", MB_ICONERROR);
                 Preview(dialog, *rows);
                 return TRUE;
@@ -105,13 +107,18 @@ INT_PTR CALLBACK Dialog(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
 }
 }
 
-std::vector<std::pair<std::wstring, std::wstring>> BatchRename(HWND owner, const std::vector<std::wstring>& paths) {
+std::vector<finder_trash::RenamedItem> BatchRename(HWND owner, const search::Selection& selected) {
+    const auto& paths = selected.paths;
+    if (!finder_selection::CanRenameTogether(paths)) {
+        MessageBoxW(owner, L"所选项目包含重复路径，或同时选择了文件夹和其中的项目。请分开重命名。", L"批量重命名", MB_ICONWARNING);
+        return {};
+    }
     std::vector<Rename> rows;
-    for (const auto& path : paths) rows.push_back({path, {}});
+    for (const auto& path : paths) rows.push_back({path, {}, selected.TargetOf(path)});
     DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(201), owner, Dialog,
                     reinterpret_cast<LPARAM>(&rows));
-    std::vector<std::pair<std::wstring, std::wstring>> changed;
+    std::vector<finder_trash::RenamedItem> changed;
     for (size_t i = 0; i < rows.size(); ++i)
-        if (rows[i].completed) changed.emplace_back(rows[i].source.wstring(), paths[i]);
+        if (rows[i].completed) changed.push_back({rows[i].source.wstring(), paths[i], rows[i].target});
     return changed;
 }

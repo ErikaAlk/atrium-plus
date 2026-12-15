@@ -89,17 +89,24 @@ bool StageManager::Transient(HWND h)
 
 void StageManager::SetTransitions(HWND h, bool on)
 {
+    const auto owner = StageWindowOwner(h);
+    if (on) {
+        const auto entry = disabledTransitions_.extract(h);
+        if (!entry || entry.mapped() != owner)
+            return;
+    }
+    if (!owner)
+        return;
     BOOL off = on ? FALSE : TRUE;
-    DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off));
+    if (SUCCEEDED(DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off))) && !on)
+        disabledTransitions_[h] = owner;
 }
 
 // Each window waits on a card of its own: keyed by its app's key and itself ('|' is in neither an
 // app's path nor its AUMID).
 std::wstring StageManager::WindowKey(const std::wstring& app, HWND h)
 {
-    wchar_t hex[24];
-    swprintf_s(hex, L"|%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h)));
-    return app + hex;
+    return StageWindowKey(app, h);
 }
 
 std::wstring StageManager::AppKeyOf(const std::wstring& key)
@@ -122,7 +129,7 @@ void StageManager::ActionWorker()
             a = actions_.front();
             actions_.pop_front();
         }
-        if (!IsWindow(a.window))
+        if (!a.Current())
             continue;
         if (a.kind != Action::Kind::MoveBeside) {
             a.kind == Action::Kind::Activate ? TaskModel::ActivateWindowDirect(a.window) : ShowQuietly(a.window);
@@ -148,7 +155,8 @@ void StageManager::ActionWorker()
         wp.rcNormalPosition.right += to.right - frame.right;
         wp.showCmd = SW_SHOWMINNOACTIVE;
         wp.flags = 0;
-        SetWindowPlacement(a.window, &wp);
+        if (a.Current())
+            SetWindowPlacement(a.window, &wp);
     }
 }
 
@@ -255,7 +263,9 @@ void StageManager::Park(HWND window, const std::wstring& key)
     p.down = false;
     if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &p.frame, sizeof(p.frame))))
         GetWindowRect(window, &p.frame);
-    parked_[window] = p;
+    p.owner = StageWindowOwner(window);
+    p.marker = MarkStageWindow(window);
+    parked_[window] = std::move(p);
     SetTransitions(window, false); // it goes at once: its picture flies instead
     if (auto fresh = pictures_.find(window);
         fresh != pictures_.end() && fresh->second.picture && fresh->second.picture->ok && GetTickCount64() - fresh->second.taken < kFreshMs) {
@@ -306,7 +316,7 @@ void StageManager::SetLarge(Flight& f)
 void StageManager::PutDown(HWND window, bool fly)
 {
     auto it = parked_.find(window);
-    if (it == parked_.end() || it->second.down)
+    if (it == parked_.end() || it->second.down || !it->second.Current(window))
         return;
     it->second.down = true;
     it->second.since = GetTickCount64();
@@ -398,12 +408,12 @@ bool StageManager::CollectAdoptedForTask(const TaskItem& t, ULONGLONG now, std::
     if (anyUp || down.empty())
         return false;
     for (HWND h : down) {
-        Parked p{t.key, ++seq_, now, true, {}};
+        Parked p{t.key, ++seq_, now, true, {}, StageWindowOwner(h), MarkStageWindow(h)};
         if (auto seen = up_.find(h); seen != up_.end())
             p.frame = seen->second;
         else if (WINDOWPLACEMENT wp{sizeof(wp)}; GetWindowPlacement(h, &wp))
             p.frame = wp.rcNormalPosition;
-        parked_[h] = p;
+        parked_[h] = std::move(p);
         SetTransitions(h, !HasPicture(h)); // picked in the strip, its picture flies back: no zoom of its own
         flyIn.push_back(h);
     }
@@ -470,7 +480,7 @@ void StageManager::InterceptMinimize(HWND window)
     if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))))
         GetWindowRect(window, &frame);
     const ULONGLONG now = GetTickCount64();
-    parked_[window] = Parked{key, ++seq_, now, false, frame};
+    parked_[window] = Parked{key, ++seq_, now, false, frame, StageWindowOwner(window), MarkStageWindow(window)};
     up_.erase(window);
     bool anyUp = false;
     for (HWND h : ownerTask->windows) {
@@ -618,8 +628,10 @@ void StageManager::Prune()
     const ULONGLONG now = GetTickCount64();
     std::erase_if(parked_, [&](const auto& kv) {
         HWND h = kv.first;
-        if (!IsWindow(h))
+        if (!kv.second.Current(h)) {
+            disabledTransitions_.erase(h);
             return true;
+        }
         if (!IsWindowVisible(h)) {
             SetTransitions(h, true);
             return true;
@@ -746,7 +758,7 @@ void StageManager::Unpark(const Set& keys, HWND front, bool activate, const std:
 {
     std::vector<std::pair<uint64_t, HWND>> mine;
     for (const auto& [h, p] : parked_)
-        if (HasKey(keys, p.key))
+        if (p.Current(h) && HasKey(keys, p.key))
             mine.emplace_back(p.seq, h);
     std::ranges::sort(mine);
     if (!front && !mine.empty())
@@ -774,6 +786,7 @@ void StageManager::Unpark(const Set& keys, HWND front, bool activate, const std:
         if (!picture || !IsWindow(h) || !key.starts_with(L"stage|w|"))
             continue;
         Flight f{h, picture, key, {}, {}, false, *from, PlacePose(parked_[h].frame), 0, 0, false, activate && h == front};
+        f.restoreOwner = parked_[h].owner;
         SetLarge(f);
         flights_.push_back(std::move(f));
         flying = true;
@@ -815,18 +828,20 @@ void StageManager::RestoreAll()
     shrinkAfterFlight_ = false;
     // Pictures on their way back: their windows come up now.
     for (Flight& f : flights_)
-        if (!f.toStrip && !f.restored && IsWindow(f.window)) {
+        if (!f.toStrip && !f.restored && f.restoreOwner && f.restoreOwner == StageWindowOwner(f.window)) {
             SetTransitions(f.window, true);
             ShowQuietly(f.window);
         }
     flights_.clear();
     flight_.Hide(false);
     for (const auto& [h, p] : parked_)
-        if (IsWindow(h))
+        if (p.Current(h))
             SetTransitions(h, true);
     for (HWND h : ParkedInOrder())
-        if (IsWindow(h) && IsIconic(h))
+        if (parked_.at(h).Current(h) && IsIconic(h))
             ShowQuietly(h);
+    while (!disabledTransitions_.empty())
+        SetTransitions(disabledTransitions_.begin()->first, true);
     parked_.clear();
     recent_.clear();
     stage_.clear();

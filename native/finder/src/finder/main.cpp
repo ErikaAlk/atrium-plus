@@ -1,14 +1,17 @@
-﻿// Arquivos — gerenciador de arquivos no estilo do Finder (shell próprio, fase 4).
+// Arquivos — gerenciador de arquivos no estilo do Finder (shell próprio, fase 4).
 // Primeira entrega: visão de ícones, barra lateral translúcida, menu de contexto próprio,
 // arrastar e soltar, renomear no lugar. Roda ao lado do Explorer; não registra nada.
 //
 //   Arquivos.exe [pasta]
 
 #include "finder.h"
+#include "archive.h"
+#include "search_results.h"
+#include "image_cache.h"
 #include "shelf.h"
 #include "file_details.h"
 #include "tab_sets.h"
-std::vector<std::pair<std::wstring, std::wstring>> BatchRename(HWND owner, const std::vector<std::wstring>& paths);
+std::vector<finder_trash::RenamedItem> BatchRename(HWND owner, const search::Selection& selected);
 void AnalyzeFiles(HWND owner, unsigned mode, const std::wstring& path, const std::wstring& other);
 #include <wrl/client.h>
 #include <d2d1effects.h>  // Leopard: a perspectiva 3D do Cover Flow
@@ -31,8 +34,13 @@ void AnalyzeFiles(HWND owner, unsigned mode, const std::wstring& path, const std
 #include <unordered_map>
 #include <unordered_set>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <utility>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <propkey.h>
 #include <propsys.h>
 #include <wincrypt.h>
@@ -56,7 +64,8 @@ void AnalyzeFiles(HWND owner, unsigned mode, const std::wstring& path, const std
 #include "../comum/simbolos.h"
 #include "../comum/leopard.h"  // tema Mac OS X Leopard: barra metálica unificada
 
-#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' " \
+                        "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 static FILE* g_log;
 
@@ -94,8 +103,15 @@ static float CellMinW() { return std::max(96.f, g_icon + 38); }
 static float CellH() { return g_icon + 56.5f; }
 static float LabelW() { return std::max(98.f, g_icon + 34); }
 
-enum : UINT { WM_APP_THUMB = WM_APP + 1, WM_APP_CHANGE = WM_APP + 2, WM_APP_SEARCH = WM_APP + 3, WM_APP_MEDIA = WM_APP + 4, WM_APP_WARMUP = WM_APP + 5, WM_APP_INFO = WM_APP + 6 };
-enum : UINT_PTR { T_SCROLL = 1, T_RELOAD = 2, T_CARET = 3, T_AUTOSCROLL = 4, T_SCROLLBAR = 5, T_SEARCH = 7, T_MEDIA = 8, T_WARMUP = 9, T_SLOWRENAME = 10, T_TAHOE = 11, T_FRENTE = 12 };
+enum : UINT {
+    WM_APP_THUMB = WM_APP + 1, WM_APP_CHANGE = WM_APP + 2, WM_APP_SEARCH = WM_APP + 3,
+    WM_APP_MEDIA = WM_APP + 4, WM_APP_WARMUP = WM_APP + 5, WM_APP_INFO = WM_APP + 6,
+    WM_APP_TRASH_CHANGE = WM_APP + 7
+};
+enum : UINT_PTR {
+    T_SCROLL = 1, T_RELOAD = 2, T_CARET = 3, T_AUTOSCROLL = 4, T_SCROLLBAR = 5,
+    T_SEARCH = 7, T_MEDIA = 8, T_WARMUP = 9, T_SLOWRENAME = 10, T_TAHOE = 11, T_FRENTE = 12, T_TRASH = 13
+};
 // Logo depois de abrir, quem pediu às vezes toma a frente de volta (o painel de downloads do Chrome se fecha e
 // reativa a janela dele): por 3 s, se o usuário não clicou nem apertou tecla, o Finder volta para a frente.
 static DWORD g_frenteAte, g_frenteInput;
@@ -163,7 +179,7 @@ static std::wstring VirtualName(int v) {
 }
 static std::vector<Entry> g_all;    // conteúdo da pasta
 static std::vector<Entry> g_items;  // o que aparece (filtrado pela busca)
-static std::unordered_map<std::wstring, ID2D1Bitmap*> g_images;
+static ImageCache g_images;
 static std::unordered_set<std::wstring> g_requested;
 static std::unordered_map<std::wstring, thumbs::Kind> g_kinds;  // arquivos sem miniatura (folha) ou atalho de pasta
 static UINT g_gen = 1;
@@ -224,17 +240,20 @@ static std::wstring CurrentTitle();
 static bool g_searchFocus;
 static TextField g_rename;
 static int g_renameIdx = -1;
+static std::wstring g_renamePath;
+static finder_trash::Target g_renameTarget;
+static bool g_reloadPending;
 static bool g_caretOn = true;
 
 enum class Drag { None, Pending, Band };
 static Drag g_drag = Drag::None;
 static POINT g_dragStartPx;
-static int g_pressItem = -1;
+static std::wstring g_pressPath;
 static bool g_pressWasSelected;
 static bool g_pressWasOnly;       // o item clicado já era o único selecionado (dois cliques lentos = renomear)
-static int g_slowRenameIdx = -1;
+static std::wstring g_slowRenamePath;
 static D2D1_POINT_2F g_bandStart, g_bandEnd;  // em coordenadas do documento (y + rolagem)
-static std::vector<bool> g_bandBase;
+static std::unordered_set<std::wstring> g_bandBase;
 static UINT g_bandMods;
 static bool g_ownDrag;
 
@@ -294,17 +313,6 @@ static std::wstring DisplayName(const std::wstring& path) {
 static std::wstring CurrentTitle() {
     if (g_searching) return Tr(L"Buscando \u201C") + g_search.text + L"\u201D";
     return g_tagView >= 0 ? VirtualName(g_tagView) : DisplayName(g_folder);
-}
-
-
-
-// Na visão de etiqueta os itens podem estar em pastas diferentes; ações do Windows pedem uma pasta só.
-static std::vector<std::wstring> SameFolderAs(const std::vector<std::wstring>& paths) {
-    std::vector<std::wstring> out;
-    if (paths.empty()) return out;
-    std::wstring parent = Parent(paths[0]);
-    for (auto& p : paths) if (SamePath(Parent(p), parent)) out.push_back(p);
-    return out;
 }
 
 static bool IsDarkMode() {
@@ -401,15 +409,15 @@ static bool g_colSize = true, g_colKind = true, g_colDate = true, g_colCreated =
 static bool g_relDates = true;    // "Hoje às…", "Ontem às…"
 static bool g_showThumbs = true;  // prévia no ícone (miniaturas de fotos, vídeos...)
 static bool g_colIcons = true, g_colPreview = true;  // visão em colunas
-static float g_labelSize = 12, g_rowTextSize = 13;
+static float g_labelSize = 12, g_rowTextSize = 13;  // tamanho do texto: ícones / lista e colunas
 static void SaveOptions();
 static void ToggleFileDetails();
 static RECT g_savedWin{};  // última posição/tamanho da janela (px), guardada em opcoes.txt
 static RECT g_pickWin{};   // o mesmo para a janela de Abrir/Salvar
 static int g_pickView = -1;  // visão usada na janela de Abrir/Salvar (-1: lista)
-static bool g_sideWidthSet;
-static bool g_pathBarUser;  // a barra de caminho das janelas normais (o Abrir/Salvar liga a dele sem mexer nesta)  // largura da barra lateral escolhida (arrastando); senão cabe o nome mais longo
-static bool g_pathBar = false;  // barra de caminho embaixo: desligada, como no Finder (Ctrl+Alt+P liga)   // tamanho do texto: ícones / lista e colunas
+static bool g_sideWidthSet;  // largura da barra lateral escolhida (arrastando); senão cabe o nome mais longo
+static bool g_pathBarUser;  // a barra de caminho das janelas normais (o Abrir/Salvar liga a dele sem mexer nesta)
+static bool g_pathBar = false;  // barra de caminho embaixo: desligada, como no Finder (Ctrl+Alt+P liga)
 // Leopard: a lista do 10.5 tem linhas de 19 com o ícone de 16 (sem o tamanho grande do Finder novo)
 static float ListRowH() { return tahoe::Leopard() ? 19.f : g_listLarge ? 36.f : 24.f; }
 static float ListIcon() { return tahoe::Leopard() ? 16.f : g_listLarge ? 32.f : 16.f; }
@@ -497,7 +505,7 @@ static void SortItems() {
 }
 
 // Linhas da lista: cabeçalhos de grupo e itens, com a posição vertical de cada uma.
-struct ListRow { int item; std::wstring title; float y, h; };
+struct ListRow { int item; std::wstring title; float y, h; int stripe = 0; };
 static std::vector<ListRow> g_rows;
 static std::vector<int> g_rowOfItem;  // item -> índice em g_rows
 static bool g_rowsDirty = true;
@@ -507,7 +515,7 @@ static void BuildRows() {
     g_rows.clear();
     g_rowOfItem.assign(g_items.size(), -1);
     float y = 0;
-    int lastGroup = -1;
+    int lastGroup = -1, stripe = 0;
     for (int i = 0; i < (int)g_items.size(); i++) {
         if (g_groupBy != GROUP_NONE) {
             auto g = GroupOf(g_items[i]);
@@ -515,10 +523,11 @@ static void BuildRows() {
                 g_rows.push_back({ -1, g.second, y, ListLay::GROUP_H });
                 y += ListLay::GROUP_H;
                 lastGroup = g.first;
+                stripe = 0;
             }
         }
         g_rowOfItem[i] = (int)g_rows.size();
-        g_rows.push_back({ i, L"", y, ListRowH() });
+        g_rows.push_back({ i, L"", y, ListRowH(), stripe++ });
         y += ListRowH();
 #undef g_groupBy
     }
@@ -550,7 +559,10 @@ static ListCols Cols() {
     ListCols k{};
     k.size = g_colSize; k.kind = g_colKind; k.date = g_colDate; k.created = g_colCreated;
     float avail = (c.right - c.left) - 300;  // o nome fica com pelo menos isso
-    auto need = [&] { return (k.size ? ListLay::SIZE_W + 12 : 0) + (k.kind ? ListLay::KIND_W : 0) + (k.date ? ListLay::DATE_W : 0) + (k.created ? ListLay::DATE_W : 0); };
+    auto need = [&] {
+        return (k.size ? ListLay::SIZE_W + 12 : 0) + (k.kind ? ListLay::KIND_W : 0) +
+               (k.date ? ListLay::DATE_W : 0) + (k.created ? ListLay::DATE_W : 0);
+    };
     for (bool* f : { &k.created, &k.kind, &k.date, &k.size }) if (need() > avail) *f = false;
     float x = c.right - 16;
     k.crR = x; k.crL = k.created ? x - ListLay::DATE_W : x; x = k.crL;
@@ -563,11 +575,22 @@ static ListCols Cols() {
 }
 
 // Colunas: item selecionado sozinho (abre a coluna da direita) e o que aparece ali.
-static int SingleSelected() {
-    int f = -1;
-    for (int i = 0; i < (int)g_items.size(); i++) if (g_items[i].sel) { if (f >= 0) return -1; f = i; }
-    return f;
+static int g_selCount = 0;
+static int g_firstSelected = -1;
+static void SelectionChanged() { g_selCount = -1; }
+static int SelCount() {
+    if (g_selCount < 0) {
+        g_selCount = 0;
+        g_firstSelected = -1;
+        for (int i = 0; i < (int)g_items.size(); ++i) {
+            if (!g_items[i].sel) continue;
+            if (g_selCount == 0) g_firstSelected = i;
+            ++g_selCount;
+        }
+    }
+    return g_selCount;
 }
+static int SingleSelected() { return SelCount() == 1 ? g_firstSelected : -1; }
 
 enum RightPane { RP_NONE, RP_CHILD, RP_PREVIEW };
 static RightPane ColRightPane() {
@@ -830,7 +853,10 @@ static bool SearchExpanded() { return g_searchFocus || !g_search.text.empty() ||
 // Tahoe: um botão só para a visão (ícone da atual + ⌃⌄), como no macOS 26
 static bool Golden();
 // macOS 27 Golden Gate: os quatro modos de visualização voltam a ficar abertos numa cápsula (se couber)
-static bool WideToolbar() { return Golden() ? ClientDip().width - Lay::SIDEBAR_W >= 560 : !g_tahoe && ClientDip().width - Lay::SIDEBAR_W >= 650; }  // estreita: seletor de visão vira um botão (650 = botões da direita + voltar/avançar + um pedaço do título)
+// estreita: seletor de visão vira um botão (650 = botões da direita + voltar/avançar + um pedaço do título)
+static bool WideToolbar() {
+    return Golden() ? ClientDip().width - Lay::SIDEBAR_W >= 560 : !g_tahoe && ClientDip().width - Lay::SIDEBAR_W >= 650;
+}
 
 static D2D1_RECT_F ToolRect(int k) {
     auto s = ClientDip();
@@ -988,12 +1014,13 @@ static D2D1_RECT_F RenameRect() {
 // ---------------------------------------------------------------------------
 // Seleção
 
-static void ClearSel() { for (auto& e : g_items) e.sel = false; }
+static void ClearSel() { for (auto& e : g_items) e.sel = false; SelectionChanged(); }
 
 static void PickerSelectionChanged();
 static void SelectOnly(int i) {
+    if (i < 0 || i >= (int)g_items.size()) return;
     ClearSel();
-    if (i >= 0 && i < (int)g_items.size()) g_items[i].sel = true;
+    g_items[i].sel = true;
     g_focus = g_anchor = i;
     EnsureVisible(i);
     PickerSelectionChanged();
@@ -1018,26 +1045,19 @@ static void GetInfo(std::vector<std::wstring> paths) {
     for (auto& p : paths) info::Show(p, g_hwnd, g_uiFamily, g_dark);
 }
 
-static int SelCount() {
-    int n = 0;
-    for (auto& e : g_items) n += e.sel;
-    return n;
-}
-
 // ---------------------------------------------------------------------------
 // Pasta: leitura, filtro, observação de mudanças
 
-static std::map<std::wstring, double> g_imgBorn;  // miniatura -> quando chegou (ms), para o fade de entrada
-
 static void ReleaseImages() {
-    for (auto& [k, b] : g_images) if (b) b->Release();
-    g_images.clear();
-    g_imgBorn.clear();
+    g_images.Clear();
     g_requested.clear();
     g_kinds.clear();
 }
 
+static void EndRename(bool commit);
 static void ApplyFilter() {
+    const auto pathAt = [](int i) { return i >= 0 && i < (int)g_items.size() ? g_items[i].path : std::wstring{}; };
+    const auto focused = pathAt(g_focus), anchor = pathAt(g_anchor);
     std::unordered_set<std::wstring> sel;
     for (auto& e : g_items) if (e.sel) sel.insert(e.path);
     std::wstring q = Lower(g_search.text);
@@ -1050,8 +1070,23 @@ static void ApplyFilter() {
     }
     SortItems();
     g_rowsDirty = true;
+    SelectionChanged();
     g_focus = g_anchor = -1;
-    for (int i = 0; i < (int)g_items.size(); i++) if (g_items[i].sel) { g_focus = g_anchor = i; break; }
+    int renamed = -1, first = -1;
+    for (int i = 0; i < (int)g_items.size(); ++i) {
+        const auto& item = g_items[i];
+        if (!item.sel) continue;
+        if (first < 0) first = i;
+        if (item.path == focused) g_focus = i;
+        if (item.path == anchor) g_anchor = i;
+        if (item.path == g_renamePath) renamed = i;
+    }
+    if (g_focus < 0) g_focus = first;
+    if (g_anchor < 0) g_anchor = g_focus;
+    if (g_renameIdx >= 0) {
+        if (renamed < 0) EndRename(false);
+        else g_renameIdx = renamed;
+    }
     g_scroll = g_scrollTarget = std::min(g_scroll, MaxScroll());
 }
 
@@ -1107,28 +1142,30 @@ static void WatchFolder() {
     CoTaskMemFree(pidl);
 }
 
-static void StartRename(int i);
-static void EndRename(bool commit);
+static void StartRename(int i, const finder_trash::Target* target = nullptr);
+static void StopWatchingTrash();
+static void RunSearch(bool refresh = false, search::Paths retained = {}, std::vector<std::wstring> restored = {});
 
 // Relê a pasta mantendo seleção, rolagem e miniaturas (sem piscar).
 static void RefreshTagView();
 
 static void Reload() {
-    if (g_renameIdx >= 0) return;  // não atrapalha quem está digitando um nome
-    if (g_searching) return;  // resultados não são observados; a busca é refeita ao digitar
+    if (g_renameIdx >= 0) { g_reloadPending = true; return; }
+    g_reloadPending = false;
+    g_detailsPath.clear();
+    g_detailsRows.clear();
+    if (g_searching) { RunSearch(true); return; }
     if (g_tagView >= 0) { RefreshTagView(); return; }
-    std::unordered_set<std::wstring> sel;
-    for (auto& e : g_items) if (e.sel) sel.insert(e.path);
     ReadFolder();
     std::unordered_set<std::wstring> keys;
     for (auto& e : g_all) keys.insert(e.Key());
-    for (auto it = g_images.begin(); it != g_images.end();) {  // descarta miniaturas de arquivos que mudaram
-        if (!keys.count(it->first)) { if (it->second) it->second->Release(); g_requested.erase(it->first); it = g_images.erase(it); }
-        else ++it;
-    }
-    g_items.clear();
+    auto expired = [&](const std::wstring& key) {
+        return key.ends_with(L"|G") ? !keys.contains(key.substr(0, key.size() - 2)) : !keys.contains(key);
+    };
+    g_images.RemoveIf(expired);
+    std::erase_if(g_kinds, [&](const auto& item) { return expired(item.first); });
+    std::erase_if(g_requested, expired);
     ApplyFilter();
-    for (auto& e : g_items) e.sel = sel.count(e.path) > 0;
     if (!g_selectAfterReload.empty()) {
         for (int i = 0; i < (int)g_items.size(); i++)
             if (SamePath(g_items[i].name, g_selectAfterReload)) {
@@ -1154,11 +1191,15 @@ static void Navigate(const std::wstring& path, bool push = true, const std::wstr
     if (p.size() == 2) p += L"\\";
     if (push && !g_folder.empty() && !SamePath(p, g_folder)) { g_back.push_back(g_folder); g_fwd.clear(); }
     if (!keepColumns) g_colTrail.clear();
+    StopWatchingTrash();
     g_tagView = -1;
     g_searching = false; g_searchBusy = false; g_searchGen++;
     g_childPath.clear();
     g_galleryX = 0;
-    g_renameIdx = -1;
+    g_reloadPending = false;
+    g_selectAfterReload.clear();
+    g_renameAfterReload = false;
+    if (g_renameIdx >= 0) EndRename(false);
     g_folder = p;
     g_search.SetText(L"", false);
     g_searchFocus = false;
@@ -1183,7 +1224,7 @@ static void Navigate(const std::wstring& path, bool push = true, const std::wstr
 }
 
 // Etiqueta aberta pela barra lateral: lista todos os itens marcados com ela (de qualquer pasta).
-static bool EntryFromPath(const std::wstring& p, Entry& e) {
+static bool EntryFromPath(const std::wstring& p, Entry& e, const decltype(g_emblems)& emblems = g_emblems) {
         WIN32_FILE_ATTRIBUTE_DATA d;
         if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &d)) return false;
         e.path = p;
@@ -1194,7 +1235,7 @@ static bool EntryFromPath(const std::wstring& p, Entry& e) {
         e.ctime = ((ULONGLONG)d.ftCreationTime.dwHighDateTime << 32) | d.ftCreationTime.dwLowDateTime;
         e.label = e.name;
         if (!e.dir && e.label.size() > 4 && !_wcsicmp(e.label.c_str() + e.label.size() - 4, L".lnk")) e.label.resize(e.label.size() - 4);
-        if (e.dir) for (auto& [ep, g] : g_emblems) if (SamePath(ep, e.path)) { e.emblem = g; break; }
+        if (e.dir) for (auto& [ep, g] : emblems) if (SamePath(ep, e.path)) { e.emblem = g; break; }
         e.tags = tags::Read(p);
         return true;
 }
@@ -1240,9 +1281,9 @@ static void LoadTrash() {
 }
 
 // "undelete" (Devolver) ou "delete" (Apagar Imediatamente, com a confirmação) nos itens da Lixeira
-static int TrashVerb(const std::vector<std::wstring>& paths, const wchar_t* verb) {
+static int TrashVerb(const search::Selection& selected, const wchar_t* verb) {
     std::unordered_set<std::wstring> want;
-    for (auto& p : paths) want.insert(LowerPath(p));
+    for (const auto& path : selected.paths) want.insert(LowerPath(path));
     std::vector<PIDLIST_ABSOLUTE> ids;
     IShellItem* bin = nullptr;
     if (FAILED(SHGetKnownFolderItem(FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&bin)))) return 0;
@@ -1273,7 +1314,8 @@ static int TrashVerb(const std::vector<std::wstring>& paths, const wchar_t* verb
                     CMINVOKECOMMANDINFOEX ci{ sizeof(ci) };
                     ci.fMask = CMIC_MASK_UNICODE;
                     ci.hwnd = g_hwnd; ci.lpVerb = a; ci.lpVerbW = verb; ci.nShow = SW_SHOWNORMAL;
-                    if (SUCCEEDED(cm->InvokeCommand((CMINVOKECOMMANDINFO*)&ci))) done = (int)ids.size();
+                if (!selected.Current()) Flash(L"所选项目已更换，请重新选择。");
+                else if (SUCCEEDED(cm->InvokeCommand((CMINVOKECOMMANDINFO*)&ci))) done = (int)ids.size();
                 }
                 DestroyMenu(m);
                 cm->Release();
@@ -1326,16 +1368,16 @@ static void LoadTagItems() {
 }
 
 static void RefreshTagView() {
-    std::unordered_set<std::wstring> sel;
-    for (auto& e : g_items) if (e.sel) sel.insert(e.path);
     LoadTagItems();
-    g_items.clear();
     ApplyFilter();
-    for (auto& e : g_items) e.sel = sel.count(e.path) > 0;
     Invalidate();
 }
 
 static void NavigateTag(int t) {
+    StopWatchingTrash();
+    g_reloadPending = false;
+    g_selectAfterReload.clear();
+    g_renameAfterReload = false;
     if (g_renameIdx >= 0) EndRename(false);
     if (!g_folder.empty()) { g_back.push_back(g_folder); g_fwd.clear(); }
     if (g_notifyId) { SHChangeNotifyDeregister(g_notifyId); g_notifyId = 0; }
@@ -1371,56 +1413,102 @@ static void NavigateTag(int t) {
 // ---------------------------------------------------------------------------
 // Busca no computador
 
-struct SearchBatch { std::vector<std::wstring> paths; bool done = false; };
+struct SearchBatch { std::vector<Entry> entries; bool done = false; };
+struct SearchRequest {
+    HWND hwnd;
+    int gen;
+    std::wstring query, folder;
+    decltype(g_emblems) emblems;
+    bool refresh;
+    search::Paths retained;
+    std::vector<std::wstring> restored;
+};
+static std::mutex g_searchMutex;
+static std::condition_variable_any g_searchWake;
+static std::optional<SearchRequest> g_pendingSearch;
+static std::jthread g_searchWorker;
 const int SEARCH_MAX = 3000;
 
 // Thread de busca: pergunta ao índice do Windows Search e manda os caminhos em lotes para a
 // janela. Se a pasta não está no índice, varre pelo nome. Para assim que outra busca começa.
-static void SearchThread(HWND hwnd, int gen, std::wstring q, std::wstring folder) {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    SearchBatch* b = new SearchBatch;
+static void ExecuteSearch(SearchRequest& request) {
+    auto& [hwnd, gen, q, folder, emblems, refresh, retained, restored] = request;
+    bool failed = false;
+    const auto cancelled = [&] { return failed || g_searchGen != gen; };
+    if (cancelled()) return;
+    auto b = std::make_unique<SearchBatch>();
+    auto publish = [&] {
+        if (cancelled() || !PostMessageW(hwnd, WM_APP_SEARCH, gen, (LPARAM)b.get())) return false;
+        b.release();
+        return true;
+    };
     DWORD last = GetTickCount();
     auto onPath = [&](const std::wstring& p) {
-        if (g_searchGen != gen) return false;
-        b->paths.push_back(p);
-        if (b->paths.size() >= 200 || GetTickCount() - last > 150) {
-            PostMessageW(hwnd, WM_APP_SEARCH, gen, (LPARAM)b);
-            b = new SearchBatch;
+        if (cancelled()) return false;
+        Entry entry;
+        if (!EntryFromPath(p, entry, emblems)) return false;
+        b->entries.push_back(std::move(entry));
+        if (b->entries.size() >= 200 || GetTickCount() - last > 150) {
+            if (!publish()) { failed = true; return false; }
+            b = std::make_unique<SearchBatch>();
             last = GetTickCount();
         }
         return true;
     };
-    // primeiro o índice do Spotlight (nomes, instantâneo); depois o Windows Search acrescenta o que só
-    // casa pelo conteúdo, sem repetir
-    std::unordered_set<std::wstring> seen;
-    auto once = [&](const std::wstring& p) {
-        std::wstring k = p; for (auto& c : k) c = towlower(c);
-        if (!seen.insert(k).second) return g_searchGen == gen;
-        return onPath(p);
-    };
-    int n = search::Spotlight(q, folder, SEARCH_MAX, once);
-    if (g_searchGen == gen && (int)seen.size() < SEARCH_MAX) n = std::max(n, 0) + std::max(search::Index(q, folder, SEARCH_MAX - (int)seen.size(), once), 0);
-    if (n <= 0 && !folder.empty() && g_searchGen == gen) search::Walk(q, folder, SEARCH_MAX, once);
+    search::Results results(SEARCH_MAX, onPath, std::move(retained));
+    for (const auto& path : restored)
+        if (cancelled() || !results.Submit(path)) break;
+    if (!cancelled() && !results.Full()) search::Spotlight(q, folder, results, cancelled);
+    if (!cancelled() && !results.Full()) search::Index(q, folder, results, cancelled);
+    if (!cancelled() && results.NeedWalk(folder, refresh)) search::Walk(q, folder, results, cancelled);
+    if (cancelled()) return;
     b->done = true;
-    if (!PostMessageW(hwnd, WM_APP_SEARCH, gen, (LPARAM)b)) delete b;
+    publish();
+}
+
+static void SearchThread(std::stop_token stop) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    while (!stop.stop_requested()) {
+        std::unique_lock lock(g_searchMutex);
+        g_searchWake.wait(lock, stop, [] { return g_pendingSearch.has_value(); });
+        if (stop.stop_requested()) break;
+        auto request = std::move(*g_pendingSearch);
+        g_pendingSearch.reset();
+        lock.unlock();
+        ExecuteSearch(request);
+    }
     CoUninitialize();
 }
 
-static void RunSearch() {
+static std::wstring SearchFolder() {
+    return g_searchScope == 1 ? g_searchHome : L"";
+}
+
+static void RunSearch(bool refresh, search::Paths retained, std::vector<std::wstring> restored) {
     KillTimer(g_hwnd, T_SEARCH);
     if (!g_searching || g_search.text.empty()) return;
+    if (!refresh) StopWatchingTrash();
     int gen = ++g_searchGen;
     g_gen++;
     thumbs::SetGeneration(g_gen);
     ReleaseImages();
-    g_all.clear();
-    g_items.clear();
+    g_pressPath.clear();
+    g_slowRenamePath.clear();
+    g_detailsPath.clear();
+    g_detailsRows.clear();
+    std::erase_if(g_items, [&](const auto& e) { return !e.sel || !retained.contains(e.path); });
+    g_all = g_items;
     ApplyFilter();
     SetScroll(0);
     g_searchBusy = true;
-    std::wstring folder = g_searchScope == 1 ? g_searchHome : L"";
+    std::wstring folder = SearchFolder();
     Log(L"busca: \"%ls\" em %ls", g_search.text.c_str(), folder.empty() ? L"Este Computador" : folder.c_str());
-    std::thread(SearchThread, g_hwnd, gen, g_search.text, folder).detach();
+    if (!g_searchWorker.joinable()) g_searchWorker = std::jthread(SearchThread);
+    {
+        std::lock_guard lock(g_searchMutex);
+        g_pendingSearch = SearchRequest{g_hwnd, gen, g_search.text, folder, g_emblems, refresh, std::move(retained), std::move(restored)};
+    }
+    g_searchWake.notify_one();
     Invalidate();
 }
 
@@ -1438,28 +1526,29 @@ static void EnterSearch() {
 static void ExitSearch() {
     if (!g_searching) return;
     KillTimer(g_hwnd, T_SEARCH);
-    std::wstring home = g_searchHome;
-    Navigate(home, false);  // também limpa o campo e cancela a thread
+    auto home = search::ExistingAncestor(g_searchHome);
+    if (!home.empty()) Navigate(home, false);
+    if (g_searching) NavigateTag(VIEW_COMPUTER);
+    if (!SamePath(g_searchHome, g_folder)) Flash(Tr(L"Não foi possível abrir ") + g_searchHome);
 }
 
 // Chamado a cada mudança no campo de busca.
 static void OnSearchChanged() {
+    StopWatchingTrash();
     if (g_tagView >= 0 || (!g_searching && g_folder.empty())) { ApplyFilter(); return; }  // etiqueta: filtro local
     if (g_search.text.empty()) { ExitSearch(); return; }
     EnterSearch();
+    ++g_searchGen;
     SetWindowTextW(g_hwnd, CurrentTitle().c_str());
     SetTimer(g_hwnd, T_SEARCH, 250, nullptr);  // espera parar de digitar
 }
 
 static void OnSearchBatch(int gen, SearchBatch* b) {
     if (gen == g_searchGen && g_searching) {
-        for (auto& p : b->paths) {
-            Entry e;
-            if (EntryFromPath(p, e)) g_all.push_back(std::move(e));
-        }
+        for (auto& entry : b->entries) g_all.push_back(std::move(entry));
         if (b->done) g_searchBusy = false;
         float sc = g_scroll;
-        ApplyFilter();
+        if (!b->entries.empty()) ApplyFilter();
         g_scroll = g_scrollTarget = std::min(sc, MaxScroll());
         if (b->done) Log(L"busca: %zu resultados", g_all.size());
         Invalidate();
@@ -1499,9 +1588,9 @@ static void ColumnEnter(int i, bool selectFirst) {
 }
 
 // Colunas: volta a ativar a coluna k da esquerda, selecionando `selectPath` nela.
-static void ColumnActivate(size_t k, const std::wstring& selectPath) {
+static void ColumnActivate(size_t k, std::wstring selectPath) {
     if (k >= g_colTrail.size()) return;
-    Column t = g_colTrail[k];
+    Column t = std::move(g_colTrail[k]);
     g_colTrail.resize(k);
     Navigate(t.folder, true, L"", true);
     g_scroll = g_scrollTarget = std::min(t.scroll, MaxScroll());
@@ -1562,10 +1651,13 @@ static void OpenSelection() {
 // ---------------------------------------------------------------------------
 // Renomear e nova pasta
 
-static void StartRename(int i) {
+static void StartRename(int i, const finder_trash::Target* target) {
     if (i < 0 || i >= (int)g_items.size()) return;
+    if (g_tagView == VIEW_TRASH || g_tagView == VIEW_COMPUTER || Parent(g_items[i].path).empty()) return;
     SelectOnly(i);
     g_renameIdx = i;
+    g_renamePath = g_items[i].path;
+    g_renameTarget = target ? *target : finder_trash::Target::Capture(g_renamePath);
     const std::wstring& n = g_items[i].label;  // atalhos: edita sem o ".lnk"
     g_rename.SetText(n, false);
     size_t dot = n.rfind(L'.');
@@ -1577,7 +1669,10 @@ static void StartRename(int i) {
 
 struct UndoOp {
     enum Kind { Trash, Rename } kind;
-    std::vector<std::pair<std::wstring, std::wstring>> items;  // Lixeira: (original, -); renomear: (novo, antigo)
+    std::vector<finder_trash::RenamedItem> items;
+    std::wstring query, scope;
+    std::vector<finder_trash::DeletedItem> deleted;
+    ULONGLONG waitUntil = 0;
 };
 static std::vector<UndoOp> g_undo;
 
@@ -1586,9 +1681,14 @@ static void PushUndo(UndoOp op) {
     if (g_undo.size() > 30) g_undo.erase(g_undo.begin());
 }
 
-static void RenameSelection(const std::vector<std::wstring>& paths) {
-    auto changed = BatchRename(g_hwnd, paths);
+static void RecordRename(std::vector<finder_trash::RenamedItem> changed) {
+    if (std::erase_if(changed, [](const auto& item) { return !item.target.identity; }))
+        Flash(L"部分项目无法核实文件身份，无法通过访达撤销。");
     if (!changed.empty()) PushUndo({UndoOp::Rename, std::move(changed)});
+}
+
+static void RenameSelection(const search::Selection& selected) {
+    RecordRename(BatchRename(g_hwnd, selected));
     Reload();
 }
 
@@ -1599,16 +1699,26 @@ static void EndRename(bool commit) {
     std::wstring nn = g_rename.text;
     while (!nn.empty() && nn.back() == L' ') nn.pop_back();
     while (!nn.empty() && nn.front() == L' ') nn.erase(0, 1);
-    if (commit && i < (int)g_items.size() && !nn.empty() && nn != g_items[i].label) {
+    const auto source = std::exchange(g_renamePath, std::wstring{});
+    const auto target = std::exchange(g_renameTarget, finder_trash::Target{});
+    if (commit && i < (int)g_items.size() && g_items[i].path == source && !nn.empty() && nn != g_items[i].label) {
         if (g_items[i].label != g_items[i].name) nn += g_items[i].name.substr(g_items[i].label.size());  // devolve o ".lnk"
+        const auto destination = Join(Parent(source), nn);
         if (nn.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos) { Flash(Tr(L"Um nome não pode conter \\ / : * ? \" < > |")); }
-        else if (MoveFileExW(g_items[i].path.c_str(), Join(Parent(g_items[i].path), nn).c_str(), 0)) {
-            PushUndo({ UndoOp::Rename, { { Join(Parent(g_items[i].path), nn), g_items[i].path } } });
-            g_selectAfterReload = nn;
-            Reload();
-        } else Flash(Tr(L"Não foi possível renomear (erro ") + std::to_wstring(GetLastError()) + L")");
+        else if (auto error = target.Rename(source, destination)) {
+            if (error == ERROR_FILE_INVALID) Flash(L"所选项目已更换，请重新选择。");
+            else Flash(Tr(L"Não foi possível renomear (erro ") + std::to_wstring(error) + L")");
+        } else {
+            RecordRename({{destination, source, target}});
+            if (g_searching) RunSearch(true);
+            else {
+                if (g_tagView < 0) g_selectAfterReload = nn;
+                Reload();
+            }
+        }
     }
-    if (!g_searchFocus) KillTimer(g_hwnd, T_CARET);
+    if (g_reloadPending) SetTimer(g_hwnd, T_RELOAD, 1, nullptr);
+    if (!g_searchFocus && !g_pickNameFocus && g_renameIdx < 0) KillTimer(g_hwnd, T_CARET);
     Invalidate();
 }
 
@@ -1616,79 +1726,159 @@ static void EndRename(bool commit) {
 // Desfazer (Ctrl+Z), como no Finder: traz de volta o que foi para a Lixeira (no mesmo lugar) e desfaz
 // renomear. Excluir permanente (Shift) não tem volta, como no Mac.
 
-// depois de excluir: os que sumiram foram para a Lixeira
-static void RecordTrash(const std::vector<std::wstring>& paths) {
-    if (GetKeyState(VK_SHIFT) < 0) return;  // permanente
+// 搜索没有固定的父目录。只订阅删除命令返回时仍有待处理项目的目录。
+static search::PendingDeletes g_pendingDeletes;
+static std::map<std::wstring, ULONG, finder_selection::PathLess> g_trashWatches;
+
+static void StopWatchingTrash() {
+    KillTimer(g_hwnd, T_TRASH);
+    for (const auto& [folder, token] : g_trashWatches) SHChangeNotifyDeregister(token);
+    g_trashWatches.clear();
+    g_pendingDeletes.items.clear();
+}
+
+static void WatchPendingTrash() {
+    search::Paths parents;
+    for (const auto& [path, target] : g_pendingDeletes.items) parents.insert(Parent(path));
+    std::erase_if(g_trashWatches, [&](const auto& watch) {
+        if (parents.contains(watch.first)) return false;
+        SHChangeNotifyDeregister(watch.second);
+        return true;
+    });
+    for (const auto& folder : parents) {
+        if (g_trashWatches.contains(folder)) continue;
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (FAILED(SHParseDisplayName(folder.c_str(), nullptr, &pidl, 0, nullptr))) continue;
+        SHChangeNotifyEntry entry{pidl, FALSE};
+        const auto token = SHChangeNotifyRegister(g_hwnd, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery,
+            SHCNE_RENAMEITEM | SHCNE_RENAMEFOLDER | SHCNE_DELETE | SHCNE_RMDIR | SHCNE_UPDATEDIR, WM_APP_TRASH_CHANGE, 1, &entry);
+        CoTaskMemFree(pidl);
+        if (token) g_trashWatches.emplace(folder, token);
+    }
+    if (g_trashWatches.size() < parents.size()) Flash(L"无法监听部分文件夹，请按 F5 刷新搜索结果。");
+}
+
+static search::Paths CurrentSelection() {
+    search::Paths selected;
+    for (const auto& item : g_items) if (item.sel) selected.insert(item.path);
+    return selected;
+}
+
+static void RefreshPendingTrash() {
+    KillTimer(g_hwnd, T_TRASH);
+    if (!g_searching || g_pendingDeletes.items.empty()) return;
+    auto retained = CurrentSelection();
+    if (!g_pendingDeletes.Refresh(retained)) return;
+    WatchPendingTrash();
+    RunSearch(true, std::move(retained));
+}
+
+static void RecordTrash(const search::Selection& before, const ctxmenu::Result& command) {
+    if (!command.chosen || command.verb != L"delete") return;
+    const bool allowUndo = ctxmenu::CanUndoDelete(command.commandFlags, command.hr);
+    if (!allowUndo && !g_searching) return;
+    const auto changes = before.AfterDelete(before.paths);
     UndoOp op{ UndoOp::Trash };
-    for (auto& p : paths) if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) op.items.push_back({ p, L"" });
-    if (!op.items.empty()) PushUndo(std::move(op));
+    if (allowUndo) {
+        op.deleted = before.Restorable(changes.retained);
+        op.waitUntil = GetTickCount64() + 5000;
+        if (op.deleted.size() != before.paths.size()) Flash(L"部分项目无法核实文件身份，无法通过访达撤销。");
+    }
+    if (g_searching) {
+        op.query = g_search.text;
+        op.scope = SearchFolder();
+        if (command.hr == S_OK && !changes.retained.empty()) {
+            g_pendingDeletes.Track(before, changes.retained);
+            WatchPendingTrash();
+            // 补查首次检测到注册完成之间的变化。后续检查由目录通知触发。
+            SetTimer(g_hwnd, T_TRASH, 150, nullptr);
+        }
+        auto retained = CurrentSelection();
+        for (const auto& path : before.paths) if (!changes.retained.contains(path)) retained.erase(path);
+        RunSearch(true, std::move(retained));
+    }
+    if (!op.deleted.empty()) PushUndo(std::move(op));
 }
 
 static std::wstring LowerPath(std::wstring s) { for (auto& c : s) c = towlower(c); return s; }
 
-// Procura na Lixeira os itens que vieram de `originals` (o mais recente de cada) e usa o "Restaurar"
-// do Windows neles: voltam para a pasta de onde saíram, com o nome de antes.
-static int RestoreFromBin(const std::vector<std::wstring>& originals) {
-    PROPERTYKEY kFrom{}, kDate{};
-    if (FAILED(PSGetPropertyKeyFromName(L"System.Recycle.DeletedFrom", &kFrom)) || FAILED(PSGetPropertyKeyFromName(L"System.Recycle.DateDeleted", &kDate))) return 0;
-    std::unordered_map<std::wstring, std::pair<ULONGLONG, PIDLIST_ABSOLUTE>> best;
-    std::unordered_set<std::wstring> want;
-    for (auto& o : originals) want.insert(LowerPath(o));
-    IShellItem* bin = nullptr;
-    if (FAILED(SHGetKnownFolderItem(FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&bin)))) return 0;
-    IEnumShellItems* en = nullptr;
-    if (SUCCEEDED(bin->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&en)))) {
-        IShellItem* it = nullptr;
-        while (en->Next(1, &it, nullptr) == S_OK) {
-            IShellItem2* i2 = nullptr;
-            if (SUCCEEDED(it->QueryInterface(IID_PPV_ARGS(&i2)))) {
-                PWSTR from = nullptr, name = nullptr;
-                if (SUCCEEDED(i2->GetString(kFrom, &from)) && SUCCEEDED(it->GetDisplayName(SIGDN_PARENTRELATIVEEDITING, &name))) {
-                    std::wstring key = LowerPath(Join(from, name));
-                    FILETIME ft{}; i2->GetFileTime(kDate, &ft);
-                    ULONGLONG t = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
-                    if (want.count(key)) {
-                        auto f = best.find(key);
-                        if (f == best.end() || t > f->second.first) {
-                            PIDLIST_ABSOLUTE pidl = nullptr;
-                            if (SUCCEEDED(SHGetIDListFromObject(it, &pidl))) {
-                                if (f != best.end()) CoTaskMemFree(f->second.second);
-                                best[key] = { t, pidl };
-                            }
-                        }
-                    }
-                }
-                if (from) CoTaskMemFree(from);
-                if (name) CoTaskMemFree(name);
-                i2->Release();
+struct TrashMatch {
+    std::wstring path;
+    std::unique_ptr<std::remove_pointer_t<PIDLIST_ABSOLUTE>, decltype(&CoTaskMemFree)> id{nullptr, CoTaskMemFree};
+    bool submitted = false;
+};
+
+// 只在撤销时枚举。原始路径筛选候选项，文件身份决定是否允许恢复。
+static bool FindTrashItems(const std::vector<finder_trash::DeletedItem>& deleted, std::vector<TrashMatch>& matches) {
+    PROPERTYKEY kFrom{};
+    if (FAILED(PSGetPropertyKeyFromName(L"System.Recycle.DeletedFrom", &kFrom))) return false;
+    std::map<std::wstring, size_t, finder_selection::PathLess> wanted;
+    for (size_t i = 0; i < deleted.size(); ++i)
+        if (!deleted[i].Matches(deleted[i].original)) wanted.emplace(deleted[i].original, i);
+    if (wanted.empty()) return true;
+    Microsoft::WRL::ComPtr<IShellItem> bin;
+    Microsoft::WRL::ComPtr<IEnumShellItems> en;
+    if (FAILED(SHGetKnownFolderItem(FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&bin))) ||
+        FAILED(bin->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&en)))) return false;
+    for (;;) {
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        const HRESULT next = en->Next(1, &item, nullptr);
+        if (next != S_OK) return next == S_FALSE;
+        Microsoft::WRL::ComPtr<IShellItem2> details;
+        if (FAILED(item.As(&details))) continue;
+        PWSTR from = nullptr, name = nullptr, file = nullptr;
+        if (SUCCEEDED(details->GetString(kFrom, &from)) && from && *from &&
+            SUCCEEDED(item->GetDisplayName(SIGDN_PARENTRELATIVEEDITING, &name)) && name) {
+            const auto it = wanted.find(Join(from, name));
+            if (it != wanted.end() && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &file)) && file && deleted[it->second].Matches(file)) {
+                auto& match = matches[it->second];
+                PIDLIST_ABSOLUTE id = nullptr;
+                if (match.path.empty()) SHGetIDListFromObject(item.Get(), &id);
+                match.path = file;
+                match.id.reset(id); // 同一身份有多个候选项时，拒绝猜测。
             }
-            it->Release();
         }
-        en->Release();
+        CoTaskMemFree(file);
+        CoTaskMemFree(name);
+        CoTaskMemFree(from);
     }
-    bin->Release();
-    if (best.empty()) return 0;
+}
+
+static void RestoreFromBin(UndoOp& op, std::vector<std::wstring>& restored) {
+    using finder_trash::RestoreResult;
+    std::vector<TrashMatch> matches(op.deleted.size());
+    if (!FindTrashItems(op.deleted, matches)) return;
     std::vector<PCIDLIST_ABSOLUTE> ids;
-    for (auto& [k, v] : best) ids.push_back(v.second);
-    int done = 0;
-    IShellItemArray* arr = nullptr;
-    if (SUCCEEDED(SHCreateShellItemArrayFromIDLists((UINT)ids.size(), ids.data(), &arr))) {
-        IContextMenu* cm = nullptr;
-        if (SUCCEEDED(arr->BindToHandler(nullptr, BHID_SFUIObject, IID_PPV_ARGS(&cm)))) {
-            HMENU m = CreatePopupMenu();
-            if (SUCCEEDED(cm->QueryContextMenu(m, 0, 1, 0x7FFF, CMF_NORMAL))) {
-                CMINVOKECOMMANDINFOEX ci{ sizeof(ci) };
-                ci.fMask = CMIC_MASK_UNICODE | CMIC_MASK_FLAG_NO_UI;
-                ci.hwnd = g_hwnd; ci.lpVerb = "undelete"; ci.lpVerbW = L"undelete"; ci.nShow = SW_SHOWNORMAL;
-                if (SUCCEEDED(cm->InvokeCommand((CMINVOKECOMMANDINFO*)&ci))) done = (int)ids.size();
-            }
-            DestroyMenu(m);
-            cm->Release();
-        }
-        arr->Release();
+    for (size_t i = 0; i < op.deleted.size(); ++i) {
+        auto& match = matches[i];
+        if (!match.id || !op.deleted[i].CanRestore(match.path)) continue;
+        match.submitted = true;
+        ids.push_back(match.id.get());
     }
-    for (auto& [k, v] : best) CoTaskMemFree(v.second);
-    return done;
+    Microsoft::WRL::ComPtr<IShellItemArray> arr;
+    Microsoft::WRL::ComPtr<IContextMenu> cm;
+    if (!ids.empty() && SUCCEEDED(SHCreateShellItemArrayFromIDLists((UINT)ids.size(), ids.data(), &arr)) &&
+        SUCCEEDED(arr->BindToHandler(nullptr, BHID_SFUIObject, IID_PPV_ARGS(&cm)))) {
+        HMENU menu = CreatePopupMenu();
+        if (menu && SUCCEEDED(cm->QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL))) {
+            CMINVOKECOMMANDINFOEX ci{sizeof(ci)};
+            ci.fMask = CMIC_MASK_UNICODE | CMIC_MASK_NOASYNC;
+            ci.hwnd = g_hwnd; ci.lpVerb = "undelete"; ci.lpVerbW = L"undelete"; ci.nShow = SW_SHOWNORMAL;
+            cm->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&ci));
+        }
+        if (menu) DestroyMenu(menu);
+    }
+    // 命令成功也可能只恢复了部分文件。只把原位置身份已核实的项目交给搜索视图。
+    const bool waiting = GetTickCount64() < op.waitUntil;
+    std::vector<finder_trash::DeletedItem> remaining;
+    for (size_t i = 0; i < op.deleted.size(); ++i) {
+        auto& item = op.deleted[i];
+        const auto& match = matches[i];
+        const auto result = item.AfterRestore(match.submitted, !match.path.empty(), waiting);
+        if (result == RestoreResult::Restored) restored.push_back(item.original);
+        if (result == RestoreResult::Retry) remaining.push_back(std::move(item));
+    }
+    op.deleted = std::move(remaining);
 }
 
 static void Undo() {
@@ -1698,12 +1888,14 @@ static void Undo() {
     g_undo.pop_back();
     if (op.kind == UndoOp::Rename) {
         while (!op.items.empty()) {
-            auto& [now, before] = op.items.back();
-            if (!MoveFileExW(now.c_str(), before.c_str(), 0)) {
+            const auto& item = op.items.back();
+            if (auto error = item.Undo()) {
                 PushUndo(std::move(op));
-                Flash(Tr(L"Não foi possível desfazer o novo nome"));
+                if (error == ERROR_FILE_INVALID) Flash(L"重命名后的项目已更换，无法撤销。");
+                else Flash(Tr(L"Não foi possível desfazer o novo nome"));
                 break;
             }
+            const auto& before = item.original;
             g_selectAfterReload = before.substr(before.find_last_of(L'\\') + 1);
             op.items.pop_back();
         }
@@ -1711,17 +1903,30 @@ static void Undo() {
         return;
     }
     std::vector<std::wstring> orig;
-    for (auto& [o, _] : op.items) orig.push_back(o);
-    int n = RestoreFromBin(orig);
-    if (n == 0) { Flash(Tr(L"Os itens não estão mais na Lixeira")); return; }
+    RestoreFromBin(op, orig);
+    const bool refreshSearch = g_searching && op.query == g_search.text && op.scope == SearchFolder();
+    if (!op.deleted.empty()) {
+        PushUndo(std::move(op));
+        Flash(L"部分项目仍在处理或原位置已被占用，请稍后再次撤销。");
+    } else if (orig.empty()) {
+        Flash(Tr(L"Os itens não estão mais na Lixeira"));
+    }
+    if (refreshSearch) {
+        RunSearch(true, {}, std::move(orig));
+        return;
+    }
     if (orig.size() == 1 && SamePath(Parent(orig[0]), g_folder)) g_selectAfterReload = orig[0].substr(orig[0].find_last_of(L'\\') + 1);
     Reload();
 }
 
 static void NewFolder() {
+    if (g_folder.empty()) { Flash(L"请先打开文件夹"); return; }
     std::wstring base = Tr(L"Nova pasta"), name = base;
     for (int k = 2; GetFileAttributesW(Join(g_folder, name).c_str()) != INVALID_FILE_ATTRIBUTES; k++) name = base + L" " + std::to_wstring(k);
-    if (!CreateDirectoryW(Join(g_folder, name).c_str(), nullptr)) { Flash(Tr(L"Não foi possível criar a pasta (erro ") + std::to_wstring(GetLastError()) + L")"); return; }
+    if (!CreateDirectoryW(Join(g_folder, name).c_str(), nullptr)) {
+        Flash(Tr(L"Não foi possível criar a pasta (erro ") + std::to_wstring(GetLastError()) + L")");
+        return;
+    }
     g_search.SetText(L"", false);
     g_selectAfterReload = name;
     g_renameAfterReload = true;
@@ -1755,6 +1960,7 @@ static void AttachDragImage(IDataObject* d, const std::wstring& path, int count)
 }
 
 static void StartDragOut() {
+    if (finder_selection::IndexOf(g_items, g_pressPath, &Entry::path) < 0) return;
     auto paths = SelectedPaths();
     if (paths.empty()) return;
     IDataObject* d = nullptr;
@@ -1840,7 +2046,8 @@ struct Palette {
 static Palette ColorsBase();
 static Palette Colors() {  // Tahoe: o fundo da janela leva 10 % da cor do papel de parede (tahoe::Tint)
     Palette p = ColorsBase();
-    if (g_tahoe && tahoe::Golden()) p.content = g_dark ? D2D1::ColorF(30 / 255.f, 30 / 255.f, 30 / 255.f, 1) : D2D1::ColorF(1, 1, 1, 1);  // Golden Gate: branco puro (medido)
+    if (g_tahoe && tahoe::Golden())  // Golden Gate: branco puro (medido)
+        p.content = g_dark ? D2D1::ColorF(30 / 255.f, 30 / 255.f, 30 / 255.f, 1) : D2D1::ColorF(1, 1, 1, 1);
     else if (g_tahoe) p.content = tahoe::Tint(p.content);
     p.accent = tahoe::Accent(false);  // Ajustes > Aparência > Cor de destaque (seleção, ícones da barra lateral...)
     if (!g_tahoe && tahoe::Leopard()) p.side = leopard::Sidebar(g_winActive, g_dark);  // Leopard: barra lateral azul-acinzentada, opaca
@@ -2095,7 +2302,6 @@ static bool PngPixels(const std::wstring& file, std::vector<BYTE>& out, UINT& w,
     return ok;
 }
 
-
 // Tahoe: as pastas são os PNG do tema MacTahoe em icones\tahoe (tools\icones-mactahoe.ps1), um por pasta
 // especial (o mesmo símbolo que o desenho do Sequoia grava na pasta). Sem o arquivo, segue o desenho.
 // Leopard: desenha icones\leopard\<nome>.png (tools\icones-leopard.py) em `box`. Os PNGs têm 10 % de margem de cada
@@ -2297,9 +2503,16 @@ static void DrawDocument(ID2D1DeviceContext* dc, D2D1_RECT_F box, const std::wst
     }
     wchar_t glyph = 0;
     D2D1_COLOR_F gc = D2D1::ColorF(0.45f, 0.45f, 0.48f);
-    if (is({ L"wav", L"mp3", L"flac", L"aac", L"m4a", L"ogg", L"aif", L"aiff", L"wma", L"mid", L"midi" })) { glyph = 0xE8D6; gc = D2D1::ColorF(0.93f, 0.27f, 0.45f); }
-    else if (is({ L"mp4", L"mov", L"mkv", L"avi", L"webm", L"wmv", L"m4v" })) { glyph = 0xE714; gc = D2D1::ColorF(0.35f, 0.45f, 0.95f); }
-    else if (is({ L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"heic", L"tif", L"tiff", L"svg", L"ico" })) { glyph = 0xE91B; gc = D2D1::ColorF(0.25f, 0.62f, 0.95f); }
+    if (is({ L"wav", L"mp3", L"flac", L"aac", L"m4a", L"ogg", L"aif", L"aiff", L"wma", L"mid", L"midi" })) {
+        glyph = 0xE8D6;
+        gc = D2D1::ColorF(0.93f, 0.27f, 0.45f);
+    } else if (is({ L"mp4", L"mov", L"mkv", L"avi", L"webm", L"wmv", L"m4v" })) {
+        glyph = 0xE714;
+        gc = D2D1::ColorF(0.35f, 0.45f, 0.95f);
+    } else if (is({ L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"heic", L"tif", L"tiff", L"svg", L"ico" })) {
+        glyph = 0xE91B;
+        gc = D2D1::ColorF(0.25f, 0.62f, 0.95f);
+    }
     // extensão escrita (até 4 letras), como o Finder faz com tipos sem ícone próprio
     std::wstring label = ext.empty() ? L"" : ext.substr(0, 4);
     for (auto& ch : label) ch = (wchar_t)towupper(ch);
@@ -2307,7 +2520,8 @@ static void DrawDocument(ID2D1DeviceContext* dc, D2D1_RECT_F box, const std::wst
     float size = std::round(std::max(6.f, 0.15f * S));
     if (!g_tfDocExt || g_tfDocExtSize != size) {
         if (g_tfDocExt) g_tfDocExt->Release();
-        gfx::dw->CreateTextFormat(g_uiFamily.c_str(), nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &g_tfDocExt);
+        gfx::dw->CreateTextFormat(g_uiFamily.c_str(), nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                                  DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &g_tfDocExt);
         g_tfDocExt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         g_tfDocExt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         g_tfDocExtSize = size;
@@ -2318,7 +2532,8 @@ static void DrawDocument(ID2D1DeviceContext* dc, D2D1_RECT_F box, const std::wst
         float gs = std::round(0.34f * S);
         if (!tfGlyph || tfGlyphSize != gs) {
             if (tfGlyph) tfGlyph->Release();
-            gfx::dw->CreateTextFormat(g_iconFamily.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, gs, L"pt-br", &tfGlyph);
+            gfx::dw->CreateTextFormat(g_iconFamily.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                      DWRITE_FONT_STRETCH_NORMAL, gs, L"pt-br", &tfGlyph);
             tfGlyph->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             tfGlyph->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             tfGlyphSize = gs;
@@ -2336,9 +2551,18 @@ static void DrawDocument(ID2D1DeviceContext* dc, D2D1_RECT_F box, const std::wst
 
 static void DrawLights(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br) {
     // cores do macOS medidas na referência: preenchimento e aro de 0,5 pt um tom abaixo
-    static const D2D1_COLOR_F fill_c[3] = { D2D1::ColorF(1.0f, 0.373f, 0.345f), D2D1::ColorF(0.996f, 0.737f, 0.180f), D2D1::ColorF(0.157f, 0.784f, 0.251f) }; const D2D1_COLOR_F* fill = semaforo::Pick(fill_c, semaforo::FILL);
-    static const D2D1_COLOR_F ring_c[3] = { D2D1::ColorF(0.886f, 0.275f, 0.247f), D2D1::ColorF(0.882f, 0.631f, 0.086f), D2D1::ColorF(0.071f, 0.675f, 0.157f) }; const D2D1_COLOR_F* ring = semaforo::Pick(ring_c, semaforo::RING);
-    static const D2D1_COLOR_F glyph_c[3] = { D2D1::ColorF(0.302f, 0.0f, 0.0f), D2D1::ColorF(0.600f, 0.341f, 0.0f), D2D1::ColorF(0.0f, 0.396f, 0.0f) }; const D2D1_COLOR_F* glyph = semaforo::Pick(glyph_c, semaforo::GLYPH);
+    static const D2D1_COLOR_F fill_c[3] = {
+        D2D1::ColorF(1.0f, 0.373f, 0.345f), D2D1::ColorF(0.996f, 0.737f, 0.180f), D2D1::ColorF(0.157f, 0.784f, 0.251f)
+    };
+    const D2D1_COLOR_F* fill = semaforo::Pick(fill_c, semaforo::FILL);
+    static const D2D1_COLOR_F ring_c[3] = {
+        D2D1::ColorF(0.886f, 0.275f, 0.247f), D2D1::ColorF(0.882f, 0.631f, 0.086f), D2D1::ColorF(0.071f, 0.675f, 0.157f)
+    };
+    const D2D1_COLOR_F* ring = semaforo::Pick(ring_c, semaforo::RING);
+    static const D2D1_COLOR_F glyph_c[3] = {
+        D2D1::ColorF(0.302f, 0.0f, 0.0f), D2D1::ColorF(0.600f, 0.341f, 0.0f), D2D1::ColorF(0.0f, 0.396f, 0.0f)
+    };
+    const D2D1_COLOR_F* glyph = semaforo::Pick(glyph_c, semaforo::GLYPH);
     bool lit = g_winActive || g_hoverLights;
     ID2D1Factory* f = nullptr; dc->GetFactory(&f);
     for (int k = 0; k < 3; k++) {
@@ -2419,15 +2643,23 @@ static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
                 std::wstring up = s.label;
                 for (auto& ch : up) ch = towupper(ch);
                 br->SetColor(D2D1::ColorF(96 / 255.f, 110 / 255.f, 128 / 255.f, 1));
-                dc->DrawTextW(up.c_str(), (UINT32)up.size(), g_tfSideHdr, D2D1::RectF(21 + dx, y + 8 + SideHeaderGap(k), Lay::SIDEBAR_W - 30, y + SideRowH(k)), br);
+                dc->DrawTextW(up.c_str(), (UINT32)up.size(), g_tfSideHdr,
+                              D2D1::RectF(21 + dx, y + 8 + SideHeaderGap(k), Lay::SIDEBAR_W - 30, y + SideRowH(k)), br);
                 float tcx = 13 + dx, tcy = y + 14 + SideHeaderGap(k);
                 ID2D1Factory* fac = nullptr; dc->GetFactory(&fac);
                 ID2D1PathGeometry* tri = nullptr;
                 if (fac && SUCCEEDED(fac->CreatePathGeometry(&tri))) {
                     ID2D1GeometrySink* sk = nullptr;
                     if (SUCCEEDED(tri->Open(&sk))) {
-                        if (s.collapsed) { sk->BeginFigure({ tcx - 2, tcy - 4 }, D2D1_FIGURE_BEGIN_FILLED); sk->AddLine({ tcx + 3, tcy }); sk->AddLine({ tcx - 2, tcy + 4 }); }
-                        else { sk->BeginFigure({ tcx - 4, tcy - 2 }, D2D1_FIGURE_BEGIN_FILLED); sk->AddLine({ tcx + 4, tcy - 2 }); sk->AddLine({ tcx, tcy + 3 }); }
+                        if (s.collapsed) {
+                            sk->BeginFigure({ tcx - 2, tcy - 4 }, D2D1_FIGURE_BEGIN_FILLED);
+                            sk->AddLine({ tcx + 3, tcy });
+                            sk->AddLine({ tcx - 2, tcy + 4 });
+                        } else {
+                            sk->BeginFigure({ tcx - 4, tcy - 2 }, D2D1_FIGURE_BEGIN_FILLED);
+                            sk->AddLine({ tcx + 4, tcy - 2 });
+                            sk->AddLine({ tcx, tcy + 3 });
+                        }
                         sk->EndFigure(D2D1_FIGURE_END_CLOSED); sk->Close(); sk->Release();
                         br->SetColor(D2D1::ColorF(0.42f, 0.45f, 0.50f, 1));
                         dc->FillGeometry(tri, br);
@@ -2437,7 +2669,8 @@ static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
                 if (fac) fac->Release();
                 continue;  // Leopard: sem a seta da direita (o triângulo é este)
             } else
-            dc->DrawTextW(s.label.c_str(), (UINT32)s.label.size(), g_tfSideHdr, D2D1::RectF(16 + dx, y + 8 + SideHeaderGap(k), Lay::SIDEBAR_W - 30, y + SideRowH(k)), br);
+            dc->DrawTextW(s.label.c_str(), (UINT32)s.label.size(), g_tfSideHdr,
+                          D2D1::RectF(16 + dx, y + 8 + SideHeaderGap(k), Lay::SIDEBAR_W - 30, y + SideRowH(k)), br);
             if (k == g_hoverSide) {  // seta para recolher/expandir, só ao passar o mouse
                 float cx = Lay::SIDEBAR_W - 20, cy = y + 14 + SideHeaderGap(k);
                 if (s.collapsed) { Line(dc, br, cx - 1.5f, cy - 3.5f, cx + 2, cy, 1.4f); Line(dc, br, cx + 2, cy, cx - 1.5f, cy + 3.5f, 1.4f); }
@@ -2591,11 +2824,16 @@ static void DrawToolbar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
         bool enabled = k == TB_BACK ? (g_searching || !g_back.empty()) : k == TB_FWD ? !g_fwd.empty()
                      : (k == TB_SHARE || k == TB_TRASH || k == TB_TAG) ? selCount > 0 : true;  // pedem seleção
         bool current = WideToolbar() && ((k == TB_V_ICONS && g_view == View::Icons) || (k == TB_V_LIST && g_view == View::List) ||
-                                         (k == TB_V_COLS && g_view == View::Columns) || (k == TB_V_GALLERY && g_view == View::Gallery));  // visão atual destacada
+                                         (k == TB_V_COLS && g_view == View::Columns) ||
+                                         (k == TB_V_GALLERY && g_view == View::Gallery));  // visão atual destacada
         if (leo) current = WideToolbar() && ((k == TB_V_ICONS && g_view == View::Icons) || (k == TB_V_LIST && g_view == View::List && !g_coverFlow) ||
                                              (k == TB_V_COLS && g_view == View::Columns) || (k == TB_V_GALLERY && (g_view == View::Gallery || g_coverFlow)));
         if (leo) {  // Leopard: a moldura já foi desenhada; o ícone escuro (branco no modo atual), apertado escurece
-            if (enabled && g_pressTool == k) { br->SetColor(D2D1::ColorF(0, 0, 0, 0.18f)); dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 1, Lay::TOOL_CY - 10, r.right - 1, Lay::TOOL_CY + 10), 3, 3), br); }
+            if (enabled && g_pressTool == k) {
+                br->SetColor(D2D1::ColorF(0, 0, 0, 0.18f));
+                dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(r.left + 1, Lay::TOOL_CY - 10, r.right - 1, Lay::TOOL_CY + 10), 3, 3), br);
+            }
             br->SetColor(current ? D2D1::ColorF(1, 1, 1, 0.95f) : enabled ? D2D1::ColorF(0.05f, 0.05f, 0.05f, 0.95f) : D2D1::ColorF(0, 0, 0, 0.30f));
             DrawToolIcon(dc, k, r, br);
             continue;
@@ -2635,7 +2873,11 @@ static void DrawToolbar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
         dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfTitle, D2D1::RectF(x0 + 20, 0, x0 + 20 + tw + 4, 22), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         {   // a pílula oval de mostrar/ocultar a barra de ferramentas no canto direito do título (captura do 10.5)
             D2D1_RECT_F pr = D2D1::RectF(s.width - 31, 6, s.width - 9, 16);
-            D2D1_GRADIENT_STOP st[3] = { { 0, D2D1::ColorF(0.99f, 0.99f, 0.99f) }, { 0.5f, D2D1::ColorF(0.86f, 0.86f, 0.86f) }, { 1, D2D1::ColorF(0.97f, 0.97f, 0.97f) } };
+            D2D1_GRADIENT_STOP st[3] = {
+                { 0, D2D1::ColorF(0.99f, 0.99f, 0.99f) },
+                { 0.5f, D2D1::ColorF(0.86f, 0.86f, 0.86f) },
+                { 1, D2D1::ColorF(0.97f, 0.97f, 0.97f) }
+            };
             ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
             if (SUCCEEDED(dc->CreateGradientStopCollection(st, 3, &gs)) &&
                 SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, pr.top }, { 0, pr.bottom }), gs, &lb)))
@@ -2652,7 +2894,9 @@ static void DrawToolbar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
     std::wstring title = CurrentTitle();
     float titleRight = ToolRect(TB_V_ICONS).left - 12;
     br->SetColor(pal.text);
-    dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfTitle, D2D1::RectF(tx + (g_hoverTitle ? 25 : 0), Lay::TOOL_CY - 13, titleRight, Lay::TOOL_CY + 13), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfTitle,
+                  D2D1::RectF(tx + (g_hoverTitle ? 25 : 0), Lay::TOOL_CY - 13, titleRight, Lay::TOOL_CY + 13),
+                  br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
     if (!SearchExpanded()) return;
@@ -2715,7 +2959,11 @@ static void DrawDrive(ID2D1DeviceContext* dc, D2D1_RECT_F box, ID2D1SolidColorBr
     br->SetColor(D2D1::ColorF(0, 0, 0, 0.18f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left, r.top + w * 0.02f, r.right, r.bottom + w * 0.02f), rad, rad), br);
     ID2D1GradientStopCollection* stops = nullptr;
-    D2D1_GRADIENT_STOP gs[3] = { { 0, D2D1::ColorF(0.93f, 0.93f, 0.94f) }, { 0.62f, D2D1::ColorF(0.80f, 0.80f, 0.82f) }, { 1, D2D1::ColorF(0.62f, 0.62f, 0.65f) } };
+    D2D1_GRADIENT_STOP gs[3] = {
+        { 0, D2D1::ColorF(0.93f, 0.93f, 0.94f) },
+        { 0.62f, D2D1::ColorF(0.80f, 0.80f, 0.82f) },
+        { 1, D2D1::ColorF(0.62f, 0.62f, 0.65f) }
+    };
     dc->CreateGradientStopCollection(gs, 3, &stops);
     ID2D1LinearGradientBrush* lg = nullptr;
     dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ cx, r.top }, { cx, r.bottom }), stops, &lg);
@@ -2735,10 +2983,10 @@ static void DrawDrive(ID2D1DeviceContext* dc, D2D1_RECT_F box, ID2D1SolidColorBr
 static bool g_thumbFading;                       // algum fade em curso: o WM_PAINT pede o próximo quadro
 static double NowMs() { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return t.QuadPart * 1000.0 / f.QuadPart; }
 static float ThumbAlpha(const std::wstring& key) {
-    auto b = g_imgBorn.find(key);
-    if (b == g_imgBorn.end()) return 1.f;
-    float a = (float)((NowMs() - b->second) / 150.0);
-    if (a >= 1) { g_imgBorn.erase(b); return 1.f; }
+    auto& born = g_images.Born(key);
+    if (born == 0) return 1.f;
+    float a = (float)((NowMs() - born) / 150.0);
+    if (a >= 1) { born = 0; return 1.f; }
     g_thumbFading = true;
     a = std::max(a, 0.f);
     return a * (2 - a);  // desacelera no fim
@@ -2759,15 +3007,14 @@ static void DrawEntryIcon(ID2D1DeviceContext* dc, const Entry& e, D2D1_RECT_F ir
     if (!g_showThumbs && !IsAppFile(e)) { DrawDocument(dc, ir, e.name, br); return; }  // "Mostrar prévia do ícone" desligado
     float icon = ir.right - ir.left;
     std::wstring key = e.Key();
-    auto it = g_images.find(key);
-    if (it != g_images.end() && it->second) {
-        auto sz = it->second->GetPixelSize();
+    if (auto* bitmap = g_images.Get(key)) {
+        auto sz = bitmap->GetPixelSize();
         float k = std::min(icon / sz.width, icon / sz.height);
         float w = sz.width * k, h = sz.height * k;
         float cx = (ir.left + ir.right) / 2;
         D2D1_RECT_F dst{ cx - w / 2, ir.bottom - h, cx + w / 2, ir.bottom };  // apoiado na base, como no Finder
         if (g_view != View::Icons) { float cy = (ir.top + ir.bottom) / 2; dst = { cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2 }; }
-        dc->DrawBitmap(it->second, dst, ThumbAlpha(key), D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        dc->DrawBitmap(bitmap, dst, ThumbAlpha(key), D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
     } else if (auto kd = g_kinds.find(key); kd != g_kinds.end()) {
         if (kd->second == thumbs::KIND_FOLDER) DrawFolder(dc, ir, 0, br);
         else DrawDocument(dc, ir, e.name, br);
@@ -2787,14 +3034,13 @@ static void DrawBigIcon(ID2D1DeviceContext* dc, const Entry& e, D2D1_RECT_F box,
     if (e.dir && !e.emblem && g_tahoe && pastacor::DrawColor(dc, tahoe::FolderColor(), box, g_tahoe)) return;
     if (e.dir) { DrawFolder(dc, box, e.emblem, br); return; }
     std::wstring big = e.Key() + L"|G";
-    auto it = g_images.find(big);
-    if (it != g_images.end() && it->second) {
-        auto sz = it->second->GetPixelSize();
+    if (auto* bitmap = g_images.Get(big)) {
+        auto sz = bitmap->GetPixelSize();
         float k = std::min((box.right - box.left) / sz.width, (box.bottom - box.top) / sz.height);
         float w = sz.width * k, h = sz.height * k, cx = (box.left + box.right) / 2, cy = (box.top + box.bottom) / 2;
         float a = ThumbAlpha(big);
         if (a < 1) DrawEntryIcon(dc, e, box, br);  // a grande entra por cima da pequena
-        dc->DrawBitmap(it->second, D2D1::RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), a, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        dc->DrawBitmap(bitmap, D2D1::RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), a, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         return;
     }
     DrawEntryIcon(dc, e, box, br);  // enquanto não chega (ou se não houver miniatura)
@@ -2890,7 +3136,8 @@ static void DrawListHeader(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Soli
         dc->DrawLine({ Lay::SIDEBAR_W, bottom - 0.5f }, { s.width, bottom - 0.5f }, br, 1);
         static IDWriteTextFormat* tfH = [] {
             IDWriteTextFormat* f = nullptr;
-            gfx::dw->CreateTextFormat(g_uiFamily.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11, L"zh-CN", &f);
+            gfx::dw->CreateTextFormat(g_uiFamily.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                      DWRITE_FONT_STRETCH_NORMAL, 11, L"zh-CN", &f);
             if (f) { f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
             return f;
         }();
@@ -2910,8 +3157,15 @@ static void DrawListHeader(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Soli
                 if (f && SUCCEEDED(f->CreatePathGeometry(&g))) {
                     ID2D1GeometrySink* sk = nullptr;
                     if (SUCCEEDED(g->Open(&sk))) {
-                        if (g_sortAsc) { sk->BeginFigure({ ax - 3.5f, cy + 2 }, D2D1_FIGURE_BEGIN_FILLED); sk->AddLine({ ax + 3.5f, cy + 2 }); sk->AddLine({ ax, cy - 2.5f }); }
-                        else { sk->BeginFigure({ ax - 3.5f, cy - 2 }, D2D1_FIGURE_BEGIN_FILLED); sk->AddLine({ ax + 3.5f, cy - 2 }); sk->AddLine({ ax, cy + 2.5f }); }
+                        if (g_sortAsc) {
+                            sk->BeginFigure({ ax - 3.5f, cy + 2 }, D2D1_FIGURE_BEGIN_FILLED);
+                            sk->AddLine({ ax + 3.5f, cy + 2 });
+                            sk->AddLine({ ax, cy - 2.5f });
+                        } else {
+                            sk->BeginFigure({ ax - 3.5f, cy - 2 }, D2D1_FIGURE_BEGIN_FILLED);
+                            sk->AddLine({ ax + 3.5f, cy - 2 });
+                            sk->AddLine({ ax, cy + 2.5f });
+                        }
                         sk->EndFigure(D2D1_FIGURE_END_CLOSED); sk->Close(); sk->Release();
                         br->SetColor(D2D1::ColorF(0.25f, 0.25f, 0.25f));
                         dc->FillGeometry(g, br);
@@ -2946,7 +3200,8 @@ static void DrawListHeader(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Soli
         br->SetColor(c.id == SORT_NAME ? pal.text : pal.text2);  // como no Finder: só o título da primeira coluna em destaque
         D2D1_RECT_F r{ c.l, top, c.r, bottom };
         if (c.right) r.right -= 14;  // espaço da seta
-        dc->DrawTextW(c.title, (UINT32)wcslen(c.title), c.right ? g_tfHeaderR : c.id == SORT_NAME ? g_tfHeader : g_tfHeaderL, r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(c.title, (UINT32)wcslen(c.title), c.right ? g_tfHeaderR : c.id == SORT_NAME ? g_tfHeader : g_tfHeaderL,
+                      r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (active) {  // seta ˄/˅ do lado direito da coluna
             float ax = c.right ? c.r - 6 : c.r - 12, cy = (top + bottom) / 2;
             br->SetColor(pal.text2);
@@ -2970,15 +3225,18 @@ static void DrawListRows(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
     D2D1_COLOR_F stripe = g_dark ? D2D1::ColorF(1, 1, 1, 0.035f) : D2D1::ColorF(0, 0, 0, 0.03f);
     const bool leo = tahoe::Leopard();
     if (leo) stripe = D2D1::ColorF(237 / 255.f, 243 / 255.f, 254 / 255.f);  // Leopard: as listras azul-claras do 10.5
-    int n = 0;
-    float lastBottom = 0;
-    for (auto& row : g_rows) {
-        lastBottom = row.y + row.h;
-        if (row.y + row.h + dy < (g_itemsScene ? 0.f : c.top) || row.y + dy > c.bottom) { if (row.item >= 0) n++; continue; }
+    const float lastBottom = g_rows.empty() ? 0.f : g_rows.back().y + g_rows.back().h;
+    const float clipTop = (g_itemsScene ? 0.f : c.top) - dy;
+    auto first = std::lower_bound(g_rows.begin(), g_rows.end(), clipTop,
+        [](const ListRow& row, float y) { return row.y + row.h < y; });
+    int n = first != g_rows.end() ? first->stripe : g_rows.empty() ? 0 : g_rows.back().stripe + 1;
+    for (auto it = first; it != g_rows.end() && it->y + dy <= c.bottom; ++it) {
+        const auto& row = *it;
         float top = row.y + dy, bottom = top + row.h;
         if (row.item < 0) {  // título do grupo
             br->SetColor(pal.text2);
-            dc->DrawTextW(row.title.c_str(), (UINT32)row.title.size(), g_tfGroup, D2D1::RectF(k.nameL + 4, top + 14, k.nameR, bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->DrawTextW(row.title.c_str(), (UINT32)row.title.size(), g_tfGroup,
+                          D2D1::RectF(k.nameL + 4, top + 14, k.nameR, bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             n = 0;
             continue;
         }
@@ -3003,7 +3261,8 @@ static void DrawListRows(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
         n++;
         DrawItemIcon(dc, i, ToView(IconDoc(i)), br);
         D2D1_COLOR_F main = selActive ? D2D1::ColorF(1, 1, 1, 1) : pal.text;
-        D2D1_COLOR_F second = selActive ? D2D1::ColorF(1, 1, 1, 0.85f) : leo ? D2D1::ColorF(0, 0, 0, 0.85f) : pal.text2;  // Leopard: todas as colunas em preto (captura do 10.5)
+        // Leopard: todas as colunas em preto (captura do 10.5)
+        D2D1_COLOR_F second = selActive ? D2D1::ColorF(1, 1, 1, 0.85f) : leo ? D2D1::ColorF(0, 0, 0, 0.85f) : pal.text2;
         if (i != g_renameIdx) {
             auto lr = ToView(LabelDoc(i));
             float dots = TagDotsWidth(e.tags);
@@ -3052,7 +3311,8 @@ template <class Sel>
 static void DrawColumn(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br, float x,
                        const std::vector<Entry>& items, float scroll, Sel selected, bool active, int skipLabel) {
     auto c = ContentRect();
-    for (size_t j = 0; j < items.size(); j++) {
+    const auto first = static_cast<size_t>(std::max(0.f, (scroll - 4) / ColLay::ROW_H - 1));
+    for (size_t j = first; j < items.size(); j++) {
         float top = c.top + 4 + j * ColLay::ROW_H - scroll;
         if (top + ColLay::ROW_H < c.top) continue;
         if (top > c.bottom) break;
@@ -3073,7 +3333,9 @@ static void DrawColumn(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
         float dots = TagDotsWidth(e.tags);
         if ((int)j != skipLabel) {
             br->SetColor(blue ? D2D1::ColorF(1, 1, 1, 1) : pal.text);
-            dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfRow, D2D1::RectF(x + (g_colIcons ? 35 : 14), top, x + ColLay::COL_W - 22 - (dots ? dots + 6 : 0), top + ColLay::ROW_H), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfRow,
+                          D2D1::RectF(x + (g_colIcons ? 35 : 14), top, x + ColLay::COL_W - 22 - (dots ? dots + 6 : 0), top + ColLay::ROW_H),
+                          br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         if (dots) DrawTagDots(dc, br, x + ColLay::COL_W - 24 - dots, cy, e.tags, sel ? (blue ? pal.accent : pal.inactiveSel) : pal.content);
         if (e.dir) {
@@ -3092,12 +3354,15 @@ static void DrawPreview(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
     DrawBigIcon(dc, e, D2D1::RectF(cx - size / 2, top, cx + size / 2, top + size), br);
     float y = top + size + 16;
     br->SetColor(pal.text);
-    dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfPreviewName, D2D1::RectF(area.left + 16, y, area.right - 16, y + 40), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfPreviewName,
+                  D2D1::RectF(area.left + 16, y, area.right - 16, y + 40), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     std::wstring info = e.dir ? KindName(e) : KindName(e) + L" · " + SizeText(e);  // pasta: sem o "--"
     std::wstring date = Tr(L"Modificado: ") + DateText(e.mtime);
     br->SetColor(pal.text2);
-    dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo, D2D1::RectF(area.left + 12, y + 42, area.right - 12, y + 60), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    dc->DrawTextW(date.c_str(), (UINT32)date.size(), g_tfPreviewInfo, D2D1::RectF(area.left + 12, y + 60, area.right - 12, y + 78), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo,
+                  D2D1::RectF(area.left + 12, y + 42, area.right - 12, y + 60), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawTextW(date.c_str(), (UINT32)date.size(), g_tfPreviewInfo,
+                  D2D1::RectF(area.left + 12, y + 60, area.right - 12, y + 78), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 static void DrawColumnsView(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br) {
@@ -3123,7 +3388,8 @@ static void DrawColumnsView(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Sol
 // ---- Cover Flow (Leopard): fundo preto, a capa escolhida de frente no meio, as outras giradas ~70° para os lados
 // (perspectiva de verdade: efeito 3D do Direct2D sobre o desenho do ícone/miniatura), reflexo no chão que some,
 // o nome e o tipo em branco embaixo e a barra de rolagem escura. Clicar numa capa escolhe o item.
-static IDWriteTextFormat* Format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT para, bool wrap);  // mais abaixo
+static IDWriteTextFormat* Format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight,
+                                DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT para, bool wrap);  // mais abaixo
 static float CoverFlowH() {
     if (!g_coverFlow || g_view != View::List || g_tahoe || !tahoe::Leopard()) return 0;
     auto s = ClientDip();
@@ -3169,7 +3435,8 @@ static void DrawCoverFlow(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br) {
     {   // preto com um véu cinza bem leve embaixo
         D2D1_GRADIENT_STOP st[2] = { { 0, D2D1::ColorF(0, 0, 0, 1) }, { 1, D2D1::ColorF(0.10f, 0.10f, 0.11f, 1) } };
         ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
-        if (SUCCEEDED(dc->CreateGradientStopCollection(st, 2, &gs)) && SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, pr.top }, { 0, pr.bottom }), gs, &lb)))
+        if (SUCCEEDED(dc->CreateGradientStopCollection(st, 2, &gs)) &&
+            SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, pr.top }, { 0, pr.bottom }), gs, &lb)))
             dc->FillRectangle(pr, lb);
         if (lb) lb->Release();
         if (gs) gs->Release();
@@ -3196,7 +3463,8 @@ static void DrawCoverFlow(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br) {
             ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
             if (SUCCEEDED(dc->CreateGradientStopCollection(st, 2, &gs)) &&
                 SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, floorY }, { 0, floorY + S * 0.45f }), gs, &lb))) {
-                dc->PushLayer(D2D1::LayerParameters(D2D1::RectF(pr.left, floorY, pr.right, pr.bottom), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 1, lb), nullptr);
+                dc->PushLayer(D2D1::LayerParameters(D2D1::RectF(pr.left, floorY, pr.right, pr.bottom), nullptr,
+                                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 1, lb), nullptr);
                 dc->SetTransform(D2D1::Matrix3x2F::Scale(1, -1, { 0, floorY }) * oldT);
                 dc->DrawImage(img, at, D2D1_INTERPOLATION_MODE_LINEAR);
                 dc->SetTransform(oldT);
@@ -3213,8 +3481,10 @@ static void DrawCoverFlow(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br) {
     if (fx) fx->Release();
     if (f >= 0) {  // nome e tipo da capa do meio
         const Entry& e = g_items[f];
-        static IDWriteTextFormat* tfN = Format(g_uiFamily.c_str(), 12, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-        static IDWriteTextFormat* tfK = Format(g_uiFamily.c_str(), 11, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        static IDWriteTextFormat* tfN = Format(g_uiFamily.c_str(), 12, DWRITE_FONT_WEIGHT_BOLD,
+                                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        static IDWriteTextFormat* tfK = Format(g_uiFamily.c_str(), 11, DWRITE_FONT_WEIGHT_NORMAL,
+                                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         float ty = pr.bottom - 52;
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.95f));
         dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), tfN, D2D1::RectF(pr.left + 20, ty, pr.right - 20, ty + 16), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -3260,7 +3530,8 @@ static void DrawGalleryView(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Sol
         }
         std::wstring info = (e.dir ? KindName(e) : KindName(e) + L" · " + SizeText(e)) + L" · " + DateText(e.mtime);
         br->SetColor(pal.text2);
-        dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo, D2D1::RectF(lr.left, lr.bottom + 2, lr.right, lr.bottom + 20), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo,
+                      D2D1::RectF(lr.left, lr.bottom + 2, lr.right, lr.bottom + 20), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
     // faixa de miniaturas
     int first = std::max(0, (int)(g_galleryX / GalLay::STEP) - 1);
@@ -3380,7 +3651,9 @@ static void DrawScrollbar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
             if (gs) gs->Release();
         };
         D2D1_RECT_F tr = D2D1::RectF(track.right - 15, track.top, track.right, track.bottom);
-        lin(tr, { { 0, D2D1::ColorF(0.80f, 0.80f, 0.80f, 1) }, { 0.35f, D2D1::ColorF(0.95f, 0.95f, 0.95f, 1) }, { 1, D2D1::ColorF(0.99f, 0.99f, 0.99f, 1) } }, 0);
+        lin(tr, { { 0, D2D1::ColorF(0.80f, 0.80f, 0.80f, 1) },
+                  { 0.35f, D2D1::ColorF(0.95f, 0.95f, 0.95f, 1) },
+                  { 1, D2D1::ColorF(0.99f, 0.99f, 0.99f, 1) } }, 0);
         br->SetColor(D2D1::ColorF(0, 0, 0, 0.18f));
         dc->FillRectangle(D2D1::RectF(tr.left, tr.top, tr.left + 1, tr.bottom), br);
         D2D1_RECT_F th = D2D1::RectF(tr.left + 1.5f, thumb.top + 1, tr.right - 1.5f, thumb.bottom - 1);
@@ -3438,8 +3711,6 @@ static void DrawSlider(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
 
 static std::wstring StatusText() {
     if (!g_flash.empty() && GetTickCount() - g_flashAt < 4000) return g_flash;
-    ULARGE_INTEGER freeBytes{};
-    wchar_t freeStr[64] = L"?";
     if (g_tagView >= 0) { int n = (int)g_items.size(); return std::to_wstring(n) + (n == 1 ? Tr(L" item") : Tr(L" itens")); }
     if (g_searching) {
         int n = (int)g_items.size(), sc = SelCount();
@@ -3450,7 +3721,18 @@ static std::wstring StatusText() {
         else if (n >= SEARCH_MAX) t += Tr(L" (limite)");
         return t;
     }
-    if (GetDiskFreeSpaceExW(g_folder.c_str(), &freeBytes, nullptr, nullptr)) StrFormatByteSizeW((LONGLONG)freeBytes.QuadPart, freeStr, 64);
+    static std::wstring lastFolder;
+    static ULONGLONG nextCheck;
+    static wchar_t freeStr[64] = L"?";
+    const auto now = GetTickCount64();
+    if (now >= nextCheck || g_folder != lastFolder) {
+        lastFolder = g_folder;
+        ULARGE_INTEGER freeBytes{};
+        wcscpy_s(freeStr, L"?");
+        if (!g_folder.empty() && GetDiskFreeSpaceExW(g_folder.c_str(), &freeBytes, nullptr, nullptr))
+            StrFormatByteSizeW((LONGLONG)freeBytes.QuadPart, freeStr, 64);
+        nextCheck = GetTickCount64() + 2000;
+    }
     int n = (int)g_items.size(), s = SelCount();
     wchar_t buf[200];
     if (s > 0) swprintf_s(buf, Tr(L"%d de %d selecionado%ls, %ls disponíveis"), s, n, s > 1 ? L"s" : L"", freeStr);
@@ -3508,7 +3790,8 @@ static void DrawPathBar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
         }
         float tx = ir.right + gap;
         br->SetColor(i + 1 == segs.size() ? pal.text : pal.text2);
-        dc->DrawTextW(seg.label.c_str(), (UINT32)seg.label.size(), g_tfPath, D2D1::RectF(tx, top, tx + seg.w + 2, top + Lay::PATH_H), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(seg.label.c_str(), (UINT32)seg.label.size(), g_tfPath,
+                      D2D1::RectF(tx, top, tx + seg.w + 2, top + Lay::PATH_H), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         seg.rect = { x - 2, top, tx + seg.w + 2, top + Lay::PATH_H };
         x = tx + seg.w;
         if (i + 1 < segs.size()) {
@@ -3603,12 +3886,10 @@ static void RunVerb(const char* verb);
 static ID2D1Bitmap* QlImage(const Entry& e) {  // miniatura grande, se já chegou (senão a pequena)
     if (e.dir || !g_showThumbs || g_kinds.count(e.Key())) return nullptr;
     for (auto key : { e.Key() + L"|G", e.Key() }) {
-        auto it = g_images.find(key);
-        if (it != g_images.end() && it->second) return it->second;
+        if (auto* bitmap = g_images.Get(key)) return bitmap;
     }
     return nullptr;
 }
-
 
 // Áudio e vídeo: tocam no próprio painel (media.cpp), com a barra de controles do Mac.
 static bool IsMediaFile(const Entry& e, bool* video = nullptr) {
@@ -3799,24 +4080,30 @@ static void QlToggle() {
     Invalidate();
 }
 
-static IDWriteTextFormat* Format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT para, bool wrap);
+static IDWriteTextFormat* Format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight,
+                                DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT para, bool wrap);
 // Mac OS X Leopard: o Quick Look do 10.5 — um HUD preto translúcido de cantos redondos com o fio claro, o título branco
 // no meio da faixa de cima, o X branco num círculo cinza à esquerda, a prévia no corpo e, nos vídeos, a barra escura com
 // ⏵ e a linha do tempo brancos. Desenho próprio (nada do Quick Look dos outros temas).
 static void DrawQuickLookLeopard(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Entry& e, D2D1_RECT_F r) {
     for (int k = 1; k <= 8; k++) {  // sombra
         br->SetColor(D2D1::ColorF(0, 0, 0, 0.035f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 2.f, r.top - k + 8, r.right + k * 2.f, r.bottom + k * 2.5f + 8), 10 + k * 2.f, 10 + k * 2.f), br);
+        dc->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(r.left - k * 2.f, r.top - k + 8, r.right + k * 2.f, r.bottom + k * 2.5f + 8),
+                              10 + k * 2.f, 10 + k * 2.f), br);
     }
     const float RR = 10;
     br->SetColor(D2D1::ColorF(0.07f, 0.07f, 0.08f, 0.88f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(r, RR, RR), br);
     br->SetColor(D2D1::ColorF(1, 1, 1, 0.30f));
     dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), RR - 0.5f, RR - 0.5f), br, 1);
-    static IDWriteTextFormat* tfT = Format(g_uiFamily.c_str(), 12, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    static IDWriteTextFormat* tfI = Format(g_uiFamily.c_str(), 11, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    static IDWriteTextFormat* tfT = Format(g_uiFamily.c_str(), 12, DWRITE_FONT_WEIGHT_NORMAL,
+                                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    static IDWriteTextFormat* tfI = Format(g_uiFamily.c_str(), 11, DWRITE_FONT_WEIGHT_NORMAL,
+                                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
     br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f));
-    dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), tfT, D2D1::RectF(r.left + 30, r.top, r.right - 30, r.top + QL_TITLE_H), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), tfT,
+                  D2D1::RectF(r.left + 30, r.top, r.right - 30, r.top + QL_TITLE_H), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     auto cr = QlCloseRect();
     float ccx = (cr.left + cr.right) / 2, ccy = (cr.top + cr.bottom) / 2;
     br->SetColor(D2D1::ColorF(0.42f, 0.42f, 0.44f, 1));
@@ -3909,7 +4196,9 @@ static void DrawQuickLookLeopard(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* b
         auto mr = QlMuteRect();
         float mcx = (mr.left + mr.right) / 2, mcy = (mr.top + mr.bottom) / 2;  // alto-falante
         dc->FillRectangle(D2D1::RectF(mcx - 6, mcy - 2.5f, mcx - 3, mcy + 2.5f), br);
-        Line(dc, br, mcx - 3, mcy - 2.5f, mcx + 1, mcy - 6, 1.6f); Line(dc, br, mcx + 1, mcy - 6, mcx + 1, mcy + 6, 1.6f); Line(dc, br, mcx + 1, mcy + 6, mcx - 3, mcy + 2.5f, 1.6f);
+        Line(dc, br, mcx - 3, mcy - 2.5f, mcx + 1, mcy - 6, 1.6f);
+        Line(dc, br, mcx + 1, mcy - 6, mcx + 1, mcy + 6, 1.6f);
+        Line(dc, br, mcx + 1, mcy + 6, mcx - 3, mcy + 2.5f, 1.6f);
         if (!media::Muted()) dc->DrawEllipse(D2D1::Ellipse({ mcx + 2, mcy }, 4.5f, 4.5f), br, 1.2f);
         double d = media::Duration(), t = media::Ended() ? d : media::Time();
         auto tr = QlTrackRect();
@@ -3970,7 +4259,9 @@ static void DrawQuickLook(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
     }
     for (int k = 1; k <= 10; k++) {  // sombra grande e suave, como as janelas do Mac
         br->SetColor(D2D1::ColorF(0, 0, 0, 0.03f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 2.5f, r.top - k * 1.5f + 10, r.right + k * 2.5f, r.bottom + k * 3.f + 10), 12 + k * 2.f, 12 + k * 2.f), br);
+        dc->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(r.left - k * 2.5f, r.top - k * 1.5f + 10, r.right + k * 2.5f, r.bottom + k * 3.f + 10),
+                              12 + k * 2.f, 12 + k * 2.f), br);
     }
     const bool gg = semaforo::Aqua();
     D2D1_COLOR_F bg = g_dark ? D2D1::ColorF(0.11f, 0.11f, 0.12f, 1) : D2D1::ColorF(0.97f, 0.97f, 0.975f, 1);
@@ -3981,7 +4272,8 @@ static void DrawQuickLook(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
         D2D1_COLOR_F f1 = g_dark ? D2D1::ColorF(0.13f, 0.13f, 0.14f, 1) : D2D1::ColorF(0.80f, 0.78f, 0.76f, 1);
         D2D1_GRADIENT_STOP st[3] = { { 0, bg }, { 0.45f, f1 }, { 1, bg } };
         ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
-        if (SUCCEEDED(dc->CreateGradientStopCollection(st, 3, &gs)) && SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, r.top }, { 0, r.top + QL_TITLE_H }), gs, &lb)))
+        if (SUCCEEDED(dc->CreateGradientStopCollection(st, 3, &gs)) &&
+            SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, r.top }, { 0, r.top + QL_TITLE_H }), gs, &lb)))
             dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left, r.top, r.right, r.top + QL_TITLE_H + 16), 16, 16), lb);
         if (lb) lb->Release();
         if (gs) gs->Release();
@@ -4028,10 +4320,12 @@ static void DrawQuickLook(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
         std::wstring title = g_qlMediaTitle.empty() ? e.label : g_qlMediaTitle;
         float y = art.bottom + 18;
         br->SetColor(pal.text);
-        dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfQlTitle, D2D1::RectF(body.left + 24, y, body.right - 24, y + 20), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfQlTitle,
+                      D2D1::RectF(body.left + 24, y, body.right - 24, y + 20), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (!g_qlMediaArtist.empty()) {
             br->SetColor(pal.text2);
-            dc->DrawTextW(g_qlMediaArtist.c_str(), (UINT32)g_qlMediaArtist.size(), g_tfQlArtist, D2D1::RectF(body.left + 24, y + 22, body.right - 24, y + 42), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->DrawTextW(g_qlMediaArtist.c_str(), (UINT32)g_qlMediaArtist.size(), g_tfQlArtist,
+                          D2D1::RectF(body.left + 24, y + 22, body.right - 24, y + 42), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         DrawQlControls(dc, pal, br, false);
     } else if (bmp) {  // foto: ocupa o corpo todo
@@ -4066,7 +4360,8 @@ static void DrawQuickLook(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
         DrawBigIcon(dc, e, D2D1::RectF(cx - size / 2, top, cx + size / 2, top + size), br);
         float y = top + size + 16;
         br->SetColor(pal.text);
-        dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfPreviewName, D2D1::RectF(body.left + 20, y, body.right - 20, y + 40), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfPreviewName,
+                      D2D1::RectF(body.left + 20, y, body.right - 20, y + 40), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         std::wstring info = KindName(e);
         if (e.dir) { size_t n = ChildItems(e.path).size(); info += L" · " + std::to_wstring(n) + (n == 1 ? Tr(L" item") : Tr(L" itens")); }
         else info += L" · " + SizeText(e);
@@ -4107,10 +4402,13 @@ static void DrawQuickLook(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
     auto orr = QlOpenRect(), sr = QlShareRect();
     br->SetColor(pal.text);
     if (gg) {  // macOS 27: título em negrito de 15 à esquerda, logo depois do fechar
-        static IDWriteTextFormat* tfT = Format(g_uiFamily.c_str(), 15, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-        dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), tfT, D2D1::RectF(cr.right + 9, bar.top, sr.left - 8, bar.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        static IDWriteTextFormat* tfT = Format(g_uiFamily.c_str(), 15, DWRITE_FONT_WEIGHT_BOLD,
+                                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), tfT,
+                      D2D1::RectF(cr.right + 9, bar.top, sr.left - 8, bar.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     } else
-    dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfQlTitle, D2D1::RectF(cr.right + 12, bar.top, sr.left - 8, bar.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfQlTitle,
+                  D2D1::RectF(cr.right + 12, bar.top, sr.left - 8, bar.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.07f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(orr, gg ? 13.f : 6.f, gg ? 13.f : 6.f), br);
     std::wstring app = DefaultAppName(e);
@@ -4251,7 +4549,8 @@ static void DrawGoTo(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColor
     }
     for (int k = 4; k >= 1; k--) {  // sombra
         br->SetColor(D2D1::ColorF(0, 0, 0, g_dark ? 0.10f : 0.05f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 1.5f, r.top - k + 4, r.right + k * 1.5f, r.bottom + k * 2.5f), 16 + k, 16 + k), br);
+        const float radius = 16.0f + float(k);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 1.5f, r.top - k + 4, r.right + k * 1.5f, r.bottom + k * 2.5f), radius, radius), br);
     }
     br->SetColor(g_dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f, 1) : D2D1::ColorF(0.98f, 0.98f, 0.98f, 1));
     dc->FillRoundedRectangle(D2D1::RoundedRect(r, 16, 16), br);
@@ -4294,7 +4593,12 @@ static void DrawGoTo(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColor
         std::vector<std::wstring> parts;
         std::wstring p = g_goSugg[i];
         size_t st = 0;
-        while (st < p.size()) { size_t e = p.find(L'\\', st); if (e == std::wstring::npos) e = p.size(); if (e > st) parts.push_back(p.substr(st, e - st)); st = e + 1; }
+        while (st < p.size()) {
+            size_t e = p.find(L'\\', st);
+            if (e == std::wstring::npos) e = p.size();
+            if (e > st) parts.push_back(p.substr(st, e - st));
+            st = e + 1;
+        }
         if (parts.size() > 3) parts.erase(parts.begin(), parts.end() - 3);
         float x = r.left + 18;
         D2D1_COLOR_F col = on ? D2D1::ColorF(1, 1, 1, 1) : pal.text;
@@ -4351,10 +4655,12 @@ static void Render() {
     media::UpdateFrame();
     auto* dc = gfx::Begin(g_dpi);
     if (!dc) return;
+    g_images.BeginFrame();
     if (!g_round) {
         ID2D1Factory* f = nullptr;
         dc->GetFactory(&f);
-        f->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND), nullptr, 0, &g_round);
+        f->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                                                        D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND), nullptr, 0, &g_round);
         f->Release();
     }
     Palette pal = Colors();
@@ -4415,7 +4721,8 @@ static void Render() {
         g_itemsScene = false;
         tahoe::SceneEnd(0);
         { static int n; if (n++ < 2) Log(L"cena: conteúdo %.2f %.2f %.2f %.2f", pal.content.r, pal.content.g, pal.content.b, pal.content.a); }
-        tahoe::SceneDraw(dc, 0, D2D1::RectF(Lay::SIDEBAR_W, 0, s.width, s.height - Lay::FOOTER_H), Lay::TOOLBAR_H + 10, D2D1::ColorF(pal.content.r, pal.content.g, pal.content.b, 0.9f));
+        tahoe::SceneDraw(dc, 0, D2D1::RectF(Lay::SIDEBAR_W, 0, s.width, s.height - Lay::FOOTER_H),
+                         Lay::TOOLBAR_H + 10, D2D1::ColorF(pal.content.r, pal.content.g, pal.content.b, 0.9f));
         if (g_view == View::List) DrawListHeader(dc, pal, br);
     } else {
     DrawItems(dc, pal, br);
@@ -4512,12 +4819,14 @@ static void Render() {
     if (g_tahoe && !IsZoomed(g_hwnd)) tahoe::WindowRim(dc, br, s, winR, g_dark);
     br->Release();
     gfx::End();
+    g_images.EndFrame();
 }
 
 // ---------------------------------------------------------------------------
 // Entrada
 
 static void UpdateBand(D2D1_POINT_2F viewPt) {
+    SelectionChanged();
     auto c = ContentRect();
     g_bandEnd = { std::clamp(viewPt.x, c.left, c.right), viewPt.y - c.top + g_scroll };
     D2D1_RECT_F b{ std::min(g_bandStart.x, g_bandEnd.x), std::min(g_bandStart.y, g_bandEnd.y),
@@ -4526,7 +4835,7 @@ static void UpdateBand(D2D1_POINT_2F viewPt) {
         auto ir = Inflate(IconDoc(i), 2), lr = LabelDoc(i);
         auto hit = [&](D2D1_RECT_F r) { return r.left < b.right && r.right > b.left && r.top < b.bottom && r.bottom > b.top; };
         bool h = g_view == View::List ? hit(CellDoc(i)) : (hit(ir) || hit(lr));  // lista: a linha inteira conta
-        bool base = i < (int)g_bandBase.size() && g_bandBase[i];
+        bool base = g_bandMods && g_bandBase.contains(g_items[i].path);
         g_items[i].sel = (g_bandMods & MK_CONTROL) ? (base != h) : (g_bandMods & MK_SHIFT) ? (base || h) : h;
     }
     Invalidate();
@@ -4606,14 +4915,36 @@ static void FocusSearch(bool on) {
     Invalidate();
 }
 
+static void SelectionChangedExternally() {
+    ClearSel();
+    Reload();
+    Flash(L"所选项目已更换，请重新选择。");
+}
+
+static void RenameFromMenu(const search::Selection& selected) {
+    if (selected.paths.size() != 1) return;
+    const auto& path = selected.paths.front();
+    StartRename(finder_selection::IndexOf(g_items, path, &Entry::path), &selected.TargetOf(path));
+}
+
+static void FinishShellCommand(const search::Selection& selected, const ctxmenu::Result& result) {
+    if (result.hr == HRESULT_FROM_WIN32(ERROR_FILE_INVALID)) {
+        SelectionChangedExternally();
+        return;
+    }
+    if (result.rename) RenameFromMenu(selected);
+    else if (FAILED(result.hr)) Flash(Tr(L"Não foi possível concluir a ação"));
+    RecordTrash(selected, result);
+}
+
+static void RunVerb(const char* verb, const search::Selection& selected) {
+    if (selected.paths.empty()) return;
+    const auto folder = g_folder.empty() ? Parent(selected.paths.front()) : g_folder;
+    FinishShellCommand(selected, ctxmenu::InvokeVerb(g_hwnd, folder, selected, verb));
+}
+
 static void RunVerb(const char* verb) {
-    auto paths = SelectedPaths();
-    if (paths.empty()) return;
-    std::wstring folder = g_folder.empty() ? Parent(paths[0]) : g_folder;
-    if (g_folder.empty()) paths = SameFolderAs(paths);
-    HRESULT hr = ctxmenu::InvokeVerb(g_hwnd, folder, paths, verb);
-    if (FAILED(hr)) Flash(Tr(L"Não foi possível concluir a ação"));
-    else if (!strcmp(verb, "delete")) RecordTrash(paths);
+    RunVerb(verb, search::Selection(SelectedPaths(), !strcmp(verb, "delete")));
 }
 
 static void RemoveFavorite(int fav);
@@ -4665,6 +4996,7 @@ static void OpenNewWindow(const std::wstring& folder) {
 // Clique direito num item da barra lateral, como no Finder.
 static void ShowSidebarMenu(int s, POINT screen) {
     SideEntry e = g_side[s];
+    const search::Selection selected({e.path});
     ctxmenu::Item sep; sep.separator = true;
     ctxmenu::Item open; open.label = Tr(L"Abrir"); open.id = 1;
     ctxmenu::Item win; win.label = Tr(L"Abrir em Nova Janela"); win.id = 2;
@@ -4683,7 +5015,7 @@ static void ShowSidebarMenu(int s, POINT screen) {
     else if (id == 6) NewTab(e.path);
     else if (id == 3) RemoveFavorite(e.fav);
     else if (id == 4) GetInfo({ e.path });
-    else if (id == 5) ctxmenu::Show(g_hwnd, screen, parent.empty() ? e.path : parent, { e.path }, false);
+    else if (id == 5) FinishShellCommand(selected, ctxmenu::Show(g_hwnd, screen, parent.empty() ? e.path : parent, selected, false));
     Invalidate();
 }
 
@@ -4720,39 +5052,47 @@ static IShellItemArray* ItemArray(const std::vector<std::wstring>& paths) {
 // durante a cópia. Depois foi um PowerShell escondido com -EncodedCommand, que antivírus leem como "dropper"
 // (Kaspersky Trojan-Dropper.Scrop, 19/11/2026). Agora o zip é montado pelo tar.exe do próprio Windows
 // (System32, libarchive): nomes com acento em UTF-8, pastas inteiras, numa thread; no fim o Finder seleciona o .zip.
-static const UINT WM_APP_ZIPDONE = WM_APP + 30;  // lParam: std::wstring* (o .zip), wParam: 1 = deu certo
+static const UINT WM_APP_ZIPDONE = WM_APP + 30;
+struct ArchiveTask {
+    std::wstring zip;
+    finder_archive::CleanupIssue cleanup;
+    std::jthread worker;
+};
+static std::map<UINT_PTR, ArchiveTask> g_archiveTasks;
+
+static void ReportCleanup(HWND owner, const finder_archive::CleanupIssue& issue) {
+    if (issue.publishError) Log(L"归档结果改名失败，系统错误 %lu", issue.publishError);
+    if (!issue.error) return;
+    auto message = L"无法清理临时文件夹（错误 " + std::to_wstring(issue.error) + L"）。请检查以下位置的剩余文件。\n" + issue.folder.native();
+    Log(L"%ls", message.c_str());
+    MessageBoxW(owner, message.c_str(), L"访达", MB_ICONWARNING);
+}
+
+static void RequestWorkerStop() {
+    ++g_searchGen;
+    g_searchWorker.request_stop();
+    for (auto& [task, job] : g_archiveTasks) job.worker.request_stop();
+}
+
+static void FinishWorkers() {
+    RequestWorkerStop();
+    if (g_searchWorker.joinable()) g_searchWorker.join();
+    for (auto& [task, job] : g_archiveTasks) job.worker.join();
+    for (auto& [task, job] : g_archiveTasks) ReportCleanup(nullptr, job.cleanup);
+    g_archiveTasks.clear();
+}
+
 static void CompressItems(const std::vector<std::wstring>& paths) {
     if (paths.empty()) return;
-    std::wstring folder = Parent(paths[0]);
-    std::wstring base = paths.size() == 1 ? paths[0].substr(paths[0].find_last_of(L'\\') + 1) : Tr(L"Arquivo");
-    std::wstring zip = Join(folder, FreeName(folder, base, L".zip"));
-    wchar_t sys[MAX_PATH]{};
-    GetSystemDirectoryW(sys, MAX_PATH);
-    // "C:\" entre aspas viraria \" (aspas escapadas): a pasta-mãe sempre sem a barra no fim ("C:\." na raiz)
-    auto dirArg = [](std::wstring d) { if (!d.empty() && d.back() == L'\\') d += L'.'; return L"\"" + d + L"\""; };
-    std::wstring cmd = L"\"" + std::wstring(sys) + L"\\tar.exe\" -a -c --options hdrcharset=UTF-8 -f \"" + zip + L"\"";
-    for (auto& p : paths) {  // cada item entra com o nome a partir da pasta-mãe dele (a pasta entra inteira)
-        size_t s = p.find_last_of(L'\\');
-        if (s == std::wstring::npos) continue;
-        cmd += L" -C " + dirArg(p.substr(0, s + 1)) + L" \"" + p.substr(s + 1) + L"\"";
-    }
-    Log(L"comprimir: %zu item(ns) -> %ls", paths.size(), zip.c_str());
+    static UINT_PTR sequence;
+    const auto task = ++sequence;
     Flash(Tr(L"Comprimindo…"));
     HWND wnd = g_hwnd;
-    std::thread([cmd, zip, wnd]() mutable {
-        STARTUPINFOW si{ sizeof(si) }; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi{};
-        DWORD code = 1;
-        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, INFINITE);
-            GetExitCodeProcess(pi.hProcess, &code);
-            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-        }
-        bool ok = code == 0 && GetFileAttributesW(zip.c_str()) != INVALID_FILE_ATTRIBUTES;
-        if (!ok) DeleteFileW(zip.c_str());  // pela metade: não deixa um zip quebrado
-        auto* z = new std::wstring(zip);
-        if (!PostMessageW(wnd, WM_APP_ZIPDONE, ok, (LPARAM)z)) delete z;  // a janela já fechou
-    }).detach();
+    auto& job = g_archiveTasks[task];
+    job.worker = std::jthread([task, paths, name = Tr(L"Arquivo"), wnd, &job](std::stop_token stop) {
+        job.zip = finder_archive::Compress(paths, name, stop, &job.cleanup);
+        PostMessageW(wnd, WM_APP_ZIPDONE, task, 0);
+    });
 }
 
 // Duplicar: "nome cópia.ext" na mesma pasta, como no Finder
@@ -4766,7 +5106,8 @@ static void DuplicateItems(const std::vector<std::wstring>& paths) {
         std::wstring folder = Parent(p), ext, stem = StemOf(p.substr(p.find_last_of(L'\\') + 1), &ext);
         if (GetFileAttributesW(p.c_str()) & FILE_ATTRIBUTE_DIRECTORY) { stem += ext; ext.clear(); }
         last = FreeName(folder, stem + Tr(L" cópia"), ext);
-        if (SUCCEEDED(SHCreateItemFromParsingName(p.c_str(), nullptr, IID_PPV_ARGS(&it))) && SUCCEEDED(SHCreateItemFromParsingName(folder.c_str(), nullptr, IID_PPV_ARGS(&dir))))
+        if (SUCCEEDED(SHCreateItemFromParsingName(p.c_str(), nullptr, IID_PPV_ARGS(&it))) &&
+            SUCCEEDED(SHCreateItemFromParsingName(folder.c_str(), nullptr, IID_PPV_ARGS(&dir))))
             op->CopyItem(it, dir, last.c_str(), nullptr);
         if (it) it->Release(); if (dir) dir->Release();
     }
@@ -4796,7 +5137,8 @@ static void MakeAlias(const std::vector<std::wstring>& paths) {
 
 static void Resort();
 
-static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vector<std::wstring>& paths) {
+static void ShowMacMenu(POINT screen, const std::wstring& folder, const search::Selection& selected) {
+    const auto& paths = selected.paths;
     using Item = ctxmenu::Item;
     // Como o menu de contexto do Tahoe: ícone em cada item e sem atalhos à direita
     auto I = [](const std::wstring& l, int id, const std::wstring& = L"", wchar_t icon = 0) { Item i; i.label = l; i.id = id; i.icon = icon; return i; };
@@ -4812,7 +5154,12 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
         std::wstring one = paths.size() == 1 ? paths[0].substr(paths[0].find_last_of(L'\\') + 1) : L"";
         items.push_back(I(Tr(L"Abrir"), M_OPEN, L"", 0xE8E5));
         // scripts e programas: as opções do Windows que fazem falta (instaladores pedem administrador)
-        auto extOf = [](const std::wstring& p) { size_t d = p.find_last_of(L'.'), s = p.find_last_of(L'\\'); std::wstring e = d != std::wstring::npos && (s == std::wstring::npos || d > s) ? p.substr(d) : L""; for (auto& c : e) c = towlower(c); return e; };
+        auto extOf = [](const std::wstring& p) {
+            size_t d = p.find_last_of(L'.'), s = p.find_last_of(L'\\');
+            std::wstring e = d != std::wstring::npos && (s == std::wstring::npos || d > s) ? p.substr(d) : L"";
+            for (auto& c : e) c = towlower(c);
+            return e;
+        };
         bool allPs = true, allRunnable = true;
         for (auto& p : paths) {
             std::wstring e = extOf(p);
@@ -4827,7 +5174,13 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
             pastacor::Info cur; bool has = pastacor::Get(paths[0], cur);
             Item pers = I(Tr(L"Personalizar Pasta"), 0, L"", 0xE790);
             Item row; row.label = L" ";
-            for (int c = 0; c < pastacor::COUNT; c++) { ctxmenu::Dot d; d.id = M_PCOLOR0 + c; d.rgb = pastacor::colors[c]; d.on = has && cur.color == c; row.dots.push_back(d); }
+            for (int c = 0; c < pastacor::COUNT; c++) {
+                ctxmenu::Dot d;
+                d.id = M_PCOLOR0 + c;
+                d.rgb = pastacor::colors[c];
+                d.on = has && cur.color == c;
+                row.dots.push_back(d);
+            }
             pers.sub.push_back(row);
             pers.sub.push_back(sep);
             const auto& em = pastacor::Emojis();
@@ -4847,7 +5200,11 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
                     IAssocHandler* h = nullptr; ULONG got = 0;
                     while (handlers.size() < 12 && en->Next(1, &h, &got) == S_OK && got) {
                         PWSTR name = nullptr;
-                        if (SUCCEEDED(h->GetUIName(&name))) { choices.push_back(I(name, M_WITH0 + (int)handlers.size())); handlers.push_back(h); CoTaskMemFree(name); }
+                        if (SUCCEEDED(h->GetUIName(&name))) {
+                            choices.push_back(I(name, M_WITH0 + (int)handlers.size()));
+                            handlers.push_back(h);
+                            CoTaskMemFree(name);
+                        }
                         else h->Release();
                     }
                     en->Release();
@@ -4864,7 +5221,9 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
         items.push_back(I(Tr(L"Obter Informações"), M_INFO, L"", 0xE946));
         if (paths.size() == 1) items.push_back(I(Tr(L"Renomear"), M_RENAME, L"", 0xE8AC));
         else items.push_back(I(L"批量重命名…", M_BATCH_RENAME, L"", 0xE8AC));
-        items.push_back(I(paths.size() == 1 ? Tr(L"Comprimir “") + one + L"”" : Tr(L"Comprimir ") + std::to_wstring(paths.size()) + Tr(L" Itens"), M_ZIP, L"", 0xF012));
+        items.push_back(I(paths.size() == 1 ? Tr(L"Comprimir “") + one + L"”"
+                                            : Tr(L"Comprimir ") + std::to_wstring(paths.size()) + Tr(L" Itens"),
+                          M_ZIP, L"", 0xF012));
         items.push_back(I(Tr(L"Duplicar"), M_DUP, L"", 0xF413));
         items.push_back(I(Tr(L"Criar Atalho"), M_ALIAS, L"", 0xE71B));
         if (paths.size() == 1) items.push_back(I(Tr(L"Visualização Rápida de “") + one + L"”", M_QL, L"", 0xE890));
@@ -4925,6 +5284,11 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
     items.push_back(I(g_detailsPane ? L"隐藏文件详情" : L"显示文件详情", 283));
     int id = ctxmenu::ShowItems(g_hwnd, screen, items);
     std::wstring base = folder.empty() && !paths.empty() ? Parent(paths[0]) : folder;
+    if (id && !selected.Current()) {
+        for (auto h : handlers) h->Release();
+        SelectionChangedExternally();
+        return;
+    }
     if (id >= M_WITH0 && id < M_WITH0 + (int)handlers.size()) {
         IDataObject* d = nullptr;
         if (SUCCEEDED(ctxmenu::GetUIObject(g_hwnd, paths, IID_PPV_ARGS(&d)))) { handlers[id - M_WITH0]->Invoke(d); d->Release(); }
@@ -4940,7 +5304,11 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
             pastacor::Info cur; pastacor::Get(p, cur);
             if (id == M_PRESET) { cur.color = -1; cur.emoji.clear(); }
             else if (id < M_PEMOJI0) { int c = id - M_PCOLOR0; cur.color = cur.color == c ? -1 : c; }
-            else { const auto& e = pastacor::Emojis()[id - M_PEMOJI0]; cur.emoji = cur.emoji == e ? L"" : e; if (cur.color < 0) cur.color = 5; }  // símbolo sem cor: azul
+            else {
+                const auto& e = pastacor::Emojis()[id - M_PEMOJI0];
+                cur.emoji = cur.emoji == e ? L"" : e;
+                if (cur.color < 0) cur.color = 5;  // símbolo sem cor: azul
+            }
             pastacor::Set(p, cur.color, cur.emoji, g_tahoe);
         }
         Invalidate();
@@ -4977,17 +5345,17 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
             } else ShellExecuteW(g_hwnd, verb, p.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
         }
         break;
-    case M_OTHER: ctxmenu::InvokeVerb(g_hwnd, base, paths, "openas"); break;
-    case M_TRASH: RunVerb("delete"); break;
+    case M_OTHER: FinishShellCommand(selected, ctxmenu::InvokeVerb(g_hwnd, base, selected, "openas")); break;
+    case M_TRASH: RunVerb("delete", selected); break;
     case M_INFO: GetInfo(paths.empty() ? std::vector<std::wstring>{ folder } : paths); break;
-    case M_BATCH_RENAME: RenameSelection(paths); break;
-    case M_RENAME: for (int i = 0; i < (int)g_items.size(); i++) if (SamePath(g_items[i].path, paths[0])) { StartRename(i); break; } break;
+    case M_BATCH_RENAME: RenameSelection(selected); break;
+    case M_RENAME: RenameFromMenu(selected); break;
     case M_ZIP: CompressItems(paths); break;
     case M_DUP: DuplicateItems(paths); break;
     case M_ALIAS: MakeAlias(paths); break;
     case M_QL: QlToggle(); break;
-    case M_COPY: RunVerb("copy"); break;
-    case M_SHARE: RunVerb("windows.modernshare"); break;
+    case M_COPY: RunVerb("copy", selected); break;
+    case M_SHARE: RunVerb("windows.modernshare", selected); break;
     case M_TAGNONE: SetTag(paths, -1, false); break;
     case M_NEWFOLDER: NewFolder(); break;
     case M_PASTE: if (FAILED(PasteInto(g_hwnd, folder))) Flash(Tr(L"Nada para colar")); break;
@@ -4995,16 +5363,12 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
     case M_TERMINAL: {  // o nosso Terminal (PowerShell) nesta pasta; sem ele, o PowerShell do Windows
         wchar_t exe[MAX_PATH]; ExePath(exe, MAX_PATH); PathRemoveFileSpecW(exe);
         std::wstring term = std::wstring(exe) + L"\\WacOSTerminal.exe";
-        if (GetFileAttributesW(term.c_str()) != INVALID_FILE_ATTRIBUTES) ShellExecuteW(nullptr, L"open", term.c_str(), (L"--pasta \"" + folder + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+        if (GetFileAttributesW(term.c_str()) != INVALID_FILE_ATTRIBUTES)
+            ShellExecuteW(nullptr, L"open", term.c_str(), (L"--pasta \"" + folder + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
         else ShellExecuteW(nullptr, L"open", L"powershell.exe", L"-NoExit", folder.c_str(), SW_SHOWNORMAL);
         break;
     }
-    case M_MORE: {  // o menu do Windows, no mesmo lugar
-        auto r = ctxmenu::Show(g_hwnd, screen, base, paths, false);
-        if (r.rename && paths.size() == 1) { for (int i = 0; i < (int)g_items.size(); i++) if (SamePath(g_items[i].path, paths[0])) { StartRename(i); break; } }
-        else if (r.chosen && r.verb == L"delete") RecordTrash(paths);
-        break;
-    }
+    case M_MORE: FinishShellCommand(selected, ctxmenu::Show(g_hwnd, screen, base, selected, false)); break;
     }
     Invalidate();
 }
@@ -5035,37 +5399,34 @@ static void ShowContextMenu(POINT screen, bool keyboard, bool keepPoint = false)
         } else return;
     }
     if (g_tagView == VIEW_TRASH) {  // Lixeira: Devolver / Apagar Imediatamente; no fundo, Esvaziar
+        const search::Selection selected(paths);
         Render();
         using ctxmenu::Item;
         auto I = [](const wchar_t* t, int id, bool dis = false) { Item it; it.label = t; it.id = id; it.disabled = dis; return it; };
         Item sep; sep.separator = true;
         std::vector<Item> items;
         if (paths.empty()) items = { I(Tr(L"Esvaziar Lixeira…"), 10, g_all.empty()), sep, I(Tr(L"Ordenar Por Data de Remoção"), 11) };
-        else items = { I(Tr(L"Devolver"), 1), I(Tr(L"Apagar Imediatamente…"), 2), sep, I(Tr(L"Obter Informações"), 3), I(Tr(L"Visualização Rápida"), 4), sep, I(Tr(L"Copiar"), 5) };
+        else items = { I(Tr(L"Devolver"), 1), I(Tr(L"Apagar Imediatamente…"), 2), sep,
+                       I(Tr(L"Obter Informações"), 3), I(Tr(L"Visualização Rápida"), 4), sep, I(Tr(L"Copiar"), 5) };
         int id = ctxmenu::ShowItems(g_hwnd, screen, items);
-        if (id == 1) TrashVerb(paths, L"undelete");
-        else if (id == 2) TrashVerb(paths, L"delete");
+        if (id == 1) TrashVerb(selected, L"undelete");
+        else if (id == 2) TrashVerb(selected, L"delete");
         else if (id == 3) GetInfo(paths);
         else if (id == 4) QlToggle();
-        else if (id == 5) RunVerb("copy");
+        else if (id == 5) RunVerb("copy", selected);
         else if (id == 10) EmptyTrash();
         else if (id == 11) { g_sortCol = SORT_DATE; g_sortAsc = false; Resort(); }
         RefreshTagView();
         return;
     }
-    if (folder.empty()) {  // visão de etiqueta: sem menu de fundo; itens de uma pasta só
+    if (folder.empty()) {
         if (paths.empty()) return;
         folder = Parent(paths[0]);
-        paths = SameFolderAs(paths);
     }
+    const search::Selection selected(std::move(paths));
     Render();
-    if (GetKeyState(VK_SHIFT) >= 0 && g_tagView < 0) { ShowMacMenu(screen, folder, paths); return; }  // Shift: o menu completo do Windows
-    auto r = ctxmenu::Show(g_hwnd, screen, folder, paths, GetKeyState(VK_SHIFT) < 0);
-    if (r.rename && paths.size() == 1) {
-        for (int i = 0; i < (int)g_items.size(); i++) if (SamePath(g_items[i].path, paths[0])) { StartRename(i); break; }
-    } else if (r.chosen && FAILED(r.hr)) {
-        Flash(Tr(L"A ação falhou (0x") + std::to_wstring((unsigned)r.hr) + L")");
-    } else if (r.chosen && r.verb == L"delete") RecordTrash(paths);
+    if (GetKeyState(VK_SHIFT) >= 0 && g_tagView < 0) { ShowMacMenu(screen, folder, selected); return; }
+    FinishShellCommand(selected, ctxmenu::Show(g_hwnd, screen, folder, selected, GetKeyState(VK_SHIFT) < 0));
     Invalidate();
 }
 
@@ -5094,6 +5455,7 @@ static void ResortImpl();
 static void Resort() { ResortImpl(); if (!g_reserva) SaveOptions(); }
 static void ResortImpl() {
     SortItems();
+    SelectionChanged();
     g_rowsDirty = true;
     g_focus = g_anchor = -1;
     for (int i = 0; i < (int)g_items.size(); i++) if (g_items[i].sel) { g_focus = g_anchor = i; break; }
@@ -5197,6 +5559,7 @@ static void TabSetCommand(bool save);
 static void ShowFinderActionMenu() {
     ctxmenu::Item sep; sep.separator = true;
     ctxmenu::Item newFolder; newFolder.label = Tr(L"Nova Pasta"); newFolder.id = 1;
+    newFolder.disabled = g_folder.empty();
     ctxmenu::Item info; info.label = Tr(L"Obter Informações"); info.id = 2;
     ctxmenu::Item groups; groups.label = Tr(L"Usar Grupos"); groups.id = 3; groups.checked = g_groupBy != GROUP_NONE;
     ctxmenu::Item groupBy; groupBy.label = Tr(L"Agrupar por"); groupBy.sub = GroupItems(100);
@@ -5211,7 +5574,9 @@ static void ShowFinderActionMenu() {
     ctxmenu::Item openTabs; openTabs.id = 10; openTabs.label = L"打开组合…";
     presets.sub = { storeTabs, openTabs };
     ctxmenu::Item details; details.label = L"显示文件详情"; details.id = 12; details.checked = g_detailsPane;
-    int id = ctxmenu::ShowItems(g_hwnd, BelowTool(TB_ACTION), { newFolder, sep, info, sep, groups, groupBy, viewOpts, hidden, dual, details, duplicates, presets, shelf::Menu({}, g_folder) });
+    int id = ctxmenu::ShowItems(g_hwnd, BelowTool(TB_ACTION),
+                                { newFolder, sep, info, sep, groups, groupBy, viewOpts, hidden, dual,
+                                  details, duplicates, presets, shelf::Menu({}, g_folder) });
     if (shelf::Handle(g_hwnd, id, {}, g_folder)) return;
     if (id == 1) NewFolder();
     else if (id == 2) GetInfo({ g_folder });
@@ -5292,7 +5657,8 @@ static void SaveOptions() {
     FILE* f = nullptr;
     if (_wfopen_s(&f, OptionsFile().c_str(), L"w, ccs=UTF-8") || !f) return;
     fwprintf(f, L"visao=%d\nordem=%d\nascendente=%d\ngrupo=%d\nicone=%g\ntextoIcones=%g\ntextoLista=%g\nprevia=%d\n"
-                L"listaGrande=%d\ncolTamanho=%d\ncolTipo=%d\ncolData=%d\ncolCriacao=%d\ndatasRelativas=%d\ncolunasIcones=%d\ncolunasPrevia=%d\nbarraCaminho=%d\n",
+                L"listaGrande=%d\ncolTamanho=%d\ncolTipo=%d\ncolData=%d\ncolCriacao=%d\n"
+                L"datasRelativas=%d\ncolunasIcones=%d\ncolunasPrevia=%d\nbarraCaminho=%d\n",
              (int)g_defaultView, (int)g_sortCol, g_sortAsc, (int)g_groupBy, g_icon, g_labelSize, g_rowTextSize, g_showThumbs,
              g_listLarge, g_colSize, g_colKind, g_colDate, g_colCreated, g_relDates, g_colIcons, g_colPreview, g_pick.on ? g_pathBarUser : g_pathBar);
     fwprintf(f, L"showHidden=%d\n", g_showHidden);
@@ -5387,7 +5753,9 @@ static void DrawViewOptions(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Sol
     g_optCtls.clear();
     for (int k = 1; k <= 8; k++) {  // sombra
         br->SetColor(D2D1::ColorF(0, 0, 0, 0.03f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 2.f, r.top - k * 1.f + 6, r.right + k * 2.f, r.bottom + k * 2.5f + 6), 10 + k * 2.f, 10 + k * 2.f), br);
+        dc->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(r.left - k * 2.f, r.top - k * 1.f + 6, r.right + k * 2.f, r.bottom + k * 2.5f + 6),
+                              10 + k * 2.f, 10 + k * 2.f), br);
     }
     br->SetColor(g_dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f, 0.98f) : D2D1::ColorF(0.97f, 0.97f, 0.975f, 0.98f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(r, 10, 10), br);
@@ -5448,7 +5816,9 @@ static void DrawViewOptions(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Sol
     Line(dc, br, ccx - 3.5f, ccy + 3.5f, ccx + 3.5f, ccy - 3.5f, 1.4f);
     g_optCtls.push_back({ Inflate(close, 4), OPT_CLOSE });
     y += rowH;
-    std::wstring viewName = g_view == View::Icons ? Tr(L"Ícones") : g_view == View::List ? Tr(L"Lista") : g_view == View::Columns ? Tr(L"Colunas") : Tr(L"Galeria");
+    std::wstring viewName = g_view == View::Icons ? Tr(L"Ícones")
+                          : g_view == View::List ? Tr(L"Lista")
+                          : g_view == View::Columns ? Tr(L"Colunas") : Tr(L"Galeria");
     br->SetColor(pal.text2);
     dc->DrawTextW(viewName.c_str(), (UINT32)viewName.size(), g_tfStatus, D2D1::RectF(r.left, y - 8, r.right, y + 8), br);
     y += 6;
@@ -5530,7 +5900,13 @@ static bool ViewOptsClick(D2D1_POINT_2F p) {
     }
     case OPT_SORT: {
         std::vector<ctxmenu::Item> items;
-        for (int c = SORT_NAME; c <= SORT_CREATED; c++) { ctxmenu::Item it; it.label = SortName((SortCol)c); it.id = 100 + c; it.checked = g_sortCol == c; items.push_back(it); }
+        for (int c = SORT_NAME; c <= SORT_CREATED; c++) {
+            ctxmenu::Item it;
+            it.label = SortName((SortCol)c);
+            it.id = 100 + c;
+            it.checked = g_sortCol == c;
+            items.push_back(it);
+        }
         int r = ctxmenu::ShowItems(g_hwnd, below(), items);
         if (r >= 100) { g_sortCol = (SortCol)(r - 100); g_sortAsc = g_sortCol == SORT_NAME || g_sortCol == SORT_KIND; Resort(); }
         break;
@@ -5560,7 +5936,6 @@ static bool ViewOptsClick(D2D1_POINT_2F p) {
     return true;
 }
 
-
 // ---------------------------------------------------------------------------
 // Abas
 
@@ -5587,7 +5962,10 @@ static void LoadTab(int i) {
     g_back = t.back; g_fwd = t.fwd;
     g_rowsDirty = true;
     g_scroll = g_scrollTarget = std::min(t.scroll, MaxScroll());
-    for (auto& e : g_items) e.sel = std::find_if(t.sel.begin(), t.sel.end(), [&](const std::wstring& p) { return SamePath(p, e.path); }) != t.sel.end();
+    std::unordered_set<std::wstring> selected;
+    for (const auto& path : t.sel) selected.insert(LowerPath(path));
+    for (auto& e : g_items) e.sel = !selected.empty() && selected.contains(LowerPath(e.path));
+    SelectionChanged();
     for (int k = 0; k < (int)g_items.size(); k++) if (g_items[k].sel) { g_focus = g_anchor = k; break; }
     Invalidate();
 }
@@ -5674,7 +6052,8 @@ static void DrawTabBar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
         }
         std::wstring title = TabTitle(i);
         br->SetColor(cur ? pal.text : pal.text2);
-        dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfQlButton, D2D1::RectF(r.left + 28, r.top, r.right - 28, r.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfQlButton,
+                      D2D1::RectF(r.left + 28, r.top, r.right - 28, r.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (i == g_hoverTab) {  // ✕ ao passar o mouse
             auto c = TabCloseRect(i);
             float cx = (c.left + c.right) / 2, cy = (c.top + c.bottom) / 2;
@@ -5703,7 +6082,6 @@ static bool TabClick(D2D1_POINT_2F p, bool middle) {
     return true;
 }
 
-
 // Barra "Buscar: Este Computador | “Pasta”" logo abaixo da barra de ferramentas (e das abas).
 static D2D1_RECT_F ScopeBtnRect(int k) {
     float y = Lay::TOOLBAR_H + TabBarH();
@@ -5730,7 +6108,8 @@ static void DrawTrashBar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
     br->SetColor(g_dark ? D2D1::ColorF(0, 0, 0, 0.6f) : D2D1::ColorF(0, 0, 0, 0.12f));
     dc->DrawLine({ Lay::SIDEBAR_W, y + TRASH_BAR_H - 0.5f }, { s.width, y + TRASH_BAR_H - 0.5f }, br, 1);
     br->SetColor(pal.text);
-    dc->DrawTextW(Tr(L"Lixeira"), (UINT32)wcslen(Tr(L"Lixeira")), g_tfSide, D2D1::RectF(Lay::SIDEBAR_W + 16, y, Lay::SIDEBAR_W + 200, y + TRASH_BAR_H), br);  // à esquerda, como no Mac
+    dc->DrawTextW(Tr(L"Lixeira"), (UINT32)wcslen(Tr(L"Lixeira")), g_tfSide,
+                  D2D1::RectF(Lay::SIDEBAR_W + 16, y, Lay::SIDEBAR_W + 200, y + TRASH_BAR_H), br);  // à esquerda, como no Mac
     auto r = TrashEmptyRect();
     bool any = !g_all.empty();
     br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, g_trashPress ? 0.26f : 0.16f) : D2D1::ColorF(0, 0, 0, g_trashPress ? 0.14f : 0.07f));
@@ -5757,7 +6136,8 @@ static void DrawScopeBar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
             dc->FillRoundedRectangle(D2D1::RoundedRect(r, 5, 5), br);
         }
         br->SetColor(on ? pal.text : pal.text2);
-        dc->DrawTextW(labels[k].c_str(), (UINT32)labels[k].size(), g_tfQlButton, D2D1::RectF(r.left + 10, r.top, r.right - 8, r.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(labels[k].c_str(), (UINT32)labels[k].size(), g_tfQlButton,
+                      D2D1::RectF(r.left + 10, r.top, r.right - 8, r.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
     br->SetColor(g_dark ? D2D1::ColorF(0, 0, 0, 0.6f) : D2D1::ColorF(0, 0, 0, 0.12f));
     dc->DrawLine({ Lay::SIDEBAR_W, bar.bottom - 0.5f }, { s.width, bar.bottom - 0.5f }, br, 1);
@@ -5772,7 +6152,6 @@ static bool ScopeClick(D2D1_POINT_2F p) {
     return true;
 }
 
-
 // ---------------------------------------------------------------------------
 // Modo escolher (Abrir/Salvar)
 
@@ -5781,13 +6160,17 @@ static D2D1_RECT_F PickOkRect() {
     if (tahoe::On()) return { s.width - 110, y - 15, s.width - 16, y + 15 };  // cápsula do Tahoe
     return { s.width - 104, y - 14, s.width - 16, y + 14 };
 }
-static D2D1_RECT_F PickCancelRect() { auto o = PickOkRect(); float w = tahoe::On() ? 104 : 98; return { o.left - w, o.top, o.left - 10, o.bottom }; }
+static D2D1_RECT_F PickCancelRect() { auto o = PickOkRect(); float w = tahoe::On() ? 104.0f : 98.0f; return { o.left - w, o.top, o.left - 10, o.bottom }; }
 static D2D1_RECT_F PickTypeRect() {
     auto s = ClientDip(); float y = s.height - Lay::STATUS_H / 2;
     float left = Lay::SIDEBAR_W + 16 + (g_pick.mode == 1 ? 330 : 0);
     return { left, y - 13, std::min(left + 260, PickCancelRect().left - 16), y + 13 };
 }
-static D2D1_RECT_F PickNameRect() { auto s = ClientDip(); float y = s.height - Lay::STATUS_H / 2; return { Lay::SIDEBAR_W + 98, y - 13, Lay::SIDEBAR_W + 330, y + 13 }; }
+static D2D1_RECT_F PickNameRect() {
+    auto s = ClientDip();
+    float y = s.height - Lay::STATUS_H / 2;
+    return { Lay::SIDEBAR_W + 98, y - 13, Lay::SIDEBAR_W + 330, y + 13 };
+}
 
 // Tahoe: botão em cápsula. O principal é a cor de destaque com um brilho no alto; o outro é vidro (tahoe::Capsule)
 static void PickButtonTahoe(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Palette& pal, D2D1_RECT_F r, const std::wstring& label, bool primary) {
@@ -5808,7 +6191,9 @@ static void PickButtonTahoe(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, co
             gs->Release();
         }
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.28f));
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), rad - 0.5f, rad - 0.5f), br, 0.7f);
+        dc->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f),
+                              rad - 0.5f, rad - 0.5f), br, 0.7f);
     } else {
         tahoe::Capsule(dc, br, r, -1, g_dark, 0.7f);
         if (g_dark) {  // no escuro o botão secundário é um cinza um pouco mais claro que o vidro
@@ -5832,7 +6217,8 @@ static void DrawPicker(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
     if (g_pick.mode == 1) {  // Salvar como: [nome]
         auto s = ClientDip(); float y = s.height - Lay::STATUS_H / 2;
         br->SetColor(pal.text2);
-        dc->DrawTextW(Tr(L"Salvar como:"), (UINT32)wcslen(Tr(L"Salvar como:")), g_tfStatus, D2D1::RectF(Lay::SIDEBAR_W + 12, y - 13, Lay::SIDEBAR_W + 96, y + 13), br);
+        dc->DrawTextW(Tr(L"Salvar como:"), (UINT32)wcslen(Tr(L"Salvar como:")), g_tfStatus,
+                      D2D1::RectF(Lay::SIDEBAR_W + 12, y - 13, Lay::SIDEBAR_W + 96, y + 13), br);
         auto nr = PickNameRect();
         float fr = tahoe::On() ? (nr.bottom - nr.top) / 2 : 6;  // Tahoe: campo em cápsula
         br->SetColor(pal.field);
@@ -5855,11 +6241,16 @@ static void DrawPicker(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
         if (tahoe::On()) {
             tr.top -= 2; tr.bottom += 2;  // mesma altura dos botões
             tahoe::Capsule(dc, br, tr, -1, g_dark, 0.7f);
-            if (g_dark) { br->SetColor(D2D1::ColorF(1, 1, 1, 0.07f)); float rr = (tr.bottom - tr.top) / 2; dc->FillRoundedRectangle(D2D1::RoundedRect(tr, rr, rr), br); }
+            if (g_dark) {
+                br->SetColor(D2D1::ColorF(1, 1, 1, 0.07f));
+                float rr = (tr.bottom - tr.top) / 2;
+                dc->FillRoundedRectangle(D2D1::RoundedRect(tr, rr, rr), br);
+            }
             br->SetColor(pal.text);
             auto al = g_tfStatus->GetTextAlignment();
             g_tfStatus->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            dc->DrawTextW(t.c_str(), (UINT32)t.size(), g_tfStatus, D2D1::RectF(tr.left + 14, tr.top, tr.right - 28, tr.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->DrawTextW(t.c_str(), (UINT32)t.size(), g_tfStatus,
+                          D2D1::RectF(tr.left + 14, tr.top, tr.right - 28, tr.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             g_tfStatus->SetTextAlignment(al);
             Line(dc, br, cx - 3, cy - 2, cx, cy - 5, 1.3f);  // ⌃
             Line(dc, br, cx, cy - 5, cx + 3, cy - 2, 1.3f);
@@ -5869,7 +6260,8 @@ static void DrawPicker(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
             br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.10f) : D2D1::ColorF(0, 0, 0, 0.06f));
             dc->FillRoundedRectangle(D2D1::RoundedRect(tr, 6, 6), br);
             br->SetColor(pal.text);
-            dc->DrawTextW(t.c_str(), (UINT32)t.size(), g_tfStatus, D2D1::RectF(tr.left + 10, tr.top, tr.right - 22, tr.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->DrawTextW(t.c_str(), (UINT32)t.size(), g_tfStatus,
+                          D2D1::RectF(tr.left + 10, tr.top, tr.right - 22, tr.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             cx = tr.right - 12;
             Line(dc, br, cx - 3.5f, cy - 1.5f, cx, cy + 2, 1.3f);
             Line(dc, br, cx, cy + 2, cx + 3.5f, cy - 1.5f, 1.3f);
@@ -6054,11 +6446,24 @@ static bool HandleKey(UINT vk) {
     if (ctrl && shift && vk == 'G') { GoOpen(true); return true; }
     if (g_pick.on && !g_searchFocus && vk == VK_RETURN) { PickerAccept(-1); return true; }
     if (g_pick.on && !g_searchFocus && vk == VK_ESCAPE && !g_ql && !g_viewOpts) { PickerCancel(); return true; }
+    if (vk == VK_F5) { Reload(); return true; }
     if (g_searchFocus) {
-        if (vk == VK_ESCAPE) { if (!g_search.text.empty()) { g_search.SetText(L"", false); OnSearchChanged(); } else FocusSearch(false); Invalidate(); return true; }
+        if (vk == VK_ESCAPE) {
+            if (!g_search.text.empty()) {
+                g_search.SetText(L"", false);
+                OnSearchChanged();
+            } else FocusSearch(false);
+            Invalidate();
+            return true;
+        }
         if (vk == VK_RETURN) RunSearch();  // Enter busca na hora
         if (vk == VK_RETURN || vk == VK_DOWN || vk == VK_TAB) { FocusSearch(false); if (!g_items.empty()) SelectOnly(0); Invalidate(); return true; }
-        if (g_search.OnKey(vk, shift, ctrl)) { OnSearchChanged(); Invalidate(); return true; }
+        const auto previous = g_search.text;
+        if (g_search.OnKey(vk, shift, ctrl)) {
+            if (previous != g_search.text) OnSearchChanged();
+            Invalidate();
+            return true;
+        }
         return false;
     }
 
@@ -6093,7 +6498,7 @@ static bool HandleKey(UINT vk) {
     }
     if (ctrl && (vk == VK_OEM_PLUS || vk == VK_ADD)) { SetIconSize(g_icon + 16); return true; }
     if (ctrl && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT)) { SetIconSize(g_icon - 16); return true; }
-    if (ctrl && vk == 'A') { for (auto& e : g_items) e.sel = true; Invalidate(); return true; }
+    if (ctrl && vk == 'A') { for (auto& e : g_items) e.sel = true; SelectionChanged(); Invalidate(); return true; }
     if (ctrl && vk == 'Z') { Undo(); return true; }
     if (ctrl && alt && vk == 'P') {  // Mostrar/Ocultar Barra de Caminho (Option+Cmd+P no Mac)
         g_pathBar = !g_pathBar;
@@ -6104,7 +6509,11 @@ static bool HandleKey(UINT vk) {
     }
     if (ctrl && vk == 'C') { RunVerb("copy"); return true; }
     if (ctrl && vk == 'X') { RunVerb("cut"); return true; }
-    if (ctrl && vk == 'V') { if (g_folder.empty()) Flash(Tr(L"Abra uma pasta para colar")); else if (FAILED(PasteInto(g_hwnd, g_folder))) Flash(Tr(L"Nada para colar")); return true; }
+    if (ctrl && vk == 'V') {
+        if (g_folder.empty()) Flash(Tr(L"Abra uma pasta para colar"));
+        else if (FAILED(PasteInto(g_hwnd, g_folder))) Flash(Tr(L"Nada para colar"));
+        return true;
+    }
     if (ctrl && shift && vk == 'N') { NewFolder(); return true; }
     if (ctrl && !shift && vk == 'N') {
         if (g_finderNativo) { NewTab(g_folder); return true; }
@@ -6120,12 +6529,15 @@ static bool HandleKey(UINT vk) {
     if ((ctrl || alt) && vk == VK_UP) { GoUp(); return true; }
     if ((alt && vk == VK_LEFT) || (ctrl && vk == VK_OEM_4) || (!ctrl && vk == VK_BACK)) { GoBack(); return true; }
     if ((alt && vk == VK_RIGHT) || (ctrl && vk == VK_OEM_6)) { GoForward(); return true; }
-    if ((vk == VK_DELETE || (ctrl && vk == VK_BACK)) && g_tagView == VIEW_TRASH) { TrashVerb(SelectedPaths(), L"delete"); RefreshTagView(); return true; }
+    if ((vk == VK_DELETE || (ctrl && vk == VK_BACK)) && g_tagView == VIEW_TRASH) {
+        TrashVerb(search::Selection(SelectedPaths()), L"delete");
+        RefreshTagView();
+        return true;
+    }
     if (vk == VK_DELETE || (ctrl && vk == VK_BACK)) { RunVerb("delete"); return true; }
-    if (vk == VK_F2 && SelCount() > 1 && g_tagView < 0 && !g_searching) { RenameSelection(SelectedPaths()); return true; }
-    if (vk == VK_RETURN || vk == VK_F2) { if (SelCount() == 1) StartRename(g_focus); return true; }
+    if (vk == VK_F2 && SelCount() > 1 && g_tagView < 0 && !g_searching) { RenameSelection(search::Selection(SelectedPaths())); return true; }
+    if (vk == VK_RETURN || vk == VK_F2) { StartRename(SingleSelected()); return true; }
     if (vk == VK_SPACE && !ctrl && !alt) { QlToggle(); return true; }
-    if (vk == VK_F5) { Reload(); return true; }
     if (vk == VK_ESCAPE) { ClearSel(); g_focus = -1; Invalidate(); return true; }
     switch (vk) {
     case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: case VK_HOME: case VK_END: case VK_PRIOR: case VK_NEXT:
@@ -6332,6 +6744,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_DPICHANGED: {
         g_dpi = HIWORD(w);
         g_scale = g_dpi / 96.f;
+        thumbs::SetGeneration(++g_gen);
+        ReleaseImages();
         auto* r = (RECT*)l;
         SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
@@ -6506,7 +6920,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             Resort();
             return 0;
         }
-        if (g_view == View::Icons && !g_pick.on && In(Inflate(SliderRect(), 6), p)) { g_sliderDrag = true; SetCapture(h); SetIconSizeFromSlider(p.x); return 0; }
+        if (g_view == View::Icons && !g_pick.on && In(Inflate(SliderRect(), 6), p)) {
+            g_sliderDrag = true;
+            SetCapture(h);
+            SetIconSizeFromSlider(p.x);
+            return 0;
+        }
         for (auto& seg : g_pathSegs)  // barra de caminho: um clique abre o trecho
             if (In(seg.rect, p)) { if (!SamePath(seg.path, g_folder)) Navigate(seg.path); return 0; }
         if (!g_ql) {  // barra de rolagem: arrasta o polegar (ou pula para o ponto clicado no trilho)
@@ -6544,7 +6963,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
         }
         int i = HitItem(p);
-        if (i >= 0 && doubleClick) {
+        if (i >= 0 && doubleClick && g_items[i].path == g_pressPath) {
             g_drag = Drag::None;
             if (GetCapture() == h) ReleaseCapture();
             if ((w & MK_CONTROL) && g_items[i].dir) NewTab(g_items[i].path);
@@ -6558,20 +6977,22 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         KillTimer(h, T_SLOWRENAME);
+        g_pressPath.clear();
         if (i >= 0) {
             g_pressWasSelected = g_items[i].sel;
             g_pressWasOnly = g_items[i].sel && SelCount() == 1;
-            if (w & MK_CONTROL) { g_items[i].sel = !g_items[i].sel; g_focus = g_anchor = i; }
+            if (w & MK_CONTROL) { g_items[i].sel = !g_items[i].sel; SelectionChanged(); g_focus = g_anchor = i; }
             else if ((w & MK_SHIFT) && g_anchor >= 0) { SelectRange(g_anchor, i); g_focus = i; }
             else if (!g_items[i].sel) SelectOnly(i);
             else g_focus = i;
-            g_pressItem = i;
+            g_pressPath = g_items[i].path;
             g_drag = Drag::Pending;
         } else {
             g_bandMods = (UINT)w & (MK_CONTROL | MK_SHIFT);
             if (!g_bandMods) ClearSel();
             g_bandBase.clear();
-            for (auto& e : g_items) g_bandBase.push_back(e.sel);
+            if (g_bandMods)
+                for (auto& e : g_items) if (e.sel) g_bandBase.insert(e.path);
             auto c = ContentRect();
             g_bandStart = g_bandEnd = { p.x, p.y - c.top + g_scroll };
             g_drag = Drag::Band;
@@ -6600,7 +7021,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (g_sliderDrag) { g_sliderDrag = false; ReleaseCapture(); SaveOptions(); return 0; }
         if (g_sideResize) { g_sideResize = false; ReleaseCapture(); g_sideWidthSet = true; SaveOptions(); return 0; }
-        if (g_scrollDrag) { g_scrollDrag = false; ReleaseCapture(); g_scrollShownAt = GetTickCount(); SetTimer(h, T_SCROLLBAR, 50, nullptr); Invalidate(); return 0; }
+        if (g_scrollDrag) {
+            g_scrollDrag = false;
+            ReleaseCapture();
+            g_scrollShownAt = GetTickCount();
+            SetTimer(h, T_SCROLLBAR, 50, nullptr);
+            Invalidate();
+            return 0;
+        }
         if (g_optSliderDrag) { g_optSliderDrag = false; ReleaseCapture(); return 0; }
         if (g_qlSeekDrag) { g_qlSeekDrag = false; ReleaseCapture(); return 0; }
         if (g_sidePress >= 0) {
@@ -6630,21 +7058,32 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (HitTool(p) == k) ToolClick(k);
             return 0;
         }
-        // clique simples num item já selecionado (sem arrastar) deixa só ele selecionado
-        if (g_drag == Drag::Pending && g_pressWasSelected && !(w & (MK_CONTROL | MK_SHIFT))) SelectOnly(g_pressItem);
-        // clique no nome de um item que já era o único selecionado: renomeia depois de uma pausa (um
-        // segundo clique logo em seguida é duplo clique e abre o item), como no Finder
-        if (g_drag == Drag::Pending && g_pressWasOnly && !(w & (MK_CONTROL | MK_SHIFT)) && g_pressItem >= 0 && g_pressItem < (int)g_items.size() &&
-            In(ToView(LabelDoc(g_pressItem)), p)) {
-            g_slowRenameIdx = g_pressItem;
-            SetTimer(h, T_SLOWRENAME, GetDoubleClickTime() + 150, nullptr);
+        // 搜索批次可能已经重新排序，按下和松开之间始终使用同一路径。
+        if (g_drag == Drag::Pending && g_pressWasSelected && !(w & (MK_CONTROL | MK_SHIFT))) {
+            int index = finder_selection::IndexOf(g_items, g_pressPath, &Entry::path);
+            if (index >= 0) {
+                SelectOnly(index);
+                if (g_pressWasOnly && In(ToView(LabelDoc(index)), p)) {
+                    g_slowRenamePath = g_pressPath;
+                    SetTimer(h, T_SLOWRENAME, GetDoubleClickTime() + 150, nullptr);
+                }
+            }
         }
+        g_bandBase.clear();
         g_drag = Drag::None;
         KillTimer(h, T_AUTOSCROLL);
         if (GetCapture() == h) ReleaseCapture();
         Invalidate();
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        if (g_drag != Drag::None) {
+            g_drag = Drag::None;
+            g_bandBase.clear();
+            KillTimer(h, T_AUTOSCROLL);
+            Invalidate();
+        }
+        break;
     case WM_MBUTTONUP:
         TabClick(ToDip(GET_X_LPARAM(l), GET_Y_LPARAM(l)), true);
         return 0;
@@ -6710,19 +7149,22 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case T_TAHOE:  // Tema mudou nos Ajustes do Sistema: troca Sequoia/Tahoe sem reabrir
             if (tahoe::Reload()) { g_tahoe = tahoe::On(); g_dark = IsDarkMode(); ApplyWindowTheme(); shadow::Update(); Invalidate(); }
             return 0;
-        case T_SLOWRENAME:
+        case T_SLOWRENAME: {
             KillTimer(h, T_SLOWRENAME);
-            if (g_slowRenameIdx >= 0 && g_slowRenameIdx < (int)g_items.size() && g_items[g_slowRenameIdx].sel && SelCount() == 1 && g_renameIdx < 0 &&
+            int index = finder_selection::IndexOf(g_items, g_slowRenamePath, &Entry::path);
+            g_slowRenamePath.clear();
+            if (index >= 0 && g_items[index].sel && SelCount() == 1 && g_renameIdx < 0 &&
                 GetCapture() != h && GetForegroundWindow() == h)
-                StartRename(g_slowRenameIdx);
-            g_slowRenameIdx = -1;
+                StartRename(index);
             return 0;
+        }
         case T_SCROLL: KillTimer(h, T_SCROLL); break;  // não usado mais (a rolagem anda pelo WM_PAINT: StepScroll)
         case T_SCROLLBAR:
             if (GetTickCount() - g_scrollShownAt > 1250) KillTimer(h, T_SCROLLBAR);
             Invalidate();
             break;
         case T_AUTOSCROLL: {
+            if (g_drag != Drag::Band || GetCapture() != h) { KillTimer(h, T_AUTOSCROLL); break; }
             POINT c; GetCursorPos(&c); ScreenToClient(h, &c);
             D2D1_POINT_2F p = ToDip(c.x, c.y);
             auto cr = ContentRect();
@@ -6731,7 +7173,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             UpdateBand(p);
             break;
         }
-        case T_RELOAD: KillTimer(h, T_RELOAD); Reload(); break;
+        case T_RELOAD: KillTimer(h, T_RELOAD); if (!g_searching) Reload(); break;
+        case T_TRASH: RefreshPendingTrash(); break;
         case T_SEARCH: RunSearch(); break;
         case T_WARMUP: KillTimer(h, T_WARMUP); PostMessageW(h, WM_APP_WARMUP, 0, 0); break;
         case T_FRENTE: {
@@ -6759,7 +7202,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (fresh || GetTickCount() - last > 200) { last = GetTickCount(); Render(); }
             break;
         }
-        case T_CARET: g_caretOn = !g_caretOn; Invalidate(); break;
+        case T_CARET:
+            if (!g_searchFocus && g_renameIdx < 0 && !g_pickNameFocus) KillTimer(h, T_CARET);
+            else { g_caretOn = !g_caretOn; Invalidate(); }
+            break;
         case 6:  // animação do Quick Look
             if (!g_ql || (!g_qlClosing && GetTickCount() - g_qlOpenedAt > QL_ANIM_MS + 20)) KillTimer(h, 6);
             Render();
@@ -6767,20 +7213,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_APP_THUMB: {
-        auto* r = (thumbs::Result*)l;
-        if (r->gen == g_gen && r->kind != thumbs::KIND_IMAGE) {
+        std::unique_ptr<thumbs::Result> r(reinterpret_cast<thumbs::Result*>(l));
+        if (r->gen != g_gen || !g_requested.erase(r->key)) return 0;
+        if (r->kind != thumbs::KIND_IMAGE) {
             g_kinds[r->key] = r->kind;  // sem miniatura: desenhamos folha ou pasta
             Invalidate();
-        } else if (r->gen == g_gen) {
-            if (auto* b = gfx::CreateBitmapBGRA(r->w, r->h, r->bgra.data(), r->w * 4)) {
-                auto& slot = g_images[r->key];
-                if (slot) slot->Release();
-                else g_imgBorn[r->key] = NowMs();  // primeira vez: entra com fade (troca de tamanho não)
-                slot = b;
-                Invalidate();
-            }
+        } else if (auto* b = gfx::CreateBitmapBGRA(r->w, r->h, r->bgra.data(), r->w * 4)) {
+            g_images.Put(r->key, b, NowMs());
+            Invalidate();
         }
-        delete r;
         return 0;
     }
     case WM_APP_MEDIA:
@@ -6789,10 +7230,19 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_COPYDATA: return OnLaunchRequest((const COPYDATASTRUCT*)l);
     case WM_APP_ZIPDONE: {  // Comprimir terminou (CompressItems)
-        std::unique_ptr<std::wstring> z((std::wstring*)l);
-        Log(L"comprimir: %ls %ls", w ? L"pronto" : L"FALHOU", z->c_str());
-        if (!w) { Flash(Tr(L"Não foi possível comprimir")); return 0; }
-        if (SamePath(Parent(*z), g_folder)) { g_selectAfterReload = z->substr(z->find_last_of(L'\\') + 1); Reload(); }
+        auto job = g_archiveTasks.extract(w);
+        if (job.empty()) return 0;
+        job.mapped().worker.join();
+        ReportCleanup(h, job.mapped().cleanup);
+        const auto& z = job.mapped().zip;
+        Log(L"comprimir: %ls %ls", !z.empty() ? L"pronto" : L"FALHOU", z.c_str());
+        if (z.empty()) {
+            const DWORD error = job.mapped().cleanup.publishError;
+            if (error) Flash(L"无法保存压缩包（系统错误 " + std::to_wstring(error) + L"）");
+            else Flash(Tr(L"Não foi possível comprimir"));
+            return 0;
+        }
+        if (SamePath(Parent(z), g_folder)) { g_selectAfterReload = z.substr(z.find_last_of(L'\\') + 1); Reload(); }
         return 0;
     }
     case WM_APP_WARMUP: {
@@ -6804,11 +7254,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_SEARCH:
         OnSearchBatch((int)w, (SearchBatch*)l);
         return 0;
+    case WM_APP_TRASH_CHANGE:
     case WM_APP_CHANGE: {
         PIDLIST_ABSOLUTE* pidls; LONG ev;
         HANDLE lock = SHChangeNotification_Lock((HANDLE)w, (DWORD)l, &pidls, &ev);
         if (lock) SHChangeNotification_Unlock(lock);
-        SetTimer(h, T_RELOAD, 150, nullptr);  // agrupa rajadas de mudanças
+        if (m == WM_APP_TRASH_CHANGE) {
+            if (!g_pendingDeletes.items.empty()) SetTimer(h, T_TRASH, 150, nullptr);
+        } else SetTimer(h, T_RELOAD, 150, nullptr);
         return 0;
     }
     case WM_EXITSIZEMOVE:
@@ -6817,6 +7270,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_INFO: GetInfo({ g_folder }); return 0;
     case WM_CLOSE:
         if (g_pick.on) { PickerCancel(); return 0; }  // bolinha vermelha no Abrir/Salvar = Cancelar
+        StopWatchingTrash();
         if (!g_reserva) SaveOptions();
         if (g_finderNativo) {  // nativo: some e volta a ser a reserva (a thread dentro do explorer continua)
             ShowWindow(h, SW_HIDE);
@@ -6830,6 +7284,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:
+        StopWatchingTrash();
+        RequestWorkerStop();
         CloseRightBrowser();
         shadow::Destroy();
         if (g_notifyId) SHChangeNotifyDeregister(g_notifyId);
@@ -7140,7 +7596,6 @@ static void CreateFormats() {
     Log(L"fonte: %ls, ícones: %ls", ui.c_str(), icons.c_str());
 }
 
-
 // ---------------------------------------------------------------------------
 // Inicialização: ler o pedido, posicionar a janela, aplicar. A mesma lógica serve para um Finder
 // novo e para a reserva (um Finder já pronto e escondido, mantido pelo Shell) que recebe o pedido
@@ -7223,7 +7678,8 @@ static bool ResolveStart(Launch& L) {
     std::wstring& start = L.start;
     // "D:\" vem como D:" (a barra final escapa a aspa na linha de comando)
     while (!start.empty() && start.back() == L'"') start.pop_back();
-    for (auto pc : { L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", L"shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", L"shell:MyComputerFolder", L"shell:ThisPCDesktopFolder" })
+    for (auto pc : { L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", L"shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+                     L"shell:MyComputerFolder", L"shell:ThisPCDesktopFolder" })
         if (!_wcsicmp(start.c_str(), pc)) { L.startTag = VIEW_COMPUTER; start.clear(); }
     for (auto tr : { L"shell:RecycleBinFolder", L"::{645FF040-5081-101B-9F08-00AA002F954E}", L"shell:::{645FF040-5081-101B-9F08-00AA002F954E}", L"--lixeira" })
         if (!_wcsicmp(start.c_str(), tr)) { L.startTag = VIEW_TRASH; start.clear(); }
@@ -7241,23 +7697,20 @@ static bool ResolveStart(Launch& L) {
         // (mesmo nome; "nome 2" se já existir) e abre ela. Outros (.cab, .iso...): o Explorador sabe abrir.
         std::wstring low = start; for (auto& c : low) c = towlower(c);
         if (low.size() > 4 && !low.compare(low.size() - 4, 4, L".zip")) {
-            std::wstring base = start.substr(0, start.size() - 4), dest = base;
-            for (int n = 2; GetFileAttributesW(dest.c_str()) != INVALID_FILE_ATTRIBUTES && n < 100; n++) dest = base + L" " + std::to_wstring(n);
-            CreateDirectoryW(dest.c_str(), nullptr);
-            wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
-            std::wstring cmd = L"\"" + std::wstring(sys) + L"\\tar.exe\" -xf \"" + start + L"\" -C \"" + dest + L"\"";
-            STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
-            DWORD code = 1;
-            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                WaitForSingleObject(pi.hProcess, 10 * 60 * 1000);
-                GetExitCodeProcess(pi.hProcess, &code);
-                CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+            finder_archive::CleanupIssue issue;
+            auto dest = finder_archive::Extract(start, &issue);
+            ReportCleanup(nullptr, issue);
+            if (!dest.empty()) {
+                start = dest;
+                at = FILE_ATTRIBUTE_DIRECTORY;
             }
-            Log(L"zip: %ls -> %ls (%lu)", start.c_str(), dest.c_str(), code);
-            if (code == 0) { start = dest; at = FILE_ATTRIBUTE_DIRECTORY; }
-            else {  // não deu (zip com senha, formato estranho): o Explorador abre
-                RemoveDirectoryW(dest.c_str());
-                ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + start + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+            else if (issue.publishError) {
+                auto text = L"无法保存解压结果（系统错误 " + std::to_wstring(issue.publishError) + L"）。请检查目标文件夹的占用情况和权限。";
+                MessageBoxW(nullptr, text.c_str(), L"访达", MB_ICONERROR);
+                return false;
+            }
+            else {
+                MessageBoxW(nullptr, L"解压失败。请检查压缩包是否损坏、是否需要密码，以及目标文件夹的权限和可用空间。", L"访达", MB_ICONERROR);
                 return false;
             }
         } else {
@@ -7429,6 +7882,7 @@ static int ForwardToReserve() {
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR arguments, int show) {
     g_inst = hi;
+    if (!_wcsicmp(arguments, L"--check-restore-default")) return FinderAssociation(false, true);
     if (!_wcsicmp(arguments, L"--restore-default")) return FinderAssociation(false);
     if (!finder_material::Enabled()) return ERROR_SERVICE_DISABLED;
     if (!_wcsicmp(arguments, L"--set-default")) return FinderAssociation(true);
@@ -7532,6 +7986,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR arguments, int show) {
     while (GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 
     finder_material::Close();
+    FinishWorkers();
     thumbs::Stop();
     drop->Release();
     ReleaseImages();
@@ -7596,6 +8051,7 @@ int FinderNativo(HINSTANCE hi, const std::wstring& dirBin) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    FinishWorkers();
     thumbs::Stop();
     drop->Release();
     Log(L"nativo: encerrado");

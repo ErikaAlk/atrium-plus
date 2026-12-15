@@ -1,6 +1,7 @@
 // Busca no índice do Windows Search (o "Spotlight" do Windows), via OLE DB/ADO.
 // Pastas fora do índice caem numa varredura simples pelo nome.
 #include "finder.h"
+#include "search_results.h"
 #include <shlwapi.h>
 #include <shlobj.h>
 #import "C:\\Program Files\\Common Files\\System\\ado\\msado15.dll" no_namespace rename("EOF", "AdoEOF")
@@ -88,13 +89,12 @@ int Smart(int kind, int max, const std::function<bool(const std::wstring&)>& onP
     return n;
 }
 
-int Index(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath) {
-    int n = 0;
+bool Index(const std::wstring& q, const std::wstring& folder, Results& results, const Cancelled& cancelled) {
     try {
         _ConnectionPtr con;
-        if (FAILED(con.CreateInstance(__uuidof(Connection)))) return -1;
+        if (FAILED(con.CreateInstance(__uuidof(Connection)))) return false;
         con->Open(L"Provider=Search.CollatorDSO;Extended Properties='Application=Windows';", L"", L"", adConnectUnspecified);
-        std::wstring sql = L"SELECT TOP " + std::to_wstring(max) + L" System.ItemUrl FROM SystemIndex WHERE (System.FileName LIKE '%" + LikeEscape(q) + L"%'";
+        std::wstring sql = L"SELECT System.ItemUrl FROM SystemIndex WHERE (System.FileName LIKE '%" + LikeEscape(q) + L"%'";
         std::wstring ct = ContainsTerm(q);
         if (!ct.empty()) sql += L" OR CONTAINS(System.Search.Contents, '\"" + ct + L"*\"')";  // conteúdo, como o Spotlight
         sql += L")";
@@ -105,18 +105,18 @@ int Index(const std::wstring& q, const std::wstring& folder, int max, const std:
             for (size_t i = 0; (i = f.find(L'\'', i)) != std::wstring::npos; i += 2) f.insert(i, 1, L'\'');
             sql += L" AND SCOPE='file:" + f + L"'";
         }
+        if (cancelled()) return false;
         _RecordsetPtr rs;
         rs.CreateInstance(__uuidof(Recordset));
         rs->Open(sql.c_str(), _variant_t((IDispatch*)con, true), adOpenForwardOnly, adLockReadOnly, adCmdText);
-        while (!rs->AdoEOF) {
+        while (!cancelled() && !rs->AdoEOF) {
             _variant_t v = rs->Fields->GetItem(0L)->Value;
             if (v.vt == VT_BSTR) {
                 std::wstring url = v.bstrVal;  // "file:C:/Users/..."
                 if (url.rfind(L"file:", 0) == 0) {
                     std::wstring p = url.substr(5);
                     for (auto& c : p) if (c == L'/') c = L'\\';
-                    n++;
-                    if (!onPath(p)) break;
+                    if (!results.Submit(p)) break;
                 }
             }
             rs->MoveNext();
@@ -124,17 +124,17 @@ int Index(const std::wstring& q, const std::wstring& folder, int max, const std:
         rs->Close();
         con->Close();
     } catch (_com_error&) {
-        return n ? n : -1;
+        return false;
     }
-    return n;
+    return true;
 }
 
 // Varredura pelo nome (subpastas incluídas), para pastas que o índice não cobre.
-int Walk(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath) {
-    int n = 0;
+void Walk(const std::wstring& q, const std::wstring& folder, Results& results, const Cancelled& cancelled) {
+    if (folder.empty() || results.Full()) return;
     bool stop = false;
     std::vector<std::wstring> stack{ folder };
-    while (!stack.empty() && !stop) {
+    while (!stack.empty() && !stop && !cancelled()) {
         std::wstring dir = stack.back();
         stack.pop_back();
         WIN32_FIND_DATAW fd;
@@ -142,16 +142,16 @@ int Walk(const std::wstring& q, const std::wstring& folder, int max, const std::
         HANDLE f = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
         if (f == INVALID_HANDLE_VALUE) continue;
         do {
+            if (cancelled()) { stop = true; break; }
             if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
             if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
             if (fd.cFileName[0] == L'.') continue;
             std::wstring p = dir + (dir.back() == L'\\' ? L"" : L"\\") + fd.cFileName;
-            if (StrStrIW(fd.cFileName, q.c_str())) { n++; if (!onPath(p) || n >= max) { stop = true; break; } }
+            if (StrStrIW(fd.cFileName, q.c_str()) && !results.Submit(p)) { stop = true; break; }
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) stack.push_back(p);
         } while (FindNextFileW(f, &fd));
         FindClose(f);
     }
-    return n;
 }
 
 }  // namespace search
@@ -187,7 +187,8 @@ bool LoadIndex() {  // com g_ixMu
     FILE* f = nullptr;
     if (_wfopen_s(&f, file.c_str(), L"rb") || !f) return !g_nodes.empty();
     uint32_t m = 0, v = 0; uint64_t n = 0, c = 0;
-    bool ok = fread(&m, 4, 1, f) && fread(&v, 4, 1, f) && fread(&n, 8, 1, f) && fread(&c, 8, 1, f) && m == 0x58444E49 && v == 2 && n < 50000000 && c < 2000000000;
+    bool ok = fread(&m, 4, 1, f) && fread(&v, 4, 1, f) && fread(&n, 8, 1, f) && fread(&c, 8, 1, f) &&
+              m == 0x58444E49 && v == 2 && n < 50000000 && c < 2000000000;
     std::vector<Node> nodes; std::wstring names;
     if (ok) {
         nodes.resize(n); names.resize(c);
@@ -218,13 +219,13 @@ std::wstring PathOf(uint32_t id) {
 
 }  // namespace
 
-int search::Spotlight(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath) {
+bool search::Spotlight(const std::wstring& q, const std::wstring& folder, Results& results, const Cancelled& cancelled) {
     std::wstring fq;
     for (wchar_t c : q) fq += Fold(c);
     while (!fq.empty() && fq.back() == L' ') fq.pop_back();
-    if (fq.empty()) return -1;
+    if (fq.empty()) return false;
     std::lock_guard<std::mutex> l(g_ixMu);
-    if (!LoadIndex()) return -1;
+    if (cancelled() || !LoadIndex()) return false;
     // tabela de dobra (minúscula sem acento) para comparar sem copiar os nomes
     static std::vector<wchar_t> fold;
     if (fold.empty()) { fold.resize(65536); for (int i = 0; i < 65536; i++) fold[i] = Fold((wchar_t)i); }
@@ -235,6 +236,7 @@ int search::Spotlight(const std::wstring& q, const std::wstring& folder, int max
     std::vector<Cand> cands;
     size_t ql = fq.size();
     for (uint32_t i = 0; i < g_nodes.size(); i++) {
+        if ((i & 255) == 0 && cancelled()) return false;
         const Node& n = g_nodes[i];
         if (n.parent == UINT32_MAX || n.len < ql) continue;
         const wchar_t* s = g_names.data() + n.name; const wchar_t* e = s + n.len;
@@ -243,16 +245,16 @@ int search::Spotlight(const std::wstring& q, const std::wstring& folder, int max
         int score = hit == s ? (n.len == ql ? 120 : 100) : (hit[-1] == L' ' || hit[-1] == L'-' || hit[-1] == L'_' || hit[-1] == L'.') ? 80 : 50;
         cands.push_back({ i, score, n.mtime });
     }
+    if (cancelled()) return false;
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.score != b.score ? a.score > b.score : a.mtime > b.mtime; });
-    int count = 0;
     for (auto& c : cands) {
+        if (cancelled()) break;
         std::wstring p = PathOf(c.id);
         if (!scope.empty()) {  // busca na pasta: só o que está dentro dela
             std::wstring lp = p; for (auto& ch : lp) ch = towlower(ch);
             if (lp.compare(0, scope.size(), scope) != 0) continue;
         }
-        count++;
-        if (!onPath(p) || count >= max) break;
+        if (!results.Submit(p)) break;
     }
-    return count;
+    return true;
 }

@@ -162,7 +162,7 @@ DesktopWidgets::DesktopWidgets(HINSTANCE instance)
     ParkTopmostFloor();
     world_.city = LocalCity();
     world_.lunar = &lunar_;
-    world_.weather = weather_->Latest(); // the last one, until the first fetch
+    world_.weather = weather_->Latest();
     world_.network = network_.get();
 }
 
@@ -311,8 +311,9 @@ void DesktopWidgets::SetEnabled(bool on)
         EndAnyEdit();
         DestroyEditHost();
         KillTimer(host_, kCaretTimer);
-        if (KillTimer(host_, kSaveTimer))
-            Save(); // typing not saved yet
+        if (KillTimer(host_, kSaveTimer) || !pendingLayout_.empty())
+            Save();
+        layoutLoaded_ = false;
         Clear();
         UpdateSources();
         ParkTopmostFloor();
@@ -568,8 +569,12 @@ void DesktopWidgets::Glide()
         KillTimer(host_, kGlideTimer);
 }
 
-bool DesktopWidgets::Add(WidgetKind kind, WidgetSize size, const std::wstring& displayId)
+WidgetAddResult DesktopWidgets::Add(WidgetKind kind, WidgetSize size, const std::wstring& displayId)
 {
+    if (!enabled_)
+        return WidgetAddResult::Disabled;
+    if (!layoutLoaded_)
+        return WidgetAddResult::Unreadable;
     EnsureDisplays();
     std::wstring targetId = displayId;
     if (targetId.empty() && !addTargetDisplay_.empty()) {
@@ -587,22 +592,27 @@ bool DesktopWidgets::Add(WidgetKind kind, WidgetSize size, const std::wstring& d
     if (!target)
         target = FindActiveDisplay(desktopDisplayId_);
     if (!target)
-        return false;
+        return WidgetAddResult::NoRoom;
     if (!WidgetSupports(kind, size))
         size = DefaultWidgetSize(kind);
     int c = 0, r = 0;
     if (!FreeCellNear(*target, 0, 0, size, nullptr, c, r)) {
         Log(L"widgets: no room for another");
-        return false;
+        return WidgetAddResult::NoRoom;
     }
     Create(kind, size, c, r, target->id);
-    if (std::ranges::find(seededDisplays_, target->id) == seededDisplays_.end())
+    const bool seeded = std::ranges::find(seededDisplays_, target->id) == seededDisplays_.end();
+    if (seeded)
         seededDisplays_.push_back(target->id);
-    if (enabled_)
-        Build();
-    Save();
+    if (!Save(true)) {
+        widgets_.pop_back();
+        if (seeded)
+            seededDisplays_.pop_back();
+        return WidgetAddResult::SaveFailed;
+    }
+    Build();
     Log(L"widgets: added %s %s at %d,%d", NameOf(kind), SizeName(size), c, r);
-    return true;
+    return WidgetAddResult::Added;
 }
 
 // Its window may be handling the message that asked for this.
@@ -721,6 +731,7 @@ void DesktopWidgets::LogRestackAnomaly(const WidgetStackPlan& plan, HWND fg, DWO
 
 void DesktopWidgets::Restack()
 {
+    restackPosted_ = false;
     if (!enabled_ || widgets_.empty())
         return;
     zMoving_ = true;

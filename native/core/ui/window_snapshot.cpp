@@ -39,16 +39,14 @@ float RoundedCoverage(int x, int y, int w, int h, float r)
 bool Blank(const uint8_t* src, int w, int h, int stride)
 {
     const uint8_t* mid = src + size_t(h / 2) * stride + size_t(w / 2) * 4;
-    bool nonZero = (mid[0] | mid[1] | mid[2] | mid[3]) != 0;
     int diff = 0;
     for (int y = 0; y < h; y += 4)
         for (int x = 0; x < w; x += 4) {
             const uint8_t* p = src + size_t(y) * stride + size_t(x) * 4;
-            nonZero = nonZero || (p[0] | p[1] | p[2] | p[3]) != 0;
             if ((std::abs(p[0] - mid[0]) > 6 || std::abs(p[1] - mid[1]) > 6 || std::abs(p[2] - mid[2]) > 6) && ++diff >= 32)
                 return false;
         }
-    return !nonZero || diff < 32;
+    return true;
 }
 
 } // namespace
@@ -75,23 +73,24 @@ IconImage SoftShadow(int w, int h)
     return IconImage::FromBgra(outW, outH, std::move(px));
 }
 
-WindowPicture BuildWindowPictureFromBgra(const uint8_t* src, int sw, int sh, int stride, int tw, int th, float radius, bool shadow)
+static WindowPicture ScalePicture(const uint8_t* src, int sw, int sh, int stride, int tw, int th, float radius, bool shadow, bool premultiplied)
 {
     if (!src || sw <= 0 || sh <= 0 || tw <= 0 || th <= 0 || stride < sw * 4)
         return {};
     WindowPicture p;
     p.width = tw;
     p.height = th;
+    p.corner = std::clamp(radius, 0.f, 0.5f * float(std::min(tw, th)));
     const int outW = tw + 2 * kPicturePad, outH = th + 2 * kPicturePad;
     std::vector<uint8_t> bgra(size_t(outW) * outH * 4, 0);
-    auto writePixel = [&](int x, int y, uint8_t b, uint8_t g, uint8_t r) {
+    auto writePixel = [&](int x, int y, uint8_t b, uint8_t g, uint8_t r, uint8_t alpha) {
         uint8_t* d = &bgra[(size_t(y + kPicturePad) * outW + x + kPicturePad) * 4];
         const float a = radius <= 0.5f ? 1.f : RoundedCoverage(x, y, tw, th, radius);
         if (a >= 1.f) {
             d[0] = b;
             d[1] = g;
             d[2] = r;
-            d[3] = 255;
+            d[3] = premultiplied ? alpha : 255;
             return;
         }
         d[0] = uint8_t(std::lround(b * a));
@@ -104,20 +103,20 @@ WindowPicture BuildWindowPictureFromBgra(const uint8_t* src, int sw, int sh, int
             const uint8_t* row = src + size_t(y) * stride;
             for (int x = 0; x < tw; ++x) {
                 const uint8_t* s = row + size_t(x) * 4;
-                writePixel(x, y, s[0], s[1], s[2]);
+                writePixel(x, y, s[0], s[1], s[2], s[3]);
             }
         }
     } else {
         std::vector<int> col(static_cast<size_t>(sw));
         for (int x = 0; x < sw; ++x)
             col[size_t(x)] = std::min(tw - 1, int(int64_t(x) * tw / sw));
-        std::vector<uint64_t> rowSum(size_t(tw) * 3, 0);
+        std::vector<uint64_t> rowSum(size_t(tw) * 4, 0);
         std::vector<uint32_t> rowCount(size_t(tw), 0);
         auto flushRow = [&](int ty) {
             for (int tx = 0; tx < tw; ++tx) {
                 const uint32_t n = std::max<uint32_t>(1, rowCount[size_t(tx)]);
-                const size_t idx = size_t(tx) * 3;
-                writePixel(tx, ty, uint8_t(rowSum[idx] / n), uint8_t(rowSum[idx + 1] / n), uint8_t(rowSum[idx + 2] / n));
+                const size_t idx = size_t(tx) * 4;
+                writePixel(tx, ty, uint8_t(rowSum[idx] / n), uint8_t(rowSum[idx + 1] / n), uint8_t(rowSum[idx + 2] / n), uint8_t(rowSum[idx + 3] / n));
             }
             std::ranges::fill(rowSum, 0);
             std::ranges::fill(rowCount, 0);
@@ -131,9 +130,11 @@ WindowPicture BuildWindowPictureFromBgra(const uint8_t* src, int sw, int sh, int
             for (int x = 0; x < sw; ++x) {
                 const size_t tx = size_t(col[size_t(x)]);
                 const uint8_t* s = row + size_t(x) * 4;
-                rowSum[tx * 3] += s[0];
-                rowSum[tx * 3 + 1] += s[1];
-                rowSum[tx * 3 + 2] += s[2];
+                rowSum[tx * 4] += s[0];
+                rowSum[tx * 4 + 1] += s[1];
+                rowSum[tx * 4 + 2] += s[2];
+                if (premultiplied)
+                    rowSum[tx * 4 + 3] += s[3];
                 ++rowCount[tx];
             }
         }
@@ -145,6 +146,11 @@ WindowPicture BuildWindowPictureFromBgra(const uint8_t* src, int sw, int sh, int
         p.shadow = SoftShadow(tw, th);
     p.ok = true;
     return p;
+}
+
+WindowPicture BuildWindowPictureFromBgra(const uint8_t* src, int sw, int sh, int stride, int tw, int th, float radius, bool shadow)
+{
+    return ScalePicture(src, sw, sh, stride, tw, th, radius, shadow, false);
 }
 
 namespace {
@@ -244,7 +250,7 @@ WindowPicture TryPrintWindow(HWND window, const RECT& win, const RECT& frame, in
         RECT part{std::max(0L, frame.left - win.left), std::max(0L, frame.top - win.top), std::min<LONG>(ww, frame.right - win.left),
                   std::min<LONG>(wh, frame.bottom - win.top)};
         const int pw = part.right - part.left, ph = part.bottom - part.top;
-        const uint8_t* src = static_cast<const uint8_t*>(bits) + (size_t(part.top) * ww + part.left) * 4;
+        const uint8_t* src = pw > 0 && ph > 0 ? static_cast<const uint8_t*>(bits) + (size_t(part.top) * ww + part.left) * 4 : nullptr;
         // Nothing came (some windows cannot be printed), or one plain colour (a window that has not
         // drawn itself yet): fall back to Windows.Graphics.Capture.
         if (pw > 0 && ph > 0 && !Blank(src, pw, ph, ww * 4))
@@ -265,8 +271,8 @@ bool FinderFullyVisible(HWND window, const RECT& frame)
         return false;
     MONITORINFO monitor{sizeof(monitor)};
     RECT overlap{};
-    if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONULL), &monitor) ||
-        !IntersectRect(&overlap, &monitor.rcMonitor, &frame) || !EqualRect(&overlap, &frame))
+    if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONULL), &monitor) || !IntersectRect(&overlap, &monitor.rcMonitor, &frame) ||
+        !EqualRect(&overlap, &frame))
         return false;
     for (HWND above = GetWindow(window, GW_HWNDPREV); above; above = GetWindow(above, GW_HWNDPREV)) {
         RECT bounds{};
@@ -477,7 +483,8 @@ WindowPicture Smaller(const WindowPicture& picture, int largeMax)
     const int w = std::max(1, int(std::lround(picture.width * g))), h = std::max(1, int(std::lround(picture.height * g)));
     const int stride = picture.image.width * 4;
     const uint8_t* src = picture.image.Data() + size_t(kPicturePad) * stride + size_t(kPicturePad) * 4;
-    WindowPicture out = BuildWindowPictureFromBgra(src, picture.width, picture.height, stride, w, h, picture.corner * g, false);
+    // 原图已裁过圆角，缩小时将透明度与预乘颜色一起平均。
+    WindowPicture out = ScalePicture(src, picture.width, picture.height, stride, w, h, 0, false, true);
     out.corner = picture.corner * g;
     return out;
 }

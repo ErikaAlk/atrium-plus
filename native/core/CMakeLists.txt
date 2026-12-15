@@ -28,7 +28,7 @@ endfunction()
 atrium_shader(glass.hlsl vs_5_0 VS g_GlassVS glass_vs.h)
 atrium_shader(glass.hlsl ps_5_0 PS g_GlassPS glass_ps.h)
 atrium_shader(glass.hlsl ps_5_0 PSBasic g_GlassBasicPS glass_basic_ps.h)
-atrium_shader(compare.hlsl cs_5_0 CS g_CompareCS compare_cs.h)
+atrium_shader(compare.hlsl cs_5_0 CSChanged g_CompareCS compare_cs.h)
 atrium_shader(backdrop_edge.hlsl ps_5_0 PS g_BackdropEdgePS backdrop_edge_ps.h)
 atrium_shader(backdrop_reduce.hlsl ps_5_0 PS g_BackdropReducePS backdrop_reduce_ps.h)
 atrium_shader(backdrop_hdr.hlsl ps_5_0 PS g_BackdropHdrPS backdrop_hdr_ps.h)
@@ -72,6 +72,7 @@ add_library(atrium_core_lib STATIC
     shell/task_model_windows.cpp
     shell/app_processes.cpp
     shell/app_catalog.cpp
+    shell/app_version.cpp
     shell/system_search.cpp
     shell/system_search_scope.cpp
     shell/file_search.cpp
@@ -204,6 +205,11 @@ add_dependencies(atrium_core_lib atrium_shaders)
 # C++/WinRT headers come with the Windows SDK.
 target_include_directories(atrium_core_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} PRIVATE ${shader_out})
 target_compile_definitions(atrium_core_lib PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+if(MSVC AND CMAKE_GENERATOR MATCHES "^Visual Studio")
+    # 仅并行编译核心库，访达的 Windows Search 类型库需要单独导入。
+    target_compile_options(atrium_core_lib PRIVATE /MP4)
+    target_precompile_headers(atrium_core_lib PRIVATE <windows.h> <unknwn.h> <winrt/base.h> <algorithm> <functional> <memory> <string> <vector>)
+endif()
 if(ATRIUM_DEVELOPMENT)
     target_compile_definitions(atrium_core_lib PUBLIC ATRIUM_DEVELOPMENT)
 endif()

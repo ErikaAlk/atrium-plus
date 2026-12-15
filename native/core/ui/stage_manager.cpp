@@ -509,28 +509,39 @@ StageDisplaySavedState StageManager::ExportState() const
     if (suspended_)
         return suspendedState_;
     StageDisplaySavedState state;
-    for (HWND h : ParkedInOrder())
-        state.parked.push_back({reinterpret_cast<uintptr_t>(h), parked_.at(h).key});
+    for (HWND h : ParkedInOrder()) {
+        const auto& p = parked_.at(h);
+        if (p.Current(h) && p.marker)
+            state.parked.push_back({reinterpret_cast<uintptr_t>(h), p.key, p.owner, p.marker.get_deleter().token});
+    }
     state.sets = recent_;
     return state;
 }
 
 void StageManager::LoadState(const StageDisplaySavedState& state)
 {
+    const auto tasks = tasks_.Snapshot(true);
+    std::unordered_map<std::wstring, std::wstring> remapped;
     for (const StageSavedWindow& w : state.parked) {
         HWND h = reinterpret_cast<HWND>(w.hwnd);
-        if (!IsWindow(h) || !IsWindowVisible(h) || !IsIconic(h) || StageAppExcluded(excluded_, w.key))
+        auto saved = WriteStageWindow(h, w.key, w.owner, w.token);
+        if (!w.owner && !w.token) {
+            saved.Remove(L"pid");
+            saved.Remove(L"tid");
+            saved.Remove(L"token");
+        }
+        const auto record = ReadStageWindow(saved, tasks);
+        if (!record || parked_.contains(h) || StageAppExcluded(excluded_, record->key))
             continue;
-        std::wstring key = w.key;
-        if (key.find(L'|') == std::wstring::npos)
-            key = WindowKey(key, h); // kept by an earlier version, by app
-        parked_[h] = Parked{std::move(key), ++seq_, 0, true, {}};
+        remapped.emplace(w.key, record->key);
+        parked_[h] = Parked{record->key, ++seq_, 0, true, {}, record->owner, MarkStageWindow(h, record->token)};
     }
     for (const Set& raw : state.sets) {
         Set set;
         for (const std::wstring& key : raw) {
             for (const auto& [h, p] : parked_) {
-                const bool matchesKey = p.key == key || (key.find(L'|') == std::wstring::npos && AppKeyOf(p.key) == key);
+                const bool matchesKey = p.key == key || (remapped.contains(key) && remapped.at(key) == p.key) ||
+                                        (key.find(L'|') == std::wstring::npos && AppKeyOf(p.key) == key);
                 const bool seen = HasKey(set, p.key) || std::ranges::any_of(recent_, [&](const Set& prev) { return HasKey(prev, p.key); });
                 if (matchesKey && !seen)
                     set.push_back(p.key);

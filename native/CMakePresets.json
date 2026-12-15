@@ -15,7 +15,7 @@
         "value": "x64",
         "strategy": "external"
       },
-      "binaryDir": "${sourceDir}/build/win-x64",
+      "binaryDir": "${sourceDir}/build/win-x64-ninja",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"

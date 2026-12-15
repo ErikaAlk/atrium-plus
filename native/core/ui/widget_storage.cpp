@@ -82,6 +82,46 @@ std::wstring LayoutPath()
     return p.substr(0, p.find_last_of(L'\\')) + L"\\widgets.json";
 }
 
+// 只有文件不存在时返回空字符串，读取失败和内容为空都阻止覆盖。
+std::optional<std::wstring> ReadLayoutFile(const std::wstring& path)
+{
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND)
+            return std::wstring{};
+        return std::nullopt;
+    }
+    if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+        return std::nullopt;
+    auto text = ReadTextFile(path);
+    if (text.empty())
+        return std::nullopt;
+    return text;
+}
+
+bool ReplaceLayoutFile(const std::wstring& path, const std::wstring& expected, const std::wstring& text)
+{
+    GUID id{};
+    wchar_t suffix[40]{};
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, suffix, int(std::size(suffix))))
+        return false;
+    const std::wstring stage = path + L"." + suffix;
+    if (!WriteTextFile(stage, text))
+        return false;
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (expected.empty() ? 0 : MOVEFILE_REPLACE_EXISTING);
+    if (ReadLayoutFile(path) == expected && MoveFileExW(stage.c_str(), path.c_str(), flags))
+        return true;
+    DeleteFileW(stage.c_str());
+    return false;
+}
+
+bool RetireLayoutDraft(const std::wstring& path, const std::wstring& expected)
+{
+    winrt::file_handle guard(CreateFileW(path.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    FILE_DISPOSITION_INFO info{TRUE};
+    return guard && ReadLayoutFile(path) == expected && SetFileInformationByHandle(guard.get(), FileDispositionInfo, &info, sizeof(info));
+}
+
 std::vector<std::wstring> ParseCityList(const json::JsonObject& e)
 {
     std::vector<std::wstring> cities;
@@ -413,20 +453,30 @@ bool ParseWidgetLayoutJson(const std::wstring& text, const std::wstring& desktop
     json::JsonObject o{nullptr};
     if (!json::JsonObject::TryParse(text, o) || !o.HasKey(L"widgets") || o.GetNamedValue(L"widgets").ValueType() != json::JsonValueType::Array)
         return false;
-    const bool hasSeededKey = o.HasKey(L"seededDisplays") && o.GetNamedValue(L"seededDisplays").ValueType() == json::JsonValueType::Array;
+    const bool hasSeededKey = o.HasKey(L"seededDisplays");
     if (hasSeededKey) {
-        for (const auto& sv : o.GetNamedArray(L"seededDisplays"))
-            if (sv.ValueType() == json::JsonValueType::String)
-                AddUniqueDisplay(out.seededDisplays, std::wstring(sv.GetString()));
+        if (o.GetNamedValue(L"seededDisplays").ValueType() != json::JsonValueType::Array)
+            return false;
+        for (const auto& sv : o.GetNamedArray(L"seededDisplays")) {
+            if (sv.ValueType() != json::JsonValueType::String)
+                return false;
+            AddUniqueDisplay(out.seededDisplays, std::wstring(sv.GetString()));
+        }
     }
     for (const auto& v : o.GetNamedArray(L"widgets")) {
         if (v.ValueType() != json::JsonValueType::Object)
-            continue;
+            return false;
         json::JsonObject e = v.GetObject();
         WidgetKind k;
         if (!ParseKind(std::wstring(e.GetNamedString(L"kind", L"")), k))
-            continue;
-        const WidgetSize size = NormalizeWidgetSize(k, ParseSize(std::wstring(e.GetNamedString(L"size", L"small"))));
+            return false;
+        const std::wstring sizeName(e.GetNamedString(L"size", L"small"));
+        if (sizeName != SizeName(ParseSize(sizeName)))
+            return false;
+        const WidgetSize size = NormalizeWidgetSize(k, ParseSize(sizeName));
+        const double col = e.GetNamedNumber(L"col", 0), row = e.GetNamedNumber(L"row", 0);
+        if (col < 0 || row < 0 || col > 65535 || row > 65535 || col != std::floor(col) || row != std::floor(row))
+            return false;
         std::wstring display(e.GetNamedString(L"display", L""));
         if (display.empty())
             display = desktopDisplayId;
@@ -434,7 +484,7 @@ bool ParseWidgetLayoutJson(const std::wstring& text, const std::wstring& desktop
         if (k == WidgetKind::DeskFiles && size != WidgetSize::Large)
             content.text.clear();
         AddUniqueDisplay(out.seededDisplays, display);
-        out.widgets.push_back({k, size, int(e.GetNamedNumber(L"col", 0)), int(e.GetNamedNumber(L"row", 0)), std::move(display), std::move(content)});
+        out.widgets.push_back({k, size, int(col), int(row), std::move(display), std::move(content)});
     }
     if (!hasSeededKey)
         AddUniqueDisplay(out.seededDisplays, desktopDisplayId);
@@ -625,7 +675,7 @@ void DesktopWidgets::SetDisplays(std::vector<WidgetDisplay> displays, std::wstri
     allDisplays_ = allDisplays;
     if (!addTargetDisplay_.empty() && !IsDisplayActive(addTargetDisplay_))
         ClearAddTarget();
-    if (!enabled_)
+    if (!enabled_ || !layoutLoaded_)
         return;
     const bool seeded = SeedActiveDisplays();
     RefitToGrid(onlyInsetsChanged);
@@ -722,30 +772,96 @@ void DesktopWidgets::Load()
     EnsureDisplays();
     widgets_.clear();
     seededDisplays_.clear();
-    std::wstring text = ReadTextFile(LayoutPath());
-    bool read = false;
-    if (!text.empty()) {
-        read = LoadFromJson(text);
-        if (!read)
-            Log(L"widgets: %s is not valid, starting afresh", LayoutPath().c_str());
+    const auto path = LayoutPath();
+    layoutLoaded_ = false;
+    if (pendingLayout_.empty()) {
+        const auto original = ReadLayoutFile(path);
+        const auto draft = ReadLayoutFile(path + L".pending");
+        if (!original || !draft)
+            return;
+        savedLayout_ = *original;
+        draftText_ = *draft;
+        if (!draftText_.empty()) {
+            json::JsonObject data{nullptr};
+            if (!json::JsonObject::TryParse(draftText_, data) || data.Size() != 3 ||
+                data.GetNamedString(L"format", L"") != L"Atrium.WidgetDraft.1" || !data.HasKey(L"original") ||
+                data.GetNamedValue(L"original").ValueType() != json::JsonValueType::String)
+                return;
+            const std::wstring layout(data.GetNamedString(L"layout", L""));
+            if (layout.empty() || (savedLayout_ != layout && savedLayout_ != std::wstring(data.GetNamedString(L"original"))))
+                return;
+            WidgetLayoutData parsed;
+            if (!ParseWidgetLayoutJson(layout, desktopDisplayId_, parsed))
+                return;
+            pendingLayout_ = layout;
+        }
     }
-    if (!read)
+    const auto& current = pendingLayout_.empty() ? savedLayout_ : pendingLayout_;
+    if (current.empty()) {
         LoadDefaults();
+    } else if (!LoadFromJson(current)) {
+        Log(L"widgets: invalid layout in %s", path.c_str());
+        return;
+    }
+    layoutLoaded_ = true;
+    if (!pendingLayout_.empty() && !CommitDraft())
+        SaveSoon();
     if (SeedActiveDisplays()) {
         RefitToGrid(false);
         Save();
     }
 }
 
-void DesktopWidgets::Save() const
+bool DesktopWidgets::CommitDraft()
 {
+    if (pendingLayout_.empty())
+        return true;
+    const auto path = LayoutPath();
+    const auto draft = path + L".pending";
+    if (savedLayout_ != pendingLayout_) {
+        json::JsonObject data;
+        data.SetNamedValue(L"format", json::JsonValue::CreateStringValue(L"Atrium.WidgetDraft.1"));
+        data.SetNamedValue(L"original", json::JsonValue::CreateStringValue(savedLayout_));
+        data.SetNamedValue(L"layout", json::JsonValue::CreateStringValue(pendingLayout_));
+        const std::wstring content(data.Stringify());
+        if (content != draftText_ && !ReplaceLayoutFile(draft, draftText_, content))
+            return false;
+        draftText_ = content;
+        if (ReadLayoutFile(draft) != draftText_ || !ReplaceLayoutFile(path, savedLayout_, pendingLayout_))
+            return false;
+        savedLayout_ = pendingLayout_;
+    }
+    if (!draftText_.empty() && !RetireLayoutDraft(draft, draftText_))
+        return false;
+    draftText_.clear();
+    pendingLayout_.clear();
+    return true;
+}
+
+bool DesktopWidgets::Save(bool adding)
+{
+    if (!layoutLoaded_)
+        return false;
     WidgetLayoutData data;
     data.widgets.reserve(widgets_.size());
     for (const auto& w : widgets_)
         data.widgets.push_back({w->kind, w->size, w->savedCol, w->savedRow, w->display, w->content});
     data.seededDisplays = seededDisplays_;
-    if (!WriteTextFile(LayoutPath(), SerializeWidgetLayoutJson(data)))
-        Log(L"widgets: could not save the layout");
+    auto text = SerializeWidgetLayoutJson(data);
+    if (adding) {
+        // 添加成功才显示新组件，失败时不能把它带入下次恢复的草稿。
+        const auto path = LayoutPath();
+        if (!CommitDraft() || ReadLayoutFile(path + L".pending") != std::wstring{} || !ReplaceLayoutFile(path, savedLayout_, text))
+            return false;
+        savedLayout_ = std::move(text);
+        return true;
+    }
+    pendingLayout_ = std::move(text);
+    if (!CommitDraft()) {
+        Log(L"widgets: layout save pending");
+        return false;
+    }
+    return true;
 }
 
 void DesktopWidgets::SaveSoon() { SetTimer(host_, kSaveTimer, kSaveMs, nullptr); }

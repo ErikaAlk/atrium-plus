@@ -527,7 +527,10 @@ BarAnimation BarPainter::Animate(const BarScene& scene, double nowMs, uint64_t s
         appHoverPlate_ = {appHoverX_ - half, hovered->plate.top, appHoverX_ + half, hovered->plate.bottom};
     }
     anim.body |= PruneLeavingItems(scene, dt, snap, rebuildLastApps);
-    anim.body |= StepStatusRing(statusMotion_, scene.status, nowMs, dt);
+    if (!scene.statusIcons && std::ranges::find(scene.extras, L"#status", &SceneItem::key) != scene.extras.end())
+        anim.body |= StepStatusRing(statusMotion_, scene.status, nowMs, dt);
+    else
+        statusMotion_ = {};
 
     constexpr double kImeFadeMs = 180;
     const float prevImeFade = imeFade_;

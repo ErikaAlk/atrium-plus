@@ -1,4 +1,4 @@
-﻿// Botão verde dos nossos apps (Finder, Ajustes, Notas, Terminal, Monitor de Atividade): maximizar/restaurar
+// Botão verde dos nossos apps (Finder, Ajustes, Notas, Terminal, Monitor de Atividade): maximizar/restaurar
 // com a mesma animação do "ampliar" do Shell (ampliar.cpp). O Shell mostra a foto da janela parada; a janela
 // muda de tamanho escondida (cloak, só vale para a própria janela); ~100 ms depois o Shell tira a foto já no
 // tamanho novo e a anima do retângulo antigo ao novo; no fim manda "MacJanelaMostrar" e a janela reaparece.

@@ -249,7 +249,7 @@ struct Settings {
     static bool FromJson(const std::wstring& text, const Settings& base, Settings& out);
 };
 
-enum class SettingsFileState { Missing, Valid, Corrupt, FutureVersion };
+enum class SettingsFileState { Missing, Valid, Corrupt, FutureVersion, Unreadable };
 
 // %LOCALAPPDATA%\Atrium (or --data-dir in development builds)
 bool ParseDataDirArgument(const std::vector<std::wstring>& args, std::wstring& outDir, bool& specified);

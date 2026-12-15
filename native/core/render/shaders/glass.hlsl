@@ -203,8 +203,8 @@ float3 bg(float2 px, float lod) { return Bg.SampleLevel(Linear, (px + RoiOrigin)
 void cubicAxis(float pixel, out float2 locations, out float blend)
 {
     float t = frac(pixel), u = 1 - t;
-    blend = (1 + 3*t + 3*t*t - 2*t*t*t) / 6;
-    locations = floor(pixel) + float2(-u*u*u / (6*(1-blend)), 1 + t*t*t / (6*blend)) + 0.5;
+    blend = (1 + 3 * t + 3 * t * t - 2 * t * t * t) / 6;
+    locations = floor(pixel) + float2(-u * u * u / (6 * (1 - blend)), 1 + t * t * t / (6 * blend)) + 0.5;
 }
 
 float3 cubicBackdrop(float2 uv, uint level)

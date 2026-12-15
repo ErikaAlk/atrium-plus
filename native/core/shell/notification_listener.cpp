@@ -126,11 +126,16 @@ void RecordForegroundApp(std::vector<ForegroundApp>& recent, ULONGLONG nowTick)
     }
     if (exe.empty())
         return;
-    const std::wstring aumid = FoldCase(detail::PackagedAumidForExe(exe));
-    if (auto it = std::ranges::find_if(recent, [&](const ForegroundApp& f) { return f.exe == exe && f.aumid == aumid; }); it != recent.end())
-        it->tick = nowTick;
-    else
-        recent.push_back({std::move(exe), aumid, nowTick});
+    auto it = std::ranges::find(recent, exe, &ForegroundApp::exe);
+    if (it == recent.end()) {
+        auto aumid = FoldCase(detail::PackagedAumidForExe(exe));
+        recent.push_back({std::move(exe), std::move(aumid), nowTick});
+        return;
+    }
+    it->tick = nowTick;
+    // Package updates have a new versioned path. Keep retrying a manifest that was unavailable.
+    if (it->aumid.empty() && detail::IsPackagedPath(exe))
+        it->aumid = FoldCase(detail::PackagedAumidForExe(exe));
 }
 
 bool SenderInFront(const SeenToast& toast, const std::vector<ForegroundApp>& recent)

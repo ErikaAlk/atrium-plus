@@ -158,7 +158,7 @@ public sealed partial class MainWindow
             Canvas.SetTop(_next, ControlsY);
             Put(_heart, cx - 2 * ControlStep - ControlR, ControlsY - ControlR, 2 * ControlR, 2 * ControlR);
             Box(_lyrics, cx + 2 * ControlStep - ControlR, ControlsY - ControlR, 2 * ControlR, 2 * ControlR);
-            return moving; // it plays on while the bars move
+            return IsOpen && moving;
         }
     }
 
@@ -176,21 +176,25 @@ public sealed partial class MainWindow
         private double _opened = double.MaxValue;
 
         private sealed record StackItem(string Name, string Path, bool IsFile);
+        private StackItem[] _entries = [];
+        private double[] _labelWidths = [];
 
         // The names the frame was laid out for: the folders may change before it shows.
         private sealed record Frame(double Left, double Top, double W, double H, bool Fan, StackItem[] Items, double[] LabelW);
 
         public StacksScene(MainWindow m, Border stage, Canvas root) : base(m, stage, root) { }
 
-        private StackItem[] Items()
+        private void ReadEntries()
         {
             var folders = M.CurrentSettings.FolderStacks;
             var files = M.CurrentSettings.FolderStackFiles;
+            int count = Math.Clamp(M.CurrentSettings.FolderStackMax, 4, 7);
             var configured = folders.Select(p => (Path: p, DefaultIsFile: false))
                 .Concat(files.Select(p => (Path: p, DefaultIsFile: true)))
+                .Take(count)
                 .Select(entry =>
                 {
-                    bool isFile = IsStackFile(entry.Path, entry.DefaultIsFile);
+                    bool isFile = M.IsStackFile(entry.Path, entry.DefaultIsFile);
                     return new StackItem(StackItemName(entry.Path, isFile), entry.Path, isFile);
                 });
             StackItem[] items = folders.Count > 0 || files.Count > 0
@@ -203,7 +207,8 @@ public sealed partial class MainWindow
                     new(Loc.T("Pictures"), "", false),
                     new(Loc.T("Music"), "", false),
                 ];
-            return [.. items.Take(Math.Clamp(M.CurrentSettings.FolderStackMax, 4, 24)).Take(7)];
+            _entries = items.Length <= count ? items : items[..count];
+            _labelWidths = [.. _entries.Select(item => LabelWidth(item.Name))];
         }
 
         private bool Fan => M.CurrentSettings.FolderStackLayout != "column";
@@ -213,9 +218,17 @@ public sealed partial class MainWindow
         // One slot left of the tray, where the bar puts it.
         protected override Vector2 Anchor => new((float)(Bar!.TrayX >= 0 ? Bar.TrayX - Bar.P * 0.6 : BarRight - 3 * Bar.P), (float)PopupBottom);
         protected override void Ink(int piece, bool dark) => _ink.Set(dark);
-        protected override void Entered() => _opened = double.MaxValue;
+        protected override void Entered()
+        {
+            ReadEntries();
+            _opened = double.MaxValue;
+        }
         protected override void PoppedIn() => _opened = Now;
-        protected override void Refreshed() => _opened = Environment.TickCount64; // another layout or other folders: it opens again
+        protected override void Refreshed()
+        {
+            ReadEntries();
+            _opened = Environment.TickCount64;
+        }
 
         private static double Lean(double rise) => Arc - Math.Sqrt(Math.Max(0, Arc * Arc - rise * rise));
         // kStackTilt: the name along the arc's radius, leaning a little less than the arc turns (radians).
@@ -227,7 +240,7 @@ public sealed partial class MainWindow
 
         protected override (GlassTile[] Tiles, object State) Pieces()
         {
-            var items = Items();
+            var items = _entries;
             double ax = Anchor.X, foot = PopupBottom + Gap * S;
             if (!Fan)
             {
@@ -237,7 +250,7 @@ public sealed partial class MainWindow
                     new Frame(left, PopupBottom - h, w, h, false, items, []));
             }
             // The names' capsules, each its own piece of glass, flying out with their folders.
-            double[] widths = [.. items.Select(item => LabelWidth(item.Name))];
+            double[] widths = _labelWidths;
             var tiles = new List<GlassTile>();
             for (int i = 0; i < items.Length; i++)
             {

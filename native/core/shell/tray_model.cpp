@@ -2,6 +2,7 @@
 #include "shell/tray_model.h"
 
 #include "log.h"
+#include "shell/app_version.h"
 #include "shell/messengers.h"
 #include "shell/shell_icon.h"
 #include "shell/shell_taskbar.h"
@@ -33,27 +34,6 @@ constexpr int kIconPx = 64;
 constexpr size_t kMaxHostNames = 256;
 using InkCache = std::map<uint64_t, std::pair<std::shared_ptr<const IconImage>, bool>>;
 using HostNameMap = std::map<std::wstring, std::pair<std::wstring, std::wstring>>;
-
-std::wstring VersionString(const std::wstring& path, const wchar_t* field)
-{
-    DWORD handle = 0, size = GetFileVersionInfoSizeW(path.c_str(), &handle);
-    std::vector<BYTE> data(size);
-    if (!size || !GetFileVersionInfoW(path.c_str(), 0, size, data.data()))
-        return {};
-    WORD* lang = nullptr;
-    UINT len = 0;
-    wchar_t block[16]{};
-    if (VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation", reinterpret_cast<void**>(&lang), &len) && len >= 4)
-        swprintf_s(block, L"%04x%04x", lang[0], lang[1]);
-    for (const wchar_t* cp : {block[0] ? static_cast<const wchar_t*>(block) : L"040904B0", L"040904B0", L"040904E4"}) {
-        wchar_t sub[96];
-        swprintf_s(sub, L"\\StringFileInfo\\%s\\%s", cp, field);
-        wchar_t* value = nullptr;
-        if (VerQueryValueW(data.data(), sub, reinterpret_cast<void**>(&value), &len) && value && len && *value)
-            return value;
-    }
-    return {};
-}
 
 // "{6D809377-...}\Tailscale\tailscale-ipn.exe": a known folder, then the rest.
 std::wstring ResolveKnownFolder(const std::wstring& path)
@@ -159,8 +139,9 @@ std::map<std::wstring, Program> RunningPrograms()
     auto each = [](HWND h, LPARAM l) -> BOOL {
         auto* c = reinterpret_cast<Ctx*>(l);
         DWORD pid = 0;
-        GetWindowThreadProcessId(h, &pid);
-        auto it = c->paths->find(pid);
+        if (!GetWindowThreadProcessId(h, &pid) || !pid)
+            return TRUE;
+        const auto it = c->paths->find(pid);
         if (it == c->paths->end())
             return TRUE;
         Program& p = (*c->out)[it->second];
@@ -249,7 +230,7 @@ std::pair<std::wstring, std::wstring> ExeVersionNames(const std::wstring& path, 
         cache.clear();
     auto [it, fresh] = cache.try_emplace(path);
     if (fresh)
-        it->second = {VersionString(path, L"FileDescription"), VersionString(path, L"ProductName")};
+        it->second = TrayVersionNames(path);
     return it->second;
 }
 
@@ -597,6 +578,16 @@ void TrayModel::Refresh()
     cv_.notify_all();
 }
 
+void TrayModel::CatalogChanged()
+{
+    {
+        std::lock_guard g(mutex_);
+        ++catalogGeneration_;
+        hostNames_.clear();
+    }
+    Refresh();
+}
+
 void TrayModel::SetHosting(bool on)
 {
     std::unique_ptr<TrayHost> host;
@@ -635,17 +626,20 @@ void TrayModel::EnqueueMetaJobLocked(std::vector<std::wstring> exes)
 
 void TrayModel::RunMetaJob(const std::vector<std::wstring>& exes)
 {
+    const auto generation = catalogGeneration_.load();
     std::vector<std::pair<std::wstring, std::pair<std::wstring, std::wstring>>> resolved;
     resolved.reserve(exes.size());
     for (const std::wstring& exe : exes) {
         if (stopEvent_ && WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0)
             return;
-        resolved.emplace_back(exe, std::pair{VersionString(exe, L"FileDescription"), VersionString(exe, L"ProductName")});
+        resolved.emplace_back(exe, TrayVersionNames(exe));
     }
     if (resolved.empty())
         return;
     {
         std::lock_guard g(mutex_);
+        if (generation != catalogGeneration_.load())
+            return;
         if (hostNames_.size() >= kMaxHostNames)
             hostNames_.clear();
         for (auto& [exe, meta] : resolved)

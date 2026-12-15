@@ -13,6 +13,7 @@
 #include "render/capture.h"
 #include "resource.h"
 #include "settings.h"
+#include "settings_document.h"
 #include "settings_server.h"
 #include "shell/app_registration.h"
 #include "shell/system_chrome.h"
@@ -36,6 +37,27 @@
 using namespace atrium;
 
 namespace {
+
+std::optional<SettingsDocument> ReadStartupSettings()
+{
+    winrt::handle writer{OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, L"Local\\Atrium.Settings.File")};
+    if (writer) {
+        const DWORD wait = WaitForSingleObject(writer.get(), 5000);
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
+            return {};
+        ReleaseMutex(writer.get());
+    } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+        return {};
+    }
+    const auto dir = DataDirectory();
+    const DWORD attributes = dir.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(dir.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+        return {};
+    auto file = LoadSettingsDocument(SettingsPath());
+    if (file.state == SettingsFileState::Unreadable)
+        return {};
+    return file;
+}
 
 LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -83,14 +105,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     }
     int argumentCount = 0;
     auto* startupArguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
-    std::vector<std::wstring> args(startupArguments, startupArguments + (startupArguments ? argumentCount : 0));
+    if (!startupArguments)
+        return 1;
+    std::vector<std::wstring> args(startupArguments, startupArguments + argumentCount);
     LocalFree(static_cast<HLOCAL>(startupArguments));
     const atrium::CoreLaunchOptions launch = atrium::ParseCoreLaunchOptions(args);
     g_app.readyEvent = launch.readyEvent;
     if (const std::optional<int> code = HandleLaunchCommand(launch, instance))
         return *code;
     int instanceExit = 0;
-    HANDLE mutex = AcquireInstanceMutex(instanceExit, launch.replace);
+    winrt::handle mutex{AcquireInstanceMutex(instanceExit, launch.replace)};
     if (!mutex)
         return instanceExit;
 
@@ -98,6 +122,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     SetCurrentProcessExplicitAppUserModelID(kAppId);
     g_app.instance = instance;
     Log(L"core: starting");
+    auto initial = ReadStartupSettings();
+    if (!initial) {
+        Log(L"core: settings file could not be read, startup stopped before changing the desktop");
+        if (g_app.readyEvent.empty())
+            MessageBoxW(nullptr, Tr(L"Could not read the settings file. The original file was kept. Please try again."), L"Atrium Plus", MB_OK | MB_ICONERROR);
+        ShutdownLog();
+        ReleaseMutex(mutex.get());
+        return 1;
+    }
     if (LowIntegrity())
         Log(L"core: running at low integrity (Atrium.exe has a Low label?): settings cannot be saved, the Windows key is left alone");
     RegisterApplication(ExeDir());
@@ -106,7 +139,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 
     CreateHostWindow(instance);
 
-    Settings settings = LoadSettings();
+    auto& settings = initial->settings;
     SetLanguage(settings.language);
     SyncGlassAppearance();
     std::thread startupThread = StartLogonUpdate(settings);
@@ -119,7 +152,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     if (settings.remoteVisible)
         Log(L"core: remote-control mode on: Atrium shows in every capture, the glass shows the wallpaper");
 
-    InitializeSubsystems(instance, settings);
+    InitializeSubsystems(instance, *initial);
+    initial.reset();
     AddTrayIcon();
     UpdateStatus();
     g_app.brightnessNotify = RegisterPowerSettingNotification(g_app.host, &kBrightnessSetting, DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -141,6 +175,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    ShutdownApp(mutex, startupThread);
+    ShutdownApp(mutex.detach(), startupThread);
     return 0;
 }

@@ -32,11 +32,6 @@ public sealed partial class MainWindow
         new("Terminal", Color.FromArgb(255, 0x2C, 0x2C, 0x2E), true),
     ];
 
-    // Preview DIP: the desktop's boxes (172 x 112, 22 from the edge, turned 22 degrees) at about 0.6.
-    private const double StageBoxW = 100, StageBoxH = 64, StageSlotGap = 26, StageEdge = 16, StageMargin = 16;
-    private const double StageTilt = 22, StageHoverTilt = 7;
-    private const double StageBarH = 34, StageBarRoom = 56, StageWinGap = 30;
-
     private List<int> _stageFront = [0];
     private readonly List<List<int>> _stageStrip = [[1, 2], [3], [4]];
     private readonly Dictionary<string, Grid> _stageCards = [];
@@ -45,7 +40,8 @@ public sealed partial class MainWindow
     // elements below): one image instead of a hundred elements, with an exact outline for its shadow.
     private readonly Dictionary<string, BitmapImage> _stageArt = [];
     private Task? _stageArtLoading;
-    private int _stageResize;
+    private int _stageResize, _stageReplay;
+    private bool _stageWaitingForArt, _stageAnimate;
     private Grid? _stageCenter, _stageBar;
     private Canvas? _stageLayer; // the strip: slides out of the edge as a whole
     private Image? _stageBarGlass;
@@ -54,7 +50,6 @@ public sealed partial class MainWindow
     private int _stageHideId;
 
     private static string StageKey(List<int> set) => string.Join(",", set);
-    private double StageSide => CurrentSettings.StageOnRight ? -1 : 1; // +1: the strip on the left
 
     private void OnStagePreviewSizeChanged(object sender, SizeChangedEventArgs e)
     {
@@ -81,6 +76,7 @@ public sealed partial class MainWindow
         {
             foreach (string name in new[] { $"window-{a}", $"icon-{a}" })
             {
+                if (_session.Closed) return;
                 try
                 {
                     var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(StageArtPath(name));
@@ -99,24 +95,37 @@ public sealed partial class MainWindow
     private async void OnStageReplay(object sender, RoutedEventArgs e)
     {
         if (_stageStrip.Count == 0) return;
+        int id = ++_stageReplay;
+        var picked = _stageStrip[0];
         if (!_stageOut)
         {
             // Auto-hidden: out of the edge first, as the pointer would bring it.
             StageReveal(true, true);
             await Task.Delay(420);
-            if (_session.Closed || _stageStrip.Count == 0) return;
-            StagePick(_stageStrip[0], false);
+            if (_session.Closed || id != _stageReplay || _page != 5 || !_stageStrip.Contains(picked)) return;
+            StagePick(picked, false);
             await Task.Delay(1400);
-            if (_session.Closed) return;
+            if (_session.Closed || id != _stageReplay || _page != 5) return;
             StageHideSoon();
             return;
         }
-        StagePick(_stageStrip[0], false);
+        StagePick(picked, false);
+    }
+
+    private async void WaitForStageArt()
+    {
+        if (_stageWaitingForArt) return;
+        _stageWaitingForArt = true;
+        await LoadStageArt();
+        _stageWaitingForArt = false;
+        if (!_session.Closed && _page == 5) ShowStagePreview(_stageAnimate);
     }
 
     // Lays the desktop out again from the model; `animate`: the stage and the strip come in.
     private void ShowStagePreview(bool animate)
     {
+        if (_session.Closed || _page != 5) return;
+        ++_stageReplay;
         if (ContinuousCorners.Original(StagePreview) is not ImageBrush) StagePreview.Background = PhotoBrush();
         if (!_stagePointerHooked)
         {
@@ -141,9 +150,8 @@ public sealed partial class MainWindow
         if (_stageArtLoading is not { IsCompleted: true })
         {
             // The first time, a moment before the pictures are decoded.
-            LoadStageArt().ContinueWith(
-                _ => DispatcherQueue.TryEnqueue(() => { if (!_session.Closed && _page == 5) ShowStagePreview(animate); }),
-                TaskScheduler.Default);
+            _stageAnimate = animate;
+            WaitForStageArt();
             return;
         }
         _stageBuilt = true;
@@ -196,29 +204,6 @@ public sealed partial class MainWindow
             if (animate) StageAppear(_stageCenter, 0.98f);
         }
         StageRenderGlass(w, h);
-    }
-
-    private static GlassTile StageBarTile(double width, double height)
-    {
-        double w = Math.Min(width * 0.52, 480);
-        return new GlassTile((width - w) / 2, height - 10 - StageBarH, w, StageBarH, StageBarH / 2);
-    }
-
-    private Rect StageBox(int i, int n, double w, double h)
-    {
-        double slot = StageBoxH + StageSlotGap, used = n * slot - StageSlotGap;
-        double top = Math.Max(16, (h - StageBarRoom - used) / 2);
-        double x = CurrentSettings.StageOnRight ? w - StageEdge - StageBoxW : StageEdge;
-        return new Rect(x, top + i * slot, StageBoxW, StageBoxH);
-    }
-
-    // The room of the app in front: beside the strip, above the bar.
-    private Rect StageRoom(double w, double h)
-    {
-        double strip = StageEdge + StageBoxW + StageWinGap;
-        double left = CurrentSettings.StageOnRight ? StageWinGap : strip;
-        double right = CurrentSettings.StageOnRight ? w - strip : w - StageWinGap;
-        return new Rect(left, 22, Math.Max(40, right - left), Math.Max(40, h - StageBarRoom - 22 - 12));
     }
 
     // ---- The bar's glass (the strip has none) ----
@@ -401,7 +386,11 @@ public sealed partial class MainWindow
         {
             bool shift = (e.KeyModifiers & VirtualKeyModifiers.Shift) != 0;
             var picked = _stageStrip.FirstOrDefault(s => StageKey(s) == key);
-            if (picked != null) StagePick(picked, shift);
+            if (picked != null)
+            {
+                ++_stageReplay;
+                StagePick(picked, shift);
+            }
             e.Handled = true;
         };
         _stageCards[key] = card;
@@ -469,16 +458,6 @@ public sealed partial class MainWindow
     }
 
     // The apps' windows and icons are built in StageArt.cs (with cached PNGs loaded in LoadAll).
-
-    // The front window of the set in front, preview DIP.
-    private Rect StageFront(int count, double w, double h)
-    {
-        var room = StageRoom(w, h);
-        double step = 18, n = Math.Min(count, 3);
-        double fw = Math.Min(room.Width - step * (n - 1), (room.Height - step * (n - 1)) * 1.6), fh = fw / 1.6;
-        double x0 = (room.Width - fw - step * (n - 1)) / 2, y0 = (room.Height - fh - step * (n - 1)) / 2;
-        return new Rect(room.X + x0 + step * (n - 1), room.Y + y0 + step * (n - 1), fw, fh);
-    }
 
     // The set in front: its windows in the room beside the strip, the most recent in front.
     private Grid StageCenter(List<int> set, double width, double height)

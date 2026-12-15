@@ -194,6 +194,13 @@ public sealed partial class MainWindow
 
     // ---- Connection ----
 
+    private MainWindow UseSavedLanguage()
+    {
+        if (_session.Closed || !_settingsLoaded || !RootGrid.IsLoaded || Loc.UsesLanguage(_session.Saved.Language)) return this;
+        Loc.Apply(_session.Saved.Language);
+        return App.ReloadWindow(_page, _session.Draft, _session.Saved);
+    }
+
     private async Task ConnectAndLoadAsync()
     {
         try { await LoadFromCoreAsync(); }
@@ -202,11 +209,29 @@ public sealed partial class MainWindow
 
     private async Task LoadFromCoreAsync()
     {
+        if (_reconnectTimer == null)
+        {
+            _reconnectTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+            _reconnectTimer.Tick += async (_, _) => await ReconnectAsync();
+            _reconnectTimer.Start();
+        }
         long draftBefore = _session.DraftVersion;
         await _client.ConnectAsync(800);
         if (_session.Closed) return;
         var state = await _client.GetAsync();
         if (_session.Closed) return;
+        if (state == null)
+        {
+            InspectorScroll.IsEnabled = false;
+            return;
+        }
+        ApplyFirstState(state, draftBefore);
+    }
+
+    private void ApplyFirstState(CoreState state, long draftBefore)
+    {
+        _settingsLoaded = true;
+        CenterScroll.IsEnabled = InspectorScroll.IsEnabled = true;
         var pending = App.TakePendingState();
         if (pending.Current != null && pending.Saved != null)
             _session.ApplyInitialState(state.Saved, state.Current, state.InstanceId, state.Revision, pending.Saved, pending.Current);
@@ -228,29 +253,30 @@ public sealed partial class MainWindow
                 if (_session.Saved.AutoUpdate)
                     _ = CheckForUpdatesAsync(isAuto: true);
                 else
-                    _ = RefreshDownloadAsync();
+                    _ = RefreshDownloadAsync(readResult: true);
             }
         }
         if (_session.HasUnsavedChanges && !_session.HasPinOverflow) SchedulePreview();
         if (Content is FrameworkElement { IsLoaded: true }) App.SignalStartupReady(_client.Connected && _client.StateConfirmed);
         else if (Content is FrameworkElement root) root.Loaded += (_, _) => App.SignalStartupReady(_client.Connected && _client.StateConfirmed);
-        if (_reconnectTimer == null && !_session.Closed)
-        {
-            _reconnectTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-            _reconnectTimer.Tick += async (_, _) => await ReconnectAsync();
-            _reconnectTimer.Start();
-        }
+        UseSavedLanguage();
     }
 
     private async Task SyncConnectedStateAsync()
     {
         long draftBefore = _session.DraftVersion;
         var state = await _client.GetAsync();
-        if (_session.Closed || !state.FromCore) return;
+        if (_session.Closed || state == null) return;
+        if (!_settingsLoaded)
+        {
+            ApplyFirstState(state, draftBefore);
+            return;
+        }
         bool preview = _session.ApplyReconnectSnapshot(state.Saved, state.Current, state.InstanceId, state.Revision, draftBefore);
         LoadIntoControls();
         UpdateButtons();
-        if (preview && !_session.HasPinOverflow) SchedulePreview();
+        if (!_closePending && _dialog == null && UseSavedLanguage() != this) return;
+        if (preview && state.FromCore && !_session.HasPinOverflow) SchedulePreview();
     }
 
     private void FinishCoreChange(bool watch = false)
@@ -269,21 +295,29 @@ public sealed partial class MainWindow
 
     private async Task ReconnectAsync()
     {
-        if (_reconnecting || _coreChanging || _session.Closed || _client.Connected) return;
+        if (_reconnecting || _coreChanging || _session.Closed || _saveTask != null || _closePending || !_client.ShouldReconnect) return;
         _reconnecting = true;
+        CoreSwitch.IsEnabled = false;
+        UpdateSaveAvailability();
         try
         {
-            if (!await _client.ConnectAsync(300) || _session.Closed)
+            if (!_settingsLoaded)
             {
-                if (!_session.Closed && !_coreChanging) ShowStatus(_client.Connected);
+                await ConnectAndLoadAsync();
                 return;
             }
+            await _client.ConnectAsync(300);
+            if (_session.Closed) return;
             await SyncConnectedStateAsync();
             if (_session.Closed) return;
             WatchCore();
             ShowStatus(_client.Connected);
         }
-        finally { _reconnecting = false; }
+        finally
+        {
+            _reconnecting = false;
+            if (!_session.Closed) ShowStatus(_client.Connected);
+        }
     }
 
     private void ShowStatus(bool connected)
@@ -293,7 +327,8 @@ public sealed partial class MainWindow
         _updatingCoreSwitch = true;
         CoreSwitch.IsOn = connected || alive;
         _updatingCoreSwitch = false;
-        CoreSwitch.IsEnabled = !_coreChanging && CoreClient.CoreExe() != null;
+        CoreSwitch.IsEnabled = !_coreChanging && !_reconnecting && CoreClient.CoreExe() != null;
+        UpdateSaveAvailability();
         if (!_coreChanging)
         {
             StatusMessage.Text = connected ? Loc.T("Running") : _client.ConnectionError ??
@@ -350,7 +385,7 @@ public sealed partial class MainWindow
 
     private async void OnCoreToggled(object sender, RoutedEventArgs e)
     {
-        if (_updatingCoreSwitch || _coreChanging) return;
+        if (_updatingCoreSwitch || _coreChanging || _reconnecting) return;
         bool start = CoreSwitch.IsOn;
         _coreChanging = true;
         CoreSwitch.IsEnabled = false;
@@ -413,14 +448,16 @@ public sealed partial class MainWindow
     {
         int id = ++_settingsReload;
         await Task.Delay(120); // one reload for a burst of writes
+        if (_saveTask is { } saving) await saving;
         if (id != _settingsReload || _session.Closed || !_client.Connected) return;
         var state = await _client.GetAsync();
-        if (id != _settingsReload || _session.Closed || !state.FromCore) return;
+        if (id != _settingsReload || _session.Closed || state is not { FromCore: true }) return;
         if (!_session.ApplyExternalChange(state.Saved, state.Revision)) return;
         LoadIntoControls();
         UpdateButtons();
         if (WidgetMapShown) ShowWidgetMap();
         if (_page == 5) ShowStagePreview(true);
+        if (!_closePending && _dialog == null && UseSavedLanguage() != this) return;
         if (_session.HasUnsavedChanges && !_session.HasPinOverflow) SchedulePreview(); // the edits made here, over the new state
     }
 }

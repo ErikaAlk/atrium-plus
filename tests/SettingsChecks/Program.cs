@@ -896,19 +896,22 @@ try
 
     string mutexName = @"Local\Atrium.Update.Test." + Guid.NewGuid().ToString("N");
     string resultFile = Path.Combine(cacheDir, "result.json");
-    Require(ReleaseValidation.ReadFailureWithLock(resultFile, mutexName) == null,
-        "ReadFailureWithLock must return null when result.json is absent.");
+    Require(ReleaseValidation.ReadResultWithLock(resultFile, mutexName) == null,
+        "ReadResultWithLock must return null when result.json is absent.");
     ReleaseValidation.SaveJsonAtomic(resultFile, new { error = "boom" });
-    Require(ReleaseValidation.ReadFailureWithLock(resultFile, mutexName) == "boom" && !File.Exists(resultFile),
-        "ReadFailureWithLock must return error and delete result.json.");
+    Require(ReleaseValidation.ReadResultWithLock(resultFile, mutexName) is { Error: "boom", Warning: null } && !File.Exists(resultFile),
+        "ReadResultWithLock must return error and delete result.json.");
+    ReleaseValidation.SaveJsonAtomic(resultFile, new { error = "", warning = "清理未完成" });
+    Require(ReleaseValidation.ReadResultWithLock(resultFile, mutexName) is { Error: null, Warning: "清理未完成" } && !File.Exists(resultFile),
+        "安装后的清理警告应单独显示一次。");
     ReleaseValidation.SaveJsonAtomic(resultFile, new { error = "" });
-    Require(ReleaseValidation.ReadFailureWithLock(resultFile, mutexName) == null && !File.Exists(resultFile),
-        "ReadFailureWithLock must return null on empty error and delete result.json.");
+    Require(ReleaseValidation.ReadResultWithLock(resultFile, mutexName) == null && !File.Exists(resultFile),
+        "ReadResultWithLock must return null on empty error and delete result.json.");
     File.WriteAllText(resultFile, "{broken");
     Exception? corruptLogged = null;
-    Require(ReleaseValidation.ReadFailureWithLock(resultFile, mutexName, e => corruptLogged = e) == null &&
+    Require(ReleaseValidation.ReadResultWithLock(resultFile, mutexName, e => corruptLogged = e) == null &&
             corruptLogged is JsonException && !File.Exists(resultFile),
-        "ReadFailureWithLock must log, clean up corrupt result.json, and not throw.");
+        "ReadResultWithLock must log, clean up corrupt result.json, and not throw.");
 
     Require(ShellIcons.ExecutableForIcon("foo.exe") == "foo.exe", "Bare exe must return itself.");
     Require(ShellIcons.ExecutableForIcon(@"C:\app\foo.lnk") == @"C:\app\foo.lnk", "Non-exe must return itself.");
@@ -1108,49 +1111,13 @@ finally
             conflictSession.Revision == 3 && conflictSession.InstanceId == "inst-b" && conflictSession.Draft.Height == 84,
         "Closed SettingsSession must ignore late async state/commit/conflict responses.");
 
-    // 6. CoreClient: concurrent offline CommitAsync writes are serialized via _io (early slow write cannot overwrite later write)
+    // 6. 使用真实离线文件核验保存次序、独占读取和并发修改。
     string sessionTemp = Path.Combine(Path.GetTempPath(), "atrium-session-cs-" + Guid.NewGuid().ToString("N"));
     try
     {
         Directory.CreateDirectory(sessionTemp);
         string offlinePath = Path.Combine(sessionTemp, "settings.json");
-        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var allowFirstToFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var writeOrder = new List<double>();
-        using var offlineClient = new CoreClient(
-            pipeName: "Atrium.Test.Missing." + Guid.NewGuid().ToString("N"),
-            settingsPath: offlinePath,
-            writeFileOverride: s =>
-            {
-                if (s.Height == 44)
-                {
-                    firstStarted.TrySetResult();
-                    allowFirstToFinish.Task.GetAwaiter().GetResult();
-                }
-                SettingsPersistence.WriteSettings(offlinePath, s);
-                lock (writeOrder) writeOrder.Add(s.Height);
-                return null;
-            });
-        var slowFirst = offlineClient.CommitAsync(new BarSettings { Height = 44 });
-        await firstStarted.Task;
-        var fastSecond = offlineClient.CommitAsync(new BarSettings { Height = 88 });
-        var readThird = offlineClient.GetAsync();
-        await Task.Delay(60);
-        Require(!fastSecond.IsCompleted && !readThird.IsCompleted,
-            "Offline CommitAsync and GetAsync must serialize behind an in-flight offline write.");
-        allowFirstToFinish.SetResult();
-        var r1 = await slowFirst;
-        var r2 = await fastSecond;
-        var s3 = await readThird;
-        Require(r1.Succeeded && r2.Succeeded && writeOrder.SequenceEqual([44, 88]) &&
-                s3.Saved.Height == 88 && SettingsPersistence.ReadSettings(offlinePath).Height == 88,
-            "Concurrent offline saves must serialize in order so the newer write wins.");
-
-        // 6b. Disposed CoreClient must not read offline file on GetAsync()
-        offlineClient.Dispose();
-        var afterDispose = await offlineClient.GetAsync();
-        Require(!afterDispose.FromCore && afterDispose.Saved.Height == new BarSettings().Height,
-            "Disposed CoreClient must skip offline disk/pin reads and return default state.");
+        await OfflineSettingsChecks.RunAsync(offlinePath);
 
         // 7. CoreClient + SettingsSession over a real NamedPipeServerStream: conflict -> 3-way merge -> retry commit succeeds
         string pipeName = "Atrium.Test.Session." + Guid.NewGuid().ToString("N");
@@ -1218,7 +1185,7 @@ finally
 
         using var onlineClient = new CoreClient(pipeName, offlinePath, Environment.ProcessPath);
         Require(await onlineClient.ConnectAsync(3000), "CoreClient must connect to in-process test pipe.");
-        var initialState = await onlineClient.GetAsync();
+        var initialState = await onlineClient.GetAsync() ?? throw new InvalidOperationException("无法读取已连接的设置");
         pipeSession.ApplyInitialState(initialState.Saved, initialState.Current, initialState.InstanceId, initialState.Revision);
         pipeSession.Draft.Height = 92;
         pipeSession.MarkEdited();
@@ -2022,7 +1989,7 @@ Console.WriteLine("Hardening regression checks passed.");
 
 internal partial class Program
 {
-    private static readonly string[] BuildConfigs = ["win-x64", "tests", "development", "tidy"];
+    private static readonly string[] BuildConfigs = ["win-x64", "win-x64-ninja", "tests", "development", "development-ninja", "tidy"];
     private static readonly string[] TintSamples = ["#000000", "#abcdef", "#123456", "# 12345", "#GGGGGG", "123456"];
     private static readonly string[] LangSamples = ["auto", "zh", "zh-Hans", "en", "fr-CA", "-en", "en--US", "bad tag", "中文"];
     [GeneratedRegex(@"^\|\s*`(\w+)`\s*\|", RegexOptions.Multiline)]

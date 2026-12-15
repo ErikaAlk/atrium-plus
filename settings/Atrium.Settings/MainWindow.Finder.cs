@@ -171,7 +171,8 @@ public sealed partial class MainWindow
         OpenFinderButton.IsEnabled = enabled;
         DefaultFinderButton.IsEnabled = enabled && !(folders && drives);
         RestoreFinderButton.IsEnabled = installed && (folders || drives);
-        FinderState.Text = Loc.T(!installed ? "Finder is missing from the installation folder." : CurrentSettings.Finder != _session.Saved.Finder ? "Save to apply the Finder setting." :
+        FinderState.Text = Loc.T(!installed ? "Finder is missing from the installation folder." :
+            CurrentSettings.Finder != _session.Saved.Finder ? "Save to apply the Finder setting." :
             folders && drives ? "Folders and drives open in Atrium Plus Finder." :
             folders || drives ? "Only some folder associations use Finder." : "Folders and drives use the current Windows default.");
     }
@@ -184,13 +185,22 @@ public sealed partial class MainWindow
     }
     private void OnOpenFinder(object sender, RoutedEventArgs e) =>
         Process.Start(new ProcessStartInfo(FinderPath) { UseShellExecute = false });
-    private async Task<bool> RunFinderAssociationAsync(bool enable)
+    private async Task<bool> RunFinderAssociationAsync(bool enable, bool verifyOnly = false)
     {
         if (!enable && !OwnsFinderVerb("Directory") && !OwnsFinderVerb("Drive")) return true;
-        using var process = Process.Start(new ProcessStartInfo(FinderPath, enable ? "--set-default" : "--restore-default") { UseShellExecute = false })!;
+        if (!System.IO.File.Exists(FinderPath))
+        {
+            ShowMessage(InfoBarSeverity.Error, Loc.T("Could not change folder associations"), Loc.T("Finder is missing from the installation folder."));
+            return false;
+        }
+        string command = enable ? "--set-default" : verifyOnly ? "--check-restore-default" : "--restore-default";
+        using var process = Process.Start(new ProcessStartInfo(FinderPath, command) { UseShellExecute = false })!;
         await process.WaitForExitAsync();
-        if (process.ExitCode == 0) return true;
-        ShowMessage(InfoBarSeverity.Error, Loc.T("Could not change folder associations"), new System.ComponentModel.Win32Exception(process.ExitCode).Message);
+        if (process.ExitCode == 0 && (verifyOnly || (OwnsFinderVerb("Directory") == enable && OwnsFinderVerb("Drive") == enable))) return true;
+        string reason = process.ExitCode == 0
+            ? Loc.T("Folder associations changed. Check the current default and try again.")
+            : new System.ComponentModel.Win32Exception(process.ExitCode).Message;
+        ShowMessage(InfoBarSeverity.Error, Loc.T("Could not change folder associations"), reason);
         return false;
     }
     private async void OnFinderDefault(object sender, RoutedEventArgs e) { await RunFinderAssociationAsync(true); RefreshFinder(); }

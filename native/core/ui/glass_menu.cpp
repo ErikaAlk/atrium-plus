@@ -219,7 +219,7 @@ void GlassMenu::Paint(Canvas& c)
             continue;
         }
         const float rowH = e.header ? kHeaderH : kRowH;
-        D2D1_RECT_F row = D2D1::RectF(kPad, y, w - kPad, y + rowH);
+        const D2D1_RECT_F row = D2D1::RectF(kPad, y, w - kPad, y + rowH);
         rows_[i] = row;
         y += rowH;
         const float textLeft = row.left + kItemPad + (icons_ ? kMark : 0), textRight = row.right - kItemPad - (checks_ ? kMark : 0);
@@ -292,6 +292,25 @@ void GlassMenu::Move(int step)
     }
 }
 
+void GlassMenu::ReleaseButton(POINT pt, bool leftButton)
+{
+    const int to = RowAt(pt);
+    const int from = pressed_;
+    const bool reorder = dragging_ && leftButton;
+    dragging_ = false;
+    pressed_ = -1;
+    if (GetCapture() == surface_.Hwnd())
+        ReleaseCapture();
+    surface_.Invalidate();
+    if (reorder && from >= 0 && to >= 0 && from != to) {
+        reorder_(entries_[from].id, entries_[to].id);
+        const int step = to > from ? 1 : -1;
+        for (int i = from; i != to; i += step)
+            std::swap(entries_[i].text, entries_[i + step].text);
+    } else if (!reorder && to >= 0 && to == from)
+        Pick(to);
+}
+
 bool GlassMenu::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
 {
     POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
@@ -334,25 +353,7 @@ bool GlassMenu::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
         surface_.Invalidate();
         return true;
     case WM_LBUTTONUP:
-    case WM_RBUTTONUP: {
-        int h = RowAt(pt);
-        bool same = h >= 0 && h == pressed_;
-        const int from = pressed_;
-        const bool reorder = dragging_ && m == WM_LBUTTONUP;
-        dragging_ = false;
-        pressed_ = -1;
-        if (GetCapture() == surface_.Hwnd())
-            ReleaseCapture();
-        surface_.Invalidate();
-        if (reorder && from >= 0 && h >= 0 && from != h) {
-            reorder_(entries_[from].id, entries_[h].id);
-            const int step = h > from ? 1 : -1;
-            for (int i = from; i != h; i += step)
-                std::swap(entries_[i].text, entries_[i + step].text);
-        } else if (!reorder && same)
-            Pick(h);
-        return true;
-    }
+    case WM_RBUTTONUP: ReleaseButton(pt, m == WM_LBUTTONUP); return true;
     case WM_CAPTURECHANGED:
         if (reorder_) {
             dragging_ = false;

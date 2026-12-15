@@ -17,7 +17,8 @@ inline std::wstring AppMacPara(const std::wstring& path) {
     for (auto& c : x) c = towlower(c);
     const wchar_t* exe = nullptr;
     for (auto e : { L".mp3", L".m4a", L".flac", L".wav", L".aac", L".ogg", L".wma", L".aif", L".aiff", L".opus" }) if (x == e) exe = EXE_MUSIC;
-    for (auto e : { L".mp4", L".mov", L".m4v", L".mkv", L".avi", L".wmv", L".webm", L".mpg", L".mpeg", L".3gp" }) if (x == e) exe = EXE_QUICKTIME;  // vídeo: QuickTime Player
+    for (auto e : { L".mp4", L".mov", L".m4v", L".mkv", L".avi", L".wmv", L".webm", L".mpg", L".mpeg", L".3gp" })
+        if (x == e) exe = EXE_QUICKTIME;  // vídeo: QuickTime Player
     if (!exe) return L"";
     wchar_t me[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, me, MAX_PATH);

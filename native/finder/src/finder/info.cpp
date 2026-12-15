@@ -34,7 +34,10 @@ const float PAD = 16, HDR_ROW = 24, ROW = 17;
 const UINT WM_INFO_CALC = WM_APP + 1;
 
 enum Sec { S_GENERAL, S_MORE, S_NAME, S_COMMENTS, S_OPENWITH, S_PREVIEW, S_SHARING, S_COUNT };
-const wchar_t* SEC_NAMES[S_COUNT] = { Tr(L"Geral:"), Tr(L"Mais Informações:"), Tr(L"Nome e Extensão:"), Tr(L"Comentários:"), Tr(L"Abrir com:"), Tr(L"Pré-visualização:"), Tr(L"Compartilhamento e Permissões:") };
+const wchar_t* SEC_NAMES[S_COUNT] = {
+    Tr(L"Geral:"), Tr(L"Mais Informações:"), Tr(L"Nome e Extensão:"), Tr(L"Comentários:"),
+    Tr(L"Abrir com:"), Tr(L"Pré-visualização:"), Tr(L"Compartilhamento e Permissões:")
+};
 
 struct Calc {  // tamanho de pasta, calculado em segundo plano
     std::atomic<bool> cancel{ false }, done{ false };
@@ -81,7 +84,8 @@ std::wstring g_packDir;
 
 IDWriteTextFormat* Fmt(float size, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT a = DWRITE_TEXT_ALIGNMENT_LEADING) {
     IDWriteTextFormat* tf = nullptr;
-    if (FAILED(gfx::dw->CreateTextFormat(g_family.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &tf))) return nullptr;
+    if (FAILED(gfx::dw->CreateTextFormat(g_family.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &tf)))
+        return nullptr;
     tf->SetTextAlignment(a);
     tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     return tf;
@@ -322,7 +326,11 @@ void Gather(Info& in) {
     if (in.dir && !in.isDrive) in.kind = Tr(L"Pasta");
     if (in.isDrive) in.kind = Tr(L"Volume");
     std::wstring parent = p;
-    if (!in.isDrive) { size_t s = parent.find_last_of(L'\\'); parent = s == std::wstring::npos ? L"" : parent.substr(0, s); if (parent.size() == 2) parent += L"\\"; }
+    if (!in.isDrive) {
+        size_t s = parent.find_last_of(L'\\');
+        parent = s == std::wstring::npos ? L"" : parent.substr(0, s);
+        if (parent.size() == 2) parent += L"\\";
+    }
     in.where = in.isDrive ? Tr(L"Este Computador") : parent;
     in.created = FullDate(fa.ftCreationTime);
     in.modified = FullDate(fa.ftLastWriteTime);
@@ -348,7 +356,8 @@ void Gather(Info& in) {
     }
     // permissões: tenta abrir para escrita sem mexer em nada
     DWORD acc = in.dir ? FILE_ADD_FILE : FILE_WRITE_DATA;
-    HANDLE hf = CreateFileW(p.c_str(), acc, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, in.dir ? FILE_FLAG_BACKUP_SEMANTICS : 0, nullptr);
+    HANDLE hf = CreateFileW(p.c_str(), acc, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, in.dir ? FILE_FLAG_BACKUP_SEMANTICS : 0, nullptr);
     in.canWrite = hf != INVALID_HANDLE_VALUE;
     if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
     GatherPerms(in);
@@ -444,10 +453,17 @@ void Paint(Info& in) {
     D2D1_COLOR_F line = dark ? D2D1::ColorF(1, 1, 1, 0.10f) : D2D1::ColorF(0, 0, 0, 0.10f);
 
     // bolinhas: fechar e minimizar ativas; ampliar desligada (a janela tem tamanho fixo)
-    static const D2D1_COLOR_F fill_c[3] = { D2D1::ColorF(1.0f, 0.373f, 0.345f), D2D1::ColorF(0.996f, 0.737f, 0.180f), D2D1::ColorF(0.157f, 0.784f, 0.251f) }; const D2D1_COLOR_F* fill = semaforo::Pick(fill_c, semaforo::FILL);
-    static const D2D1_COLOR_F ring_c[3] = { D2D1::ColorF(0.886f, 0.275f, 0.247f), D2D1::ColorF(0.882f, 0.631f, 0.086f), D2D1::ColorF(0.071f, 0.675f, 0.157f) }; const D2D1_COLOR_F* ring = semaforo::Pick(ring_c, semaforo::RING);
+    static const D2D1_COLOR_F fill_c[3] = {
+        D2D1::ColorF(1.0f, 0.373f, 0.345f), D2D1::ColorF(0.996f, 0.737f, 0.180f), D2D1::ColorF(0.157f, 0.784f, 0.251f)
+    };
+    const D2D1_COLOR_F* fill = semaforo::Pick(fill_c, semaforo::FILL);
+    static const D2D1_COLOR_F ring_c[3] = {
+        D2D1::ColorF(0.886f, 0.275f, 0.247f), D2D1::ColorF(0.882f, 0.631f, 0.086f), D2D1::ColorF(0.071f, 0.675f, 0.157f)
+    };
+    const D2D1_COLOR_F* ring = semaforo::Pick(ring_c, semaforo::RING);
     for (int k = 0; k < 3; k++) {
-        D2D1_POINT_2F c{ (semaforo::Aqua() ? 15.75f : 19.f) + k * 23, semaforo::Aqua() ? 15.75f : 14.f };  // padrão do projeto: 14 pt, 23 entre centros (macOS 27: centro em 15,75)
+        // padrão do projeto: 14 pt, 23 entre centros (macOS 27: centro em 15,75)
+        D2D1_POINT_2F c{ (semaforo::Aqua() ? 15.75f : 19.f) + k * 23, semaforo::Aqua() ? 15.75f : 14.f };
         bool lit = k < 2 && (in.active || in.hoverLights);
         br->SetColor(lit ? fill[k] : dark ? D2D1::ColorF(0.30f, 0.30f, 0.31f) : D2D1::ColorF(0.84f, 0.84f, 0.84f));
         rt->FillEllipse(D2D1::Ellipse(c, 7, 7), br);
@@ -456,19 +472,33 @@ void Paint(Info& in) {
         rt->DrawEllipse(D2D1::Ellipse(c, 6.75f, 6.75f), br, 0.5f);
         if (in.hoverLights && k < 2) {
             br->SetColor(semaforo::Grafite() ? D2D1::ColorF(0.20f, 0.20f, 0.21f) : k == 0 ? D2D1::ColorF(0.302f, 0, 0) : D2D1::ColorF(0.6f, 0.341f, 0));
-            if (k == 0) { rt->DrawLine({ c.x - 2.5f, c.y - 2.5f }, { c.x + 2.5f, c.y + 2.5f }, br, 1.1f); rt->DrawLine({ c.x - 2.5f, c.y + 2.5f }, { c.x + 2.5f, c.y - 2.5f }, br, 1.1f); }
+            if (k == 0) {
+                rt->DrawLine({ c.x - 2.5f, c.y - 2.5f }, { c.x + 2.5f, c.y + 2.5f }, br, 1.1f);
+                rt->DrawLine({ c.x - 2.5f, c.y + 2.5f }, { c.x + 2.5f, c.y - 2.5f }, br, 1.1f);
+            }
             else rt->DrawLine({ c.x - 3.3f, c.y }, { c.x + 3.3f, c.y }, br, 1.2f);
         }
     }
     IDWriteTextFormat* tTitle = Fmt(13, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
     if (tTitle) tTitle->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    if (tTitle) { DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 }; IDWriteInlineObject* el = nullptr; gfx::dw->CreateEllipsisTrimmingSign(tTitle, &el); tTitle->SetTrimming(&tr, el); if (el) el->Release(); }
+    if (tTitle) {
+        DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        IDWriteInlineObject* el = nullptr;
+        gfx::dw->CreateEllipsisTrimmingSign(tTitle, &el);
+        tTitle->SetTrimming(&tr, el);
+        if (el) el->Release();
+    }
     {   // título centrado na janela inteira (as bolinhas ficam fora); nome longo é cortado no meio
         std::wstring nm = in.name, t = Tr(L"Informações de ") + nm;
         float maxW = W - 80 - 10 - 2;  // das bolinhas até a borda (2 de folga para o arredondamento)
         auto width = [&](const std::wstring& x) {
             IDWriteTextLayout* tl = nullptr; float w2 = 0;
-            if (tTitle && SUCCEEDED(gfx::dw->CreateTextLayout(x.c_str(), (UINT32)x.size(), tTitle, 2000, 30, &tl))) { DWRITE_TEXT_METRICS m{}; tl->GetMetrics(&m); w2 = m.width; tl->Release(); }
+            if (tTitle && SUCCEEDED(gfx::dw->CreateTextLayout(x.c_str(), (UINT32)x.size(), tTitle, 2000, 30, &tl))) {
+                DWRITE_TEXT_METRICS m{};
+                tl->GetMetrics(&m);
+                w2 = m.width;
+                tl->Release();
+            }
             return w2;
         };
         if (width(t) > maxW) {
@@ -492,7 +522,8 @@ void Paint(Info& in) {
     if (in.icon) {
         float s = 32, aw = (float)in.iw, ah = (float)in.ih, k = std::min(s / aw, s / ah);
         float dw = aw * k, dh = ah * k;
-        rt->DrawBitmap(in.icon, D2D1::RectF(PAD + (s - dw) / 2, y + (s - dh) / 2, PAD + (s + dw) / 2, y + (s + dh) / 2), 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        rt->DrawBitmap(in.icon, D2D1::RectF(PAD + (s - dw) / 2, y + (s - dh) / 2, PAD + (s + dw) / 2, y + (s + dh) / 2),
+                       1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
     IDWriteTextFormat* tName = Fmt(13, DWRITE_FONT_WEIGHT_BOLD);
     IDWriteTextFormat* tSizeR = Fmt(13, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING);
@@ -515,7 +546,8 @@ void Paint(Info& in) {
     br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.07f) : D2D1::ColorF(1, 1, 1, 1));
     rt->FillRoundedRectangle(D2D1::RoundedRect(tagField, 5, 5), br);
     br->SetColor(line);
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tagField.left + 0.5f, tagField.top + 0.5f, tagField.right - 0.5f, tagField.bottom - 0.5f), 4.5f, 4.5f), br, 1);
+    rt->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(tagField.left + 0.5f, tagField.top + 0.5f, tagField.right - 0.5f, tagField.bottom - 0.5f), 4.5f, 4.5f), br, 1);
     float tx = tagField.left + 8;
     bool anyTag = false;
     for (int t = 0; t < tags::COUNT; t++) {
@@ -526,7 +558,12 @@ void Paint(Info& in) {
         rt->FillEllipse(D2D1::Ellipse({ tx + 5, y + 11 }, 5, 5), br);
         IDWriteTextLayout* lay = nullptr; float lw = 30;
         std::wstring nm = Tr(tags::names[t]);
-        if (tSmall && SUCCEEDED(gfx::dw->CreateTextLayout(nm.c_str(), (UINT32)nm.size(), tSmall, 200, 20, &lay))) { DWRITE_TEXT_METRICS m{}; lay->GetMetrics(&m); lw = m.width; lay->Release(); }
+        if (tSmall && SUCCEEDED(gfx::dw->CreateTextLayout(nm.c_str(), (UINT32)nm.size(), tSmall, 200, 20, &lay))) {
+            DWRITE_TEXT_METRICS m{};
+            lay->GetMetrics(&m);
+            lw = m.width;
+            lay->Release();
+        }
         Text(rt, br, nm, tSmall, D2D1::RectF(tx + 13, y + 4, tagField.right - 4, y + 20), text);
         tx += 13 + lw + 10;
     }
@@ -678,7 +715,8 @@ void EnsureTarget(Info& in) {
     if (in.rt) return;
     RECT rc; GetClientRect(in.hwnd, &rc);
     float dpi = (float)GetDpiForWindow(in.hwnd);
-    D2D1_RENDER_TARGET_PROPERTIES p = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpi, dpi);
+    D2D1_RENDER_TARGET_PROPERTIES p = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpi, dpi);
     g_f->CreateHwndRenderTarget(p, D2D1::HwndRenderTargetProperties(in.hwnd, D2D1::SizeU(rc.right, rc.bottom)), &in.rt);
     if (in.rt) in.rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 }
@@ -713,7 +751,9 @@ void UpdateCalcText(Info& in) {
 }
 
 int HitLight(D2D1_POINT_2F p) {
-    for (int k = 0; k < 2; k++) if (std::fabs(p.x - ((semaforo::Aqua() ? 15.75f : 19.f) + k * 23)) <= 9 && std::fabs(p.y - (semaforo::Aqua() ? 15.75f : 14.f)) <= 9) return k;
+    for (int k = 0; k < 2; k++)
+        if (std::fabs(p.x - ((semaforo::Aqua() ? 15.75f : 19.f) + k * 23)) <= 9 &&
+            std::fabs(p.y - (semaforo::Aqua() ? 15.75f : 14.f)) <= 9) return k;
     return -1;
 }
 
@@ -738,7 +778,12 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_SIZE: if (in && in->rt) in->rt->Resize(D2D1::SizeU(LOWORD(l), HIWORD(l))); InvalidateRect(h, nullptr, FALSE); return 0;
     case WM_DPICHANGED: {
         RECT* r = (RECT*)l;
-        if (in && in->rt) { in->rt->Release(); in->rt = nullptr; if (in->icon) { in->icon->Release(); in->icon = nullptr; } if (in->prev) { in->prev->Release(); in->prev = nullptr; } }
+        if (in && in->rt) {
+            in->rt->Release();
+            in->rt = nullptr;
+            if (in->icon) { in->icon->Release(); in->icon = nullptr; }
+            if (in->prev) { in->prev->Release(); in->prev = nullptr; }
+        }
         SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         if (in) FitHeight(*in);
         return 0;
@@ -782,7 +827,13 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             for (size_t k = 0; k < in->permHit.size() && k < in->perms.size(); k++)
                 if (In(in->permHit[k], p)) {
                     std::vector<ctxmenu::Item> items;
-                    for (int v = P_RW; v >= P_NONE; v--) { ctxmenu::Item it; it.label = PRIV_NAMES[v]; it.id = v + 1; it.checked = in->perms[k].priv == v; items.push_back(it); }
+                    for (int v = P_RW; v >= P_NONE; v--) {
+                        ctxmenu::Item it;
+                        it.label = PRIV_NAMES[v];
+                        it.id = v + 1;
+                        it.checked = in->perms[k].priv == v;
+                        items.push_back(it);
+                    }
                     float sc2 = Scale(h);
                     POINT sp{ (LONG)(in->permHit[k].left * sc2), (LONG)(in->permHit[k].bottom * sc2) };
                     ClientToScreen(h, &sp);
@@ -797,7 +848,8 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
         if (In(in->lockedHit, p)) {  // Bloqueado = somente leitura
             DWORD a = GetFileAttributesW(in->path.c_str());
-            if (a != INVALID_FILE_ATTRIBUTES && SetFileAttributesW(in->path.c_str(), in->readOnly ? (a & ~FILE_ATTRIBUTE_READONLY) : (a | FILE_ATTRIBUTE_READONLY)))
+            if (a != INVALID_FILE_ATTRIBUTES &&
+                SetFileAttributesW(in->path.c_str(), in->readOnly ? (a & ~FILE_ATTRIBUTE_READONLY) : (a | FILE_ATTRIBUTE_READONLY)))
                 in->readOnly = !in->readOnly;
             InvalidateRect(h, nullptr, FALSE);
             return 0;
@@ -839,8 +891,6 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 }  // namespace
-
-
 
 void info::Show(const std::wstring& path, HWND anchor, const std::wstring& family, bool dark, bool admin, int px, int py) {
     static bool registered = false;

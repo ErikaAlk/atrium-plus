@@ -25,7 +25,8 @@ inline void Borda(ID2D1RenderTarget* rt, D2D1_RECT_F r, float rad, float px, boo
     ID2D1SolidColorBrush* line = nullptr;
     if (!clara && SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, (dark ? 0.30f : 0.10f) * k), &line))) {  // borda escurecida
         float in = 0.5f * px;
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in), std::max(0.f, rad - in), std::max(0.f, rad - in)), line, px);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in),
+                                                   std::max(0.f, rad - in), std::max(0.f, rad - in)), line, px);
         line->Release();
     }
     float w = r.right - r.left, h = r.bottom - r.top;
@@ -61,7 +62,8 @@ inline void Borda(ID2D1RenderTarget* rt, D2D1_RECT_F r, float rad, float px, boo
     for (int i = 0; i < N; i++) {
         float in = (1.0f + i) * px;
         float a = i == 0 ? 0.85f : 0.10f;
-        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in), std::max(0.f, rad - in), std::max(0.f, rad - in));
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in),
+                                                 std::max(0.f, rad - in), std::max(0.f, rad - in));
         if (lit) { lit->SetOpacity(a); rt->DrawRoundedRectangle(rr, lit, px); }
         if (back) { back->SetOpacity(a); rt->DrawRoundedRectangle(rr, back, px); }
     }
@@ -69,7 +71,8 @@ inline void Borda(ID2D1RenderTarget* rt, D2D1_RECT_F r, float rad, float px, boo
         ID2D1SolidColorBrush* amb = nullptr;
         if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, (clara ? (dark ? 0.24f : 0.42f) : (dark ? 0.16f : 0.22f)) * k), &amb))) {
             float in = 1.0f * px;
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in), std::max(0.f, rad - in), std::max(0.f, rad - in)), amb, px);
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in),
+                                                       std::max(0.f, rad - in), std::max(0.f, rad - in)), amb, px);
             amb->Release();
         }
     }

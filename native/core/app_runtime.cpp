@@ -496,7 +496,7 @@ void ShowCatalogMenu(const CatalogApp& app, POINT pt, std::function<void(bool)> 
 
 void ShowOverflow(const std::vector<std::wstring>& keys, RECT anchor) { ShowOverflowAppsMenu(MenuEnv(), keys, anchor); }
 
-void Reorder(const std::wstring& key, int to) { ReorderBarTask(MenuEnv(), key, to); }
+bool Reorder(const std::wstring& key, int to) { return ReorderBarTask(MenuEnv(), key, to); }
 
 void HandleForegroundTaskChange(HWND)
 {
@@ -551,8 +551,9 @@ void AnnounceMoonriseFlash(HWND window)
     });
 }
 
-void InitializeSubsystems(HINSTANCE instance, Settings& settings)
+void InitializeSubsystems(HINSTANCE instance, SettingsDocument& initial)
 {
+    auto& settings = initial.settings;
     StartShellLaunch();
     g_app.bar = std::make_unique<Bar>(instance, g_app.capturable);
     g_app.activeBar = g_app.bar.get();
@@ -594,7 +595,12 @@ void InitializeSubsystems(HINSTANCE instance, Settings& settings)
     g_app.trayPanel->onSystemTray = OpenTray;
     g_app.trayPanel->SetAttention(g_app.tasks->Snapshot(true));
     g_app.control = std::make_unique<ControlCenter>(instance);
-    g_app.control->onChanged = UpdateStatus, g_app.control->onStage = SetStageManager;
+    g_app.control->onChanged = UpdateStatus;
+    g_app.control->onVolumeChanged = [] {
+        if (g_app.status && !g_app.gamePause.paused)
+            g_app.status->RefreshVolume();
+    };
+    g_app.control->onStage = SetStageManager;
     g_app.start->onStatusRequest = UpdateStatus;
     g_app.calendar = std::make_unique<CalendarPanel>(instance);
     InitializeMenuBar(instance);
@@ -641,7 +647,7 @@ void InitializeSubsystems(HINSTANCE instance, Settings& settings)
     ApplySettings(settings);
     g_app.bar->SetItems(BarItems());
     g_app.updates = std::make_unique<UpdateChecker>(g_app.host, WM_UPDATE_READY, settings.autoUpdate);
-    g_app.server = std::make_unique<SettingsServer>(g_app.host, settings, std::wstring{}, std::wstring{}, [](bool on) {
+    g_app.server = std::make_unique<SettingsServer>(g_app.host, initial, std::wstring{}, std::wstring{}, [](bool on) {
         if (g_app.updates)
             g_app.updates->SetAutoCheck(on);
     });

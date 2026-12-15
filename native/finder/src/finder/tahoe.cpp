@@ -1,4 +1,4 @@
-﻿// Tema macOS Tahoe (Liquid Glass) nos apps fora do Shell: Finder e Ajustes do Sistema.
+// Tema macOS Tahoe (Liquid Glass) nos apps fora do Shell: Finder e Ajustes do Sistema.
 // Ligado em Ajustes do Sistema > Aparência > Tema (liquid_glass=1 em %APPDATA%\Shell\ajustes.txt);
 // desligado, nada daqui é usado e as janelas ficam como no Sequoia.
 //
@@ -177,7 +177,9 @@ D2D1_COLOR_F tahoe::Accent(bool dark) {
     if (!g_read) Reload();
     static const std::pair<const wchar_t*, UINT32> cols[] = {
         { L"azul", 0x007AFF }, { L"roxo", 0x953D96 }, { L"rosa", 0xF74F9E }, { L"vermelho", 0xE0383E },
-        { L"laranja", 0xF7821B }, { L"amarelo", 0xFCB827 }, { L"verde", 0x62BA46 }, { L"grafite", 0x8C8C8C }, { L"lavanda", 0x98A8D9 } };  // lavanda: a 10ª cor do macOS 27
+        { L"laranja", 0xF7821B }, { L"amarelo", 0xFCB827 }, { L"verde", 0x62BA46 }, { L"grafite", 0x8C8C8C },
+        { L"lavanda", 0x98A8D9 }  // lavanda: a 10ª cor do macOS 27
+    };
     UINT32 c = 0x007AFF;
     for (auto& [n, v] : cols) if (g_accent == n) c = v;
     float r = ((c >> 16) & 255) / 255.f, g = ((c >> 8) & 255) / 255.f, b = (c & 255) / 255.f;
@@ -201,7 +203,8 @@ D2D1_COLOR_F tahoe::Tint(D2D1_COLOR_F base) {
         IWICImagingFactory* wic = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
             IWICBitmapDecoder* dec = nullptr; IWICBitmapFrameDecode* fr = nullptr; IWICBitmapScaler* sc = nullptr; IWICFormatConverter* cv = nullptr;
-            if (SUCCEEDED(wic->CreateDecoderFromFilename(wp, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) && SUCCEEDED(dec->GetFrame(0, &fr)) &&
+            if (SUCCEEDED(wic->CreateDecoderFromFilename(wp, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
+                SUCCEEDED(dec->GetFrame(0, &fr)) &&
                 SUCCEEDED(wic->CreateBitmapScaler(&sc)) && SUCCEEDED(sc->Initialize(fr, 24, 24, WICBitmapInterpolationModeFant)) &&
                 SUCCEEDED(wic->CreateFormatConverter(&cv)) &&
                 SUCCEEDED(cv->Initialize(sc, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
@@ -245,8 +248,11 @@ bool tahoe::Reload() {
     g_on = true;
     g_golden = true;
     g_leopard = false;
-    if (first || was != g_on || goldWas != g_golden || leoWas != g_leopard) Log(L"tema: liquid_glass=%d golden_gate=%d leopard=%d reduzir=%d (%ls)", (int)g_on, (int)g_golden, (int)g_leopard, (int)g_reduce, Path().c_str());
-    return !first && (was != g_on || goldWas != g_golden || leoWas != g_leopard || accWas != g_accent || folderWas != g_folderColor);  // a cor de destaque também redesenha
+    if (first || was != g_on || goldWas != g_golden || leoWas != g_leopard)
+        Log(L"tema: liquid_glass=%d golden_gate=%d leopard=%d reduzir=%d (%ls)",
+            (int)g_on, (int)g_golden, (int)g_leopard, (int)g_reduce, Path().c_str());
+    // a cor de destaque também redesenha
+    return !first && (was != g_on || goldWas != g_golden || leoWas != g_leopard || accWas != g_accent || folderWas != g_folderColor);
 }
 
 void tahoe::Frame(HWND h, bool on) {
@@ -351,7 +357,6 @@ void tahoe::Size(HWND h, float wpx, float hpx, bool dark) {
     } catch (...) {}
 }
 
-
 // Recorte do vidro = o painel flutuante da barra lateral (DIPs). Fora dele a janela é só o desenho
 // D2D, então os cantos grandes saem com o antisserrilhado do D2D e nada do vidro sobra por fora da curva.
 void tahoe::SetPanel(HWND h, D2D1_RECT_F r, float radius) {
@@ -385,7 +390,8 @@ void tahoe::Capsule(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_
     for (int i = 3; i >= 1; i--) {
         float k = i * 1.2f * lift;
         br->SetColor(D2D1::ColorF(0, 0, 0, (dark ? 0.06f : 0.035f) * lift));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 0.5f, r.top + k * 0.4f, r.right + k * 0.5f, r.bottom + k), radius + k * 0.5f, radius + k * 0.5f), br);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 0.5f, r.top + k * 0.4f, r.right + k * 0.5f, r.bottom + k),
+                                                   radius + k * 0.5f, radius + k * 0.5f), br);
     }
     auto rr = D2D1::RoundedRect(r, radius, radius);
     // escuro: quase a cor da janela, um pouco mais clara e translúcida (referência do Tahoe 26 escuro)
@@ -401,7 +407,8 @@ void tahoe::Capsule(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_
     if (SUCCEEDED(dc->CreateGradientStopCollection(gs, 3, &stops))) {
         ID2D1LinearGradientBrush* lg = nullptr;
         if (SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, r.top }, { 0, r.bottom }), stops, &lg))) {
-            dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.25f, r.top + 0.25f, r.right - 0.25f, r.bottom - 0.25f), radius, radius), lg, 0.6f);
+            dc->DrawRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(r.left + 0.25f, r.top + 0.25f, r.right - 0.25f, r.bottom - 0.25f), radius, radius), lg, 0.6f);
             lg->Release();
         }
         stops->Release();
@@ -537,7 +544,12 @@ ID2D1DeviceContext* tahoe::SceneBegin(ID2D1DeviceContext* main, int slot, D2D1_S
     if (dev != s.dev) {  // dispositivo novo (ou perdido e recriado)
         s.Reset();
         s.dev = dev; dev->AddRef();
-        if (HRESULT hr = dev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &s.dc); FAILED(hr)) { swprintf_s(g_sceneErr, L"contexto 0x%08X", (unsigned)hr); dev->Release(); s.Reset(); return nullptr; }
+        if (HRESULT hr = dev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &s.dc); FAILED(hr)) {
+            swprintf_s(g_sceneErr, L"contexto 0x%08X", (unsigned)hr);
+            dev->Release();
+            s.Reset();
+            return nullptr;
+        }
         if (FAILED(s.dc->CreateEffect(CLSID_D2D1GaussianBlur, &s.blur))) s.blur = nullptr;
     }
     dev->Release();
@@ -546,7 +558,10 @@ ID2D1DeviceContext* tahoe::SceneBegin(ID2D1DeviceContext* main, int slot, D2D1_S
     if (!s.bmp || w != s.w || h != s.h || dpi != s.dpi) {
         if (s.bmp) { s.bmp->Release(); s.bmp = nullptr; }
         auto bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi, dpi);
-        if (HRESULT hr = s.dc->CreateBitmap(D2D1::SizeU(w, h), nullptr, 0, &bp, &s.bmp); FAILED(hr)) { swprintf_s(g_sceneErr, L"bitmap 0x%08X", (unsigned)hr); return nullptr; }
+        if (HRESULT hr = s.dc->CreateBitmap(D2D1::SizeU(w, h), nullptr, 0, &bp, &s.bmp); FAILED(hr)) {
+            swprintf_s(g_sceneErr, L"bitmap 0x%08X", (unsigned)hr);
+            return nullptr;
+        }
         s.w = w; s.h = h; s.dpi = dpi;
     }
     s.dc->SetTarget(s.bmp);
@@ -589,7 +604,8 @@ void tahoe::SceneDraw(ID2D1DeviceContext* dc, int slot, D2D1_RECT_F area, float 
     s.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 12.f);
     s.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
     if (auto* m = mask({ { 0, D2D1::ColorF(0, 0, 0, 0.30f) }, { 0.6f, D2D1::ColorF(0, 0, 0, 0.85f) }, { 1, D2D1::ColorF(0, 0, 0, 0) } }, area.top, edge)) {
-        dc->PushLayer(D2D1::LayerParameters1(D2D1::RectF(area.left, area.top, area.right, edge), nullptr, D2D1_ANTIALIAS_MODE_ALIASED, D2D1::IdentityMatrix(), 1, m), nullptr);
+        dc->PushLayer(D2D1::LayerParameters1(D2D1::RectF(area.left, area.top, area.right, edge), nullptr,
+                                             D2D1_ANTIALIAS_MODE_ALIASED, D2D1::IdentityMatrix(), 1, m), nullptr);
         dc->DrawImage(s.blur);
         dc->PopLayer();
         m->Release();

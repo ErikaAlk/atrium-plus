@@ -3,8 +3,12 @@
 // no meio. O Finder desenha na hora (pastacor::Draw); para a mesa, o Explorador e as janelas de abrir/salvar
 // também mostrarem, é gerado um .ico em %APPDATA%\Shell\pastas e gravado como ícone da pasta (desktop.ini).
 // Escolhas em %APPDATA%\Shell\pastas-cor.txt (caminho TAB cor TAB emoji).
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -78,8 +82,9 @@ bool LoadPng(const std::wstring& file, std::vector<BYTE>& px, UINT& w, UINT& h) 
     IWICImagingFactory* f = Wic();
     if (!f) return false;
     IWICBitmapDecoder* dec = nullptr; IWICBitmapFrameDecode* fr = nullptr; IWICFormatConverter* cv = nullptr;
-    bool ok = SUCCEEDED(f->CreateDecoderFromFilename(file.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) && SUCCEEDED(dec->GetFrame(0, &fr)) &&
-              SUCCEEDED(f->CreateFormatConverter(&cv)) && SUCCEEDED(cv->Initialize(fr, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
+    bool ok = SUCCEEDED(f->CreateDecoderFromFilename(file.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
+              SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(f->CreateFormatConverter(&cv)) &&
+              SUCCEEDED(cv->Initialize(fr, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
               SUCCEEDED(cv->GetSize(&w, &h));
     if (ok) { px.resize((size_t)w * h * 4); ok = SUCCEEDED(cv->CopyPixels(nullptr, w * 4, (UINT)px.size(), px.data())); }
     if (cv) cv->Release(); if (fr) fr->Release(); if (dec) dec->Release();
@@ -95,7 +100,14 @@ void Tint(std::vector<BYTE>& px, COLORREF c) {
         if (mx == r) H = (g - b) / d + (g < b ? 6 : 0); else if (mx == g) H = (b - r) / d + 2; else H = (r - g) / d + 4;
         H /= 6;
     };
-    auto hue = [](float p, float q, float t) { if (t < 0) t += 1; if (t > 1) t -= 1; if (t < 1.f / 6) return p + (q - p) * 6 * t; if (t < 0.5f) return q; if (t < 2.f / 3) return p + (q - p) * (2.f / 3 - t) * 6; return p; };
+    auto hue = [](float p, float q, float t) {
+        if (t < 0) t += 1;
+        if (t > 1) t -= 1;
+        if (t < 1.f / 6) return p + (q - p) * 6 * t;
+        if (t < 0.5f) return q;
+        if (t < 2.f / 3) return p + (q - p) * (2.f / 3 - t) * 6;
+        return p;
+    };
     float th, ts, tl; toHsl(GetRValue(c) / 255.f, GetGValue(c) / 255.f, GetBValue(c) / 255.f, th, ts, tl);
     bool gray = ts < 0.05f;
     for (size_t i = 0; i < px.size(); i += 4) {
@@ -144,9 +156,12 @@ bool WriteIco(const std::wstring& ico, bool tahoe, const Info& in) {
     const UINT S = 256;
     IWICBitmap* wb = nullptr; ID2D1RenderTarget* rt = nullptr; bool ok = false;
     if (SUCCEEDED(f->CreateBitmap(S, S, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wb)) &&
-        SUCCEEDED(d2d->CreateWicBitmapRenderTarget(wb, D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96), &rt))) {
+        SUCCEEDED(d2d->CreateWicBitmapRenderTarget(
+            wb, D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                                            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96), &rt))) {
         ID2D1Bitmap* b = nullptr;
-        rt->CreateBitmap(D2D1::SizeU(w, h), px.data(), w * 4, D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &b);
+        rt->CreateBitmap(D2D1::SizeU(w, h), px.data(), w * 4,
+                         D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &b);
         rt->BeginDraw();
         rt->Clear(D2D1::ColorF(0, 0, 0, 0));
         if (b) rt->DrawBitmap(b, D2D1::RectF(0, 0, (float)S, (float)S));
@@ -244,7 +259,8 @@ bool DrawInfo(ID2D1DeviceContext* dc, const Info& in, D2D1_RECT_F box, bool taho
         std::vector<BYTE> px; UINT w = 0, h = 0;
         ID2D1Bitmap* b = nullptr;
         if (TintedPixels(tahoe, in.color, px, w, h))
-            dc->CreateBitmap(D2D1::SizeU(w, h), px.data(), w * 4, D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &b);
+            dc->CreateBitmap(D2D1::SizeU(w, h), px.data(), w * 4,
+                             D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &b);
         it = g_bmps.emplace(key, b).first;
     }
     if (!it->second) return false;
@@ -265,7 +281,10 @@ bool DrawInfo(ID2D1DeviceContext* dc, const Info& in, D2D1_RECT_F box, bool taho
 }
 
 const std::vector<std::wstring>& Emojis() {
-    static const std::vector<std::wstring> v = { L"⭐", L"❤️", L"🎵", L"🎧", L"🎬", L"📷", L"💼", L"📚", L"📝", L"💻", L"🎮", L"🏠", L"✈️", L"💡", L"🔒", L"🎨", L"💰", L"🧾", L"📦", L"⚙️" };
+    static const std::vector<std::wstring> v = {
+        L"⭐", L"❤️", L"🎵", L"🎧", L"🎬", L"📷", L"💼", L"📚", L"📝", L"💻",
+        L"🎮", L"🏠", L"✈️", L"💡", L"🔒", L"🎨", L"💰", L"🧾", L"📦", L"⚙️"
+    };
     return v;
 }
 

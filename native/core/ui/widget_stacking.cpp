@@ -346,17 +346,17 @@ std::vector<StackWindow> CollectStackSnapshot(const std::vector<HWND>& widgetHwn
         sw.sentinel = sentinelHwnd && h == sentinelHwnd;
         sw.widget = std::ranges::find(widgetHwnds, h) != widgetHwnds.end();
         // Hidden windows too: a widget placed below a topmost one would become topmost.
-        sw.topmost = (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        sw.topmost = (ex & WS_EX_TOPMOST) != 0;
         if (sw.visible) {
             BOOL cloaked = FALSE;
             DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-            const LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE), ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            const LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE);
             wchar_t title[2] = {};
             DWORD pid = 0;
             GetWindowThreadProcessId(h, &pid);
             sw.cloaked = cloaked != FALSE;
             sw.iconic = IsIconic(h) != FALSE;
-            sw.topmost = (ex & WS_EX_TOPMOST) != 0;
             sw.toolwindow = (ex & WS_EX_TOOLWINDOW) != 0;
             sw.appWindow = (ex & WS_EX_APPWINDOW) != 0;
             sw.owned = GetWindow(h, GW_OWNER) != nullptr && !sw.appWindow;

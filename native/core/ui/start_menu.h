@@ -23,6 +23,7 @@
 #include "shell/start_layout.h"
 #include "shell/system_status.h"
 #include "shell/task_model.h"
+#include "ui/start_menu_selection.h"
 #include "ui/glass_menu.h"
 #include "ui/kit.h"
 #include "ui/surface.h"
@@ -100,20 +101,8 @@ private:
         D2D1_RECT_F rect; // DIP, content coordinates
         std::wstring id;
     };
-    // A tile of the grid: an app, or a folder of apps.
-    struct Tile {
-        std::wstring key; // the app's id, or the folder's
-        std::wstring name;
-        CatalogApp app;
-        std::vector<CatalogApp> apps; // a folder's
-        bool folder = false;
-    };
-    // A line of the search results or of the A-Z list.
-    struct Row {
-        wchar_t letter = 0; // a heading of the list (no app)
-        int folder = -1;    // a folder: its tile
-        CatalogApp app;
-    };
+    using Tile = StartMenuTile;
+    using Row = StartMenuRow;
     struct PowerRow {
         Icon icon;
         std::wstring name;
@@ -178,6 +167,8 @@ private:
 
     // The tiles, the rows.
     void Rebuild();
+    void ClearItemHits();
+    void RefreshSearch();
     void BuildDefaultTiles();
     void BuildCustomTiles(const std::map<std::wstring, const CatalogApp*>& known);
     void SyncWindowsPins();            // tiles_ from the layout (or the Windows pins) and the catalog
@@ -187,6 +178,7 @@ private:
     int Pages() const;
     int FolderPages() const;
     void SetPage(int page);
+    void SetFolderPage(int page);
     // Changing the arrangement: the Windows pins copied in first, saved after.
     void Arrange(const std::function<void(std::vector<StartTile>&)>& change);
     // The sync button: what is pinned to the Windows start menu, and the All apps list's folders
@@ -245,6 +237,7 @@ private:
     void OpenFolder(int tile);
     void CloseFolder();
     void StartNaming(const std::wstring& key = L"");
+    void RefreshNaming();
     void FinishNaming(bool keep);
 
     // Dragging tiles; resizing.
@@ -266,13 +259,14 @@ private:
     void Activate(const std::wstring& id);
     void Launch(const CatalogApp& app);
     void ContextMenu(const std::wstring& id, POINT screen);
-    std::vector<MenuEntry> BuildContextEntries(const std::wstring& id, CatalogApp& app, std::wstring& folderKey) const;
-    void RunContextCommand(int cmd, const CatalogApp& app, const std::wstring& folderKey, const std::wstring& openKey);
+    std::vector<MenuEntry> BuildContextEntries(const std::wstring& id, CatalogApp& app, int& folder) const;
+    void RunContextCommand(int cmd, const CatalogApp& app, int folder);
     static std::optional<StartTile> TakeTile(std::vector<StartTile>& tiles, const std::wstring& id);
     static int ParseIndex(const std::wstring& id, size_t prefix);
     void RunPower(int index);
     std::wstring HitAt(POINT pt) const;
     const std::vector<Row>& RowsShown() const { return query_.empty() ? list_ : results_; }
+    int SelectedRow() const { return folder_ >= 0 && !folderClosing_ ? -1 : StartRowIndex(sel_, !query_.empty()); }
     bool Listing() const { return !query_.empty() || allApps_; }
     void MoveSelection(int dx, int dy);
     void EnsureVisible();
@@ -290,11 +284,11 @@ private:
     TaskModel& tasks_;
     AppCatalog& catalog_;
     StartLayout layout_;
+    std::vector<CatalogApp> apps_, pins_;
+    std::vector<CatalogFolder> pinGroups_;
     int cols_ = 0, rows_ = 0;   // the grid shown (layout_.size, unless the screen is too small)
     int grid_ = 0, room_ = 0;   // the menu's size; the largest that fits (the window's)
     float panelW_ = 0, panelV_ = 0, mainH_ = 0, mainV_ = 0; // the panel's width and height, springing (DIP, DIP/s)
-    std::vector<CatalogApp> apps_, pins_;
-    std::vector<CatalogFolder> pinGroups_;
     struct {
         bool on = false, pins = false, folders = false;
         uint64_t targetGen = 0;
@@ -313,6 +307,8 @@ private:
     float scroll_ = 0, scrollTarget_ = 0, contentH_ = 0;
     int sel_ = -1;
     std::wstring hover_, pressed_;
+    std::optional<std::wstring> contextPress_;
+    int contextFolder_ = -1;
     std::vector<Hit> hits_;
     SystemStatus status_;
     HWND previous_ = nullptr;

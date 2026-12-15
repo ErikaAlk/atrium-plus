@@ -98,6 +98,7 @@ void WindowPreview::SetWindows(const std::vector<HWND>& windows)
     const HWND pressed = pressed_ >= 0 && size_t(pressed_) < cards_.size() ? cards_[size_t(pressed_)].window : nullptr;
     // Keep the cards (and their thumbnails) of windows still there, in the group's order.
     std::vector<Card> next;
+    next.reserve(windows.size());
     for (HWND h : windows) {
         if (!IsWindow(h) || !IsWindowVisible(h))
             continue;
@@ -129,6 +130,7 @@ void WindowPreview::SetWindows(const std::vector<HWND>& windows)
     }
     for (Card& c : cards_) {
         if (!c.thumb) {
+            c.applied = {};
             if (const HRESULT hr = DwmRegisterThumbnail(surface_.Hwnd(), c.window, &c.thumb); FAILED(hr)) {
                 c.thumb = nullptr;
                 LogThumbFailure(loggedFailures_, c.window, L"DwmRegisterThumbnail", hr, {});
@@ -300,8 +302,7 @@ void WindowPreview::Place()
         moveFrom_ = surface_.Rect();
         moveTo_ = r;
         moveStart_ = ClockMs();
-        surface_.ReserveResize(D2D1::SizeF(float(std::max(w, moveFrom_.right - moveFrom_.left)) / s,
-                                            float(std::max(h, moveFrom_.bottom - moveFrom_.top)) / s));
+        surface_.ReserveResize(D2D1::SizeF(float(std::max(w, moveFrom_.right - moveFrom_.left)) / s, float(std::max(h, moveFrom_.bottom - moveFrom_.top)) / s));
         SetTimer(surface_.Hwnd(), kFadeTimer, 15, nullptr);
     }
     surface_.Invalidate();
@@ -346,7 +347,7 @@ void WindowPreview::Close()
 bool WindowPreview::UpdateThumbs()
 {
     bool outgoing = false;
-    for (const auto& group : fading_)
+    for (auto& group : fading_)
         outgoing |= UpdateThumbs(group.cards, group.size, group.opacity);
     return UpdateThumbs(cards_, size_, thumbAlpha_) && outgoing;
 }
@@ -359,11 +360,11 @@ D2D1_RECT_F WindowPreview::FitRect(D2D1_RECT_F rect, D2D1_SIZE_F size) const
     return D2D1::RectF(rect.left * sx, rect.top * sy, rect.right * sx, rect.bottom * sy);
 }
 
-bool WindowPreview::UpdateThumbs(const std::vector<Card>& cards, D2D1_SIZE_F size, float opacity)
+bool WindowPreview::UpdateThumbs(std::vector<Card>& cards, D2D1_SIZE_F size, float opacity)
 {
     const float s = surface_.Scale();
     bool blended = false;
-    for (const Card& c : cards) {
+    for (Card& c : cards) {
         if (!c.thumb)
             continue;
         // Fitted into the picture's place, centred, in the window's client px.
@@ -381,8 +382,15 @@ bool WindowPreview::UpdateThumbs(const std::vector<Card>& cards, D2D1_SIZE_F siz
         p.fVisible = opacity > 0.001f;
         p.opacity = BYTE(std::lround(255 * opacity));
         p.fSourceClientAreaOnly = FALSE;
-        const HRESULT hr = DwmUpdateThumbnailProperties(c.thumb, &p);
-        blended |= SUCCEEDED(hr) && p.opacity > 0 && p.opacity < 255;
+        // DWM 自行更新实时画面。定时器和绘制回调只在参数发生变化时提交一次。
+        const auto& last = c.applied;
+        if (p.dwFlags != last.dwFlags || p.opacity != last.opacity || p.fVisible != last.fVisible || !EqualRect(&p.rcSource, &last.rcSource) ||
+            !EqualRect(&p.rcDestination, &last.rcDestination)) {
+            if (FAILED(DwmUpdateThumbnailProperties(c.thumb, &p)))
+                continue;
+            c.applied = p;
+        }
+        blended |= p.opacity > 0 && p.opacity < 255;
     }
     return blended;
 }
@@ -400,8 +408,8 @@ void WindowPreview::Paint(Canvas& c)
     UpdateThumbs();
 }
 
-void WindowPreview::PaintCards(Canvas& c, std::vector<Card>& cards, const IconImage& icon, const std::wstring& key,
-                               D2D1_SIZE_F size, float opacity, bool active)
+void WindowPreview::PaintCards(Canvas& c, std::vector<Card>& cards, const IconImage& icon, const std::wstring& key, D2D1_SIZE_F size, float opacity,
+                               bool active)
 {
     if (opacity <= 0)
         return;
@@ -485,8 +493,8 @@ bool WindowPreview::OnTimer(WPARAM timerId)
         if (moveStart_) {
             const float t = motion::EaseOut(float((now - moveStart_) / kFadeMs));
             auto edge = [t](LONG a, LONG b) { return a + LONG(std::lround(float(b - a) * t)); };
-            surface_.Move({edge(moveFrom_.left, moveTo_.left), edge(moveFrom_.top, moveTo_.top),
-                           edge(moveFrom_.right, moveTo_.right), edge(moveFrom_.bottom, moveTo_.bottom)});
+            surface_.Move({edge(moveFrom_.left, moveTo_.left), edge(moveFrom_.top, moveTo_.top), edge(moveFrom_.right, moveTo_.right),
+                           edge(moveFrom_.bottom, moveTo_.bottom)});
             if (t >= 1) {
                 moveStart_ = 0;
                 surface_.ReserveResize({});
@@ -544,14 +552,18 @@ void WindowPreview::OnMouseMove(POINT pt)
 
 void WindowPreview::OnButtonUp(UINT message, POINT pt)
 {
+    const bool middle = message == WM_MBUTTONUP;
+    if (pressedButton_ != UINT(middle ? WM_MBUTTONDOWN : WM_LBUTTONDOWN))
+        return;
     const int i = CardAt(pt);
-    const bool same = i >= 0 && i == pressed_;
+    const bool same = i >= 0 && i == pressed_ && (middle || pressedClose_ == InClose(i, pt));
     pressed_ = -1;
+    pressedButton_ = 0;
     surface_.Invalidate();
     if (!same)
         return;
     HWND target = cards_[size_t(i)].window;
-    if (message == WM_MBUTTONUP || InClose(i, pt)) {
+    if (middle || pressedClose_) {
         // Queue the same command as a native close button. The task model
         // retires the card only after the window actually closes or hides.
         if (TaskModel::CloseWindow(target))
@@ -581,6 +593,8 @@ bool WindowPreview::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
     case WM_LBUTTONDOWN:
     case WM_MBUTTONDOWN:
         pressed_ = CardAt(pt);
+        pressedButton_ = m;
+        pressedClose_ = InClose(pressed_, pt);
         surface_.Invalidate();
         return true;
     case WM_LBUTTONUP:
