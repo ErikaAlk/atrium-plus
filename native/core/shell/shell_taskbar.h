@@ -30,6 +30,32 @@ inline HWND ShellTaskbar(DWORD skip = GetCurrentProcessId())
     return other;
 }
 
+// How long the shell (Explorer, the desktop's process) has been running with its taskbar, ms; 0 while
+// there is none yet: at sign-in a logon task starts Atrium before Explorer.
+inline ULONGLONG ShellTaskbarAgeMs()
+{
+    DWORD shell = 0, pid = 0;
+    if (HWND desktop = GetShellWindow())
+        GetWindowThreadProcessId(desktop, &shell);
+    if (HWND tray = shell ? ShellTaskbar() : nullptr)
+        GetWindowThreadProcessId(tray, &pid);
+    if (!shell || pid != shell)
+        return 0;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shell);
+    if (!process)
+        return ~0ULL; // cannot tell: long up
+    FILETIME created{}, exited{}, kernel{}, user{}, now{};
+    ULONGLONG age = ~0ULL;
+    if (GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+        GetSystemTimeAsFileTime(&now);
+        const ULONGLONG from = (ULONGLONG(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+        const ULONGLONG to = (ULONGLONG(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+        age = to > from ? (to - from) / 10000 : 1;
+    }
+    CloseHandle(process);
+    return age ? age : 1;
+}
+
 // Set while Atrium itself asks the shell where a tray icon is (the tray reader):
 // the tray host passes such questions to Explorer instead of answering them.
 inline std::atomic_int g_shellQuestions{0};
@@ -43,6 +69,7 @@ struct ShellQuestion {
 // Above 0 while Atrium's tray host steps behind Explorer's taskbar for one of Atrium's own
 // app-bar calls (AppBarMessage): it does not move itself back in front meanwhile.
 inline std::atomic_int g_hostAside{0};
+inline std::atomic<ULONGLONG> g_hostAsideGraceUntil{0};
 
 inline std::atomic<HWND> g_shellFailHwnd{nullptr};
 inline std::atomic<ULONGLONG> g_shellFailAt{0};
@@ -76,6 +103,40 @@ inline bool ShellResponsive(HWND shell, UINT timeoutMs = 500, bool honorCooldown
     return ok;
 }
 
+// An empty window region: how Atrium hides a taskbar in the clear mode (hideTaskbarKeepWindow). No other program
+// leaves a taskbar with one (a taskbar mod's own region has an area).
+inline bool IsCleared(HWND w)
+{
+    RECT box{};
+    return GetWindowRgnBox(w, &box) == NULLREGION;
+}
+
+inline void ShowTaskbar(HWND w)
+{
+    if (IsCleared(w) && WindowResponsive(w, 150))
+        SetWindowRgn(w, nullptr, TRUE);
+    ShowWindowAsync(w, SW_SHOWNA);
+}
+
+inline void ShowTaskbars()
+{
+    // Also used by the exception filter and the guard: enumerate without allocating.
+    if (HWND w = ShellTaskbar())
+        ShowTaskbar(w);
+    for (HWND w = nullptr; (w = FindWindowExW(nullptr, w, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr;)
+        ShowTaskbar(w);
+}
+
+inline void ClearTaskbar(HWND w)
+{
+    if (IsCleared(w) || !WindowResponsive(w, 150)) // SetWindowRgn waits for the window's thread
+        return;
+    if (HRGN none = CreateRectRgn(0, 0, 0, 0); none && !SetWindowRgn(w, none, TRUE))
+        DeleteObject(none); // owned by the window only on success
+    if (!IsWindowVisible(w))
+        ShowWindowAsync(w, SW_SHOWNA);
+}
+
 // ABM_GETSTATE/ABM_SETSTATE always go via SendMessageTimeoutW(WM_COPYDATA) in AppBarMessage32 (bounded timeout, works
 // whether TrayHost is first or not). Other AppBar calls step TrayHost behind Explorer's taskbar when first.
 inline bool TryAppBarMessage(DWORD message, APPBARDATA& abd, UINT_PTR& out, UINT timeoutMs = 1500, UINT sendFlags = SMTO_ABORTIFHUNG, bool honorCooldown = true)
@@ -103,6 +164,7 @@ inline bool TryAppBarMessage(DWORD message, APPBARDATA& abd, UINT_PTR& out, UINT
                 if (!host)
                     return;
                 SetWindowPos(host, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+                g_hostAsideGraceUntil.store(GetTickCount64() + 500, std::memory_order_release);
                 --g_hostAside;
             }
             HostAside(const HostAside&) = delete;

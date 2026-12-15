@@ -3,23 +3,33 @@
 
 #include "notice.h"
 #include "shell/messengers.h"
+#include "win32_path.h"
 
 #include <windows.h>
+
+#include <string>
+#include <string_view>
 
 namespace atrium {
 
 class Notifications;
 class TaskModel;
 class TrayModel;
+struct TrayIcon;
 class WeChatSource;
 
-enum class NoticeAppRoute { ActivateTitleWindow, WeChatOpenChat, ClickTrayIcon, ShowAppWindow, ActivateAumid, ShellOpen };
+bool TrayIconMatchesNotice(const TrayIcon& icon, const Notice& n);
+
+enum class NoticeAppRoute { OpenSystemNotificationCenter, ActivateTitleWindow, WeChatOpenChat, ClickTrayIcon, ShowAppWindow, ActivateAumid, ShellOpen };
 
 struct NoticeAppRouteInput {
-    bool hasMatchingTitleWindow = false, isWeChatChat = false, hasTrayIcon = false, trayFlashing = false, hasAppWindow = false, isPackagedAumid = false;
+    bool hasMatchingTitleWindow = false, isWeChatChat = false, hasTrayIcon = false, trayFlashing = false, hasAppWindow = false, isPackagedAumid = false,
+         openSystemNotificationCenter = false;
 };
 
-NoticeAppRoute ChooseNoticeAppRoute(const NoticeAppRouteInput& in);
+bool ShouldOpenSystemNotificationCenter(std::wstring_view source, std::wstring_view appId);
+bool NoticeMatchesExecutable(std::wstring_view foldedAppId, const std::wstring& exe);
+NoticeAppRoute ChooseNoticeAppRoute(const NoticeAppRouteInput& in, std::wstring_view foldedAppId = {});
 
 struct NoticeActionEnv {
     TrayModel* tray = nullptr;
@@ -28,5 +38,10 @@ struct NoticeActionEnv {
     void (*openSettings)(const wchar_t* page) = nullptr;
 };
 bool RunNoticeAction(const NoticeActionEnv& env, const Notice& n);
-void WithdrawForegroundMessenger(MessengerAlerts& alerts, Notifications* notes);
+IconImage ResolveNoticeIcon(const NoticeActionEnv& env, const Notice& n);
+bool IsMessengerMainWindow(HWND h, Messenger m);
+bool HasOtherMessengerMainPid(Messenger m, DWORD pid, const TrayModel* tray = nullptr, const TaskModel* tasks = nullptr, const WeChatSource* wechat = nullptr);
+bool WithdrawForegroundMessenger(MessengerAlerts& alerts, Notifications* notes, MessengerBadgeTracker* badges = nullptr, WeChatSource* wechat = nullptr,
+                                 const TrayModel* tray = nullptr, const TaskModel* tasks = nullptr);
+Notice BuildMessengerCardNotice(Messenger m, DWORD pid, const MessengerSourceMeta& meta);
 } // namespace atrium

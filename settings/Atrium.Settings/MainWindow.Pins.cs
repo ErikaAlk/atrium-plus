@@ -2,7 +2,6 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
@@ -24,6 +23,7 @@ public sealed partial class PinVm : INotifyPropertyChanged
         DownName = Loc.F("Move down {0}", Title);
         RemoveName = Loc.F("Remove {0}", Title);
         LaunchName = Loc.F("Launch mode {0}", Title);
+        LaunchModes = [Loc.T("Open existing window"), Loc.T("Allow multiple windows")];
     }
 
     internal PinnedApp Pin { get; private set; }
@@ -32,6 +32,7 @@ public sealed partial class PinVm : INotifyPropertyChanged
     public string DownName { get; }
     public string RemoveName { get; }
     public string LaunchName { get; }
+    public IReadOnlyList<string> LaunchModes { get; }
     public int LaunchMode
     {
         get => Pin.AllowsMultipleWindows(_resolvedPath) ? 1 : 0;
@@ -106,7 +107,14 @@ public sealed partial class MainWindow
         ShowMessage(InfoBarSeverity.Warning, Loc.T("Too many pinned apps"), body);
     }
 
-    private void InitPins() => PinsList.ItemsSource = _pinVms;
+    private void InitPins()
+    {
+        MainDock.List.ItemsSource = _pinVms;
+        MainDock.ImportPinsClicked += OnImportPins;
+        MainDock.AddPinClicked += OnAddPin;
+        MainDock.PinsDragCompleted += OnPinsDragCompleted;
+        MainDock.WindowsContextMenuToggled += OnWindowsContextMenuToggled;
+    }
 
     private void RebuildPins()
     {
@@ -132,9 +140,9 @@ public sealed partial class MainWindow
         _previewPins = [.. _pinVms.Take(MaxPreviewApps - 1)];
         for (int i = 0; i < _pinVms.Count; i++) _pinVms[i].SetPosition(i, _pinVms.Count);
         bool empty = _pinVms.Count == 0;
-        PinsEmpty.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
-        PinsList.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
-        PinCount.Text = $"{_pinVms.Count} / {SettingsSession.MaxPins}";
+        MainDock.EmptyPanel.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+        MainDock.List.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
+        MainDock.CountText.Text = $"{_pinVms.Count} / {SettingsSession.MaxPins}";
         if (_session.HasPinOverflow)
         {
             ShowPinOverflow();
@@ -185,7 +193,7 @@ public sealed partial class MainWindow
         if (index < 0 || to < 0 || to >= _pinVms.Count) return;
         _pinVms.Move(index, to);
         SyncPins();
-        FocusPinButton(vm, delta < 0 ? Loc.T("Move up") : Loc.T("Move down"));
+        FocusPinButton(vm, delta < 0 ? "up" : "down");
         Changed();
     }
 
@@ -201,19 +209,21 @@ public sealed partial class MainWindow
         if (index < 0) return;
         _pinVms.RemoveAt(index);
         SyncPins();
-        if (_pinVms.Count > 0) FocusPinButton(_pinVms[Math.Min(index, _pinVms.Count - 1)], Loc.T("Remove"));
+        if (_pinVms.Count > 0) FocusPinButton(_pinVms[Math.Min(index, _pinVms.Count - 1)], "remove");
         Changed();
     }
 
     // Keyboard users keep their place after a move or removal.
-    private void FocusPinButton(PinVm vm, string verb)
+    private void FocusPinButton(PinVm vm, string actionTag) => FocusRowButton(MainDock.List, vm, actionTag);
+
+    internal void FocusRowButton(ListView list, object item, string actionTag)
     {
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
-            if (PinsList.ContainerFromItem(vm) is not DependencyObject container) return;
+            if (list.ContainerFromItem(item) is not DependencyObject container) return;
             var buttons = new List<Button>();
             Collect(container, buttons);
-            var target = buttons.FirstOrDefault(b => b.IsEnabled && AutomationProperties.GetName(b).StartsWith(verb)) ??
+            var target = buttons.FirstOrDefault(b => b.IsEnabled && string.Equals(b.Tag as string, actionTag, StringComparison.Ordinal)) ??
                 buttons.FirstOrDefault(b => b.IsEnabled);
             target?.Focus(FocusState.Programmatic);
         });
@@ -232,7 +242,7 @@ public sealed partial class MainWindow
     private void OnWindowsContextMenuToggled(object sender, RoutedEventArgs e)
     {
         if (_loading) return;
-        CurrentSettings.WindowsContextMenu = WindowsContextMenuSwitch.IsOn;
+        CurrentSettings.WindowsContextMenu = MainDock.ContextMenuSwitch.IsOn;
         Changed();
     }
 
@@ -251,19 +261,34 @@ public sealed partial class MainWindow
 
     private async void OnAddPin(object sender, RoutedEventArgs e)
     {
-        var file = await PickProgramAsync();
-        if (file == null) return;
-        if (_pinVms.Count >= SettingsSession.MaxPins)
+        var button = (Button)sender;
+        button.IsEnabled = false;
+        List<PickedApp>? picked;
+        try { picked = await _client.PickAppsAsync("dock"); }
+        finally { if (!_session.Closed) button.IsEnabled = true; }
+        if (_session.Closed) return;
+        PinVm? lastAdded = null;
+        bool limitHit = false;
+        foreach (var app in picked ?? [])
         {
-            ShowMessage(InfoBarSeverity.Warning, Loc.T("Pinned apps limit reached"), Loc.T("You can pin at most 64 apps."));
-            return;
+            var pin = app.Pin;
+            if (_pinVms.Any(vm => SamePinnedAppIdentity(vm.Pin, pin))) continue;
+            if (_pinVms.Count >= SettingsSession.MaxPins)
+            {
+                limitHit = true;
+                break;
+            }
+            var vm = new PinVm(this, pin);
+            _pinVms.Add(vm);
+            _ = LoadIconAsync(vm);
+            lastAdded = vm;
         }
-        var vm = new PinVm(this, new PinnedApp(Path.GetFileNameWithoutExtension(file.Path), file.Path, "", ""));
-        _pinVms.Add(vm);
-        _ = LoadIconAsync(vm);
+        if (limitHit)
+            ShowMessage(InfoBarSeverity.Warning, Loc.T("Pinned apps limit reached"), Loc.T("You can pin at most 64 apps."));
+        if (lastAdded == null) return;
         SyncPins();
-        FocusPinButton(vm, Loc.T("Remove"));
-        PinsList.ScrollIntoView(vm);
+        FocusPinButton(lastAdded, "remove");
+        MainDock.List.ScrollIntoView(lastAdded);
         Changed();
     }
 
@@ -277,7 +302,7 @@ public sealed partial class MainWindow
             CloseButtonText = Loc.T("Cancel"),
             DefaultButton = ContentDialogButton.Close,
         };
-        if (await AskAsync(dialog) != ContentDialogResult.Primary) return;
+        if (await AskAsync(dialog) != ContentDialogResult.Primary || _session.Closed) return;
         CurrentSettings.Pins = CoreClient.ImportTaskbarPins();
         RebuildPins();
         Changed();

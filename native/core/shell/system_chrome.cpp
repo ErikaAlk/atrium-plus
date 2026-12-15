@@ -1,6 +1,7 @@
 #include "shell/system_chrome.h"
 #include "shell/taskbar_visibility.h"
 
+#include "bar_edge.h"
 #include "log.h"
 #include "shell/shell_taskbar.h"
 #include "settings.h"
@@ -13,6 +14,7 @@
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 
+#include <algorithm>
 #include <chrono>
 #include <optional>
 #include <thread>
@@ -102,13 +104,66 @@ void RefitMaximized()
         0);
 }
 
-void ShowTaskbars()
+bool TaskbarHoldsExactWorkEdge(HWND w, RECT* workOut = nullptr)
 {
-    // Also used by the exception filter: enumerate without allocating.
-    if (HWND w = ShellTaskbar())
-        ShowWindowAsync(w, SW_SHOWNA);
-    for (HWND w = nullptr; (w = FindWindowExW(nullptr, w, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr;)
-        ShowWindowAsync(w, SW_SHOWNA);
+    RECT tb{};
+    MONITORINFO mi{sizeof(mi)};
+    const HMONITOR mon = MonitorFromWindow(w, MONITOR_DEFAULTTONULL);
+    if (!mon || !GetMonitorInfoW(mon, &mi) || !GetWindowRect(w, &tb))
+        return false;
+    if (workOut)
+        *workOut = mi.rcWork;
+    return WorkHoldsTaskbarEdge(tb, mi.rcMonitor, mi.rcWork);
+}
+
+std::vector<TaskbarWorkSnapshot> SnapshotTaskbarWork(bool requireDockedEdge)
+{
+    std::vector<TaskbarWorkSnapshot> out;
+    for (HWND w : Taskbars()) {
+        RECT tb{};
+        MONITORINFO mi{sizeof(mi)};
+        const HMONITOR mon = MonitorFromWindow(w, MONITOR_DEFAULTTONULL);
+        if (mon && GetMonitorInfoW(mon, &mi) && GetWindowRect(w, &tb))
+            if (auto snap = MakeTaskbarSnapshot(mon, tb, mi.rcMonitor, mi.rcWork, requireDockedEdge))
+                out.push_back(*snap);
+    }
+    return out;
+}
+
+template<class Done> void WaitTaskbarStep(int attempts, int stepMs, const Done& done)
+{
+    for (int i = 0; i < attempts && !g_taskbarVisibility.stopping && !done(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(stepMs));
+}
+
+void WaitWorkAreaSync(const std::vector<TaskbarWorkSnapshot>& before, bool release)
+{
+    const HWND shell = ShellTaskbar();
+    if (before.empty() || !ShellResponsive(shell, 200))
+        return;
+    WaitTaskbarStep(24, 15, [&] {
+        return (release && !g_taskbarVisibility.ShouldHide()) || !ShellResponsive(shell, 150) || std::ranges::all_of(before, [&](const TaskbarWorkSnapshot& s) {
+                   MONITORINFO mi{sizeof(mi)};
+                   return !GetMonitorInfoW(s.monitor, &mi) || WorkAreaSnapshotSynced(s, mi.rcWork, release);
+               });
+    });
+}
+
+bool SetAutoHideSynced(bool on, bool wait)
+{
+    const auto before = wait ? SnapshotTaskbarWork(on) : std::vector<TaskbarWorkSnapshot>{};
+    const bool ok = SetAutoHide(on);
+    if (ok && wait)
+        WaitWorkAreaSync(before, on);
+    return ok;
+}
+
+void WaitTaskbarsVisible(bool visible)
+{
+    WaitTaskbarStep(20, 10, [&] {
+        return (!visible && !g_taskbarVisibility.ShouldHide()) ||
+               std::ranges::none_of(Taskbars(), [&](HWND w) { return (IsWindowVisible(w) != FALSE) != visible && WindowResponsive(w, 150); });
+    });
 }
 
 // AutoPlay's "a drive was inserted" toast is one of the system notifications
@@ -497,27 +552,25 @@ void SystemChrome::SetTaskbarHidden(bool hidden)
 {
     if (hidden && exiting_)
         return;
+    if (!hidden)
+        resyncedWork_.clear(), enforcePolicy_.Reset();
     if (!hidden || !g_taskbarVisibility.hidden.load())
         reshowGuard_.Reset();
     TaskbarChromeState state{g_taskbarVisibility.hidden.load(), autoHideOurs_.load()};
-    ChromeRecord bannerRecord;
-    bannerRecord.quiet = quietOurs_;
-    bannerRecord.quietRestore = quietBefore_;
-    bannerRecord.autoPlayBanner = autoPlayBannerOurs_;
+    ChromeRecord bannerRecord{.quiet = quietOurs_, .quietRestore = quietBefore_, .autoPlayBanner = autoPlayBannerOurs_};
     TaskbarChromeOps ops{
         .queryAutoHide = QueryAutoHide,
-        .setAutoHide = [](bool on) { return SetAutoHide(on); },
+        .setAutoHide = [this](bool on) { return SetAutoHideSynced(on, on || !exiting_); },
         .hasShellTaskbar = [] { return ShellTaskbar() != nullptr; },
-        .hideTaskbars = HideTaskbars,
-        .showTaskbars = ShowTaskbars,
+        .hideTaskbars = [this] { HideTaskbars(), ResyncStuckWorkArea(); },
+        .showTaskbars = [this] { ShowTaskbars(), (!exiting_ ? WaitTaskbarsVisible(true) : void()); },
         .watch = [this] { Watch(); },
         .stopWatch =
             [this] {
                 StopRefit(false);
                 if (hook_)
                     UnhookWinEvent(hook_);
-                hook_ = nullptr;
-                hookedPid_ = 0;
+                hook_ = nullptr, hookedPid_ = 0;
             },
         .scheduleRefit = [this] { ScheduleRefit(); },
         .setHidden = [](bool on) { g_taskbarVisibility.hidden = on; },
@@ -527,14 +580,18 @@ void SystemChrome::SetTaskbarHidden(bool hidden)
     autoHideOurs_ = state.autoHideOurs;
 }
 
+void SystemChrome::SetTaskbarClear(bool clear)
+{
+    if (g_taskbarVisibility.clear.exchange(clear) != clear && g_taskbarVisibility.ShouldHide())
+        Log(L"chrome: taskbar hidden by %s", clear ? L"an empty region" : L"hiding its window"), ShowTaskbars(), HideTaskbars();
+}
+
 void SystemChrome::SetBannersHidden(bool hidden)
 {
     if (hidden && exiting_)
         return;
     BannerChromeState state{bannersHidden_, quietReady_, quietOurs_, quietBefore_, autoPlayBannerOurs_, autoPlayBannerReady_};
-    ChromeRecord taskbarRecord;
-    taskbarRecord.taskbarHidden = g_taskbarVisibility.hidden.load();
-    taskbarRecord.autoHide = autoHideOurs_.load();
+    ChromeRecord taskbarRecord{.taskbarHidden = g_taskbarVisibility.hidden.load(), .autoHide = autoHideOurs_.load()};
     BannerChromeOps ops{
         .quietProfile = QuietProfile,
         .setQuietProfile = SetQuietProfile,
@@ -551,30 +608,63 @@ void SystemChrome::SetBannersHidden(bool hidden)
     autoPlayBannerReady_ = state.autoPlayBannerReady;
 }
 
+void SystemChrome::OnShellRestart()
+{
+    if (exiting_)
+        return;
+    resyncedWork_.clear();
+    enforcePolicy_.OnShellRestart(GetTickCount64(), reinterpret_cast<uintptr_t>(ShellTaskbar()));
+    if (g_taskbarVisibility.hidden.load())
+        Watch();
+}
+
+void SystemChrome::EnforceAutoHide(const ULONGLONG tickNow)
+{
+    // Hidden but not auto-hide, the taskbar keeps its strip of the work area and maximized
+    // windows stop its height short of the bottom. Auto-hide can be lost after it was set:
+    // set before Explorer's taskbar was ready at sign-in, Explorer restarted, another program.
+    const auto autoHide = QueryAutoHide();
+    if (!autoHide.has_value())
+        return;
+    enforcePolicy_.RecordAutoHideObserved(*autoHide, tickNow);
+    if (*autoHide)
+        return;
+    ChromeRecord intended = CurrentRecord();
+    intended.autoHide = true;
+    if (!SaveRecord(intended)) {
+        Log(L"chrome: could not save recovery record; taskbar auto-hide not re-applied");
+        return;
+    }
+    const bool applied = SetAutoHideSynced(true, true);
+    const auto verified = applied ? QueryAutoHide() : std::optional<bool>{false};
+    const bool ok = applied && verified.value_or(false);
+    const ULONGLONG backoffMs = enforcePolicy_.RecordAutoHideApply(ok, tickNow);
+    if (!applied) {
+        intended.autoHide = autoHideOurs_.load();
+        if (!SaveRecord(intended))
+            Log(L"chrome: could not update recovery record after SetAutoHide failed");
+        if (enforcePolicy_.failures <= 2)
+            Log(L"chrome: SetAutoHide failed during enforce; backing off %llu ms", backoffMs);
+        return;
+    }
+    autoHideOurs_ = true;
+    if (backoffMs == 0)
+        Log(L"chrome: the taskbar was no longer auto-hide; set again");
+    else if (enforcePolicy_.failures <= 2)
+        Log(L"chrome: taskbar auto-hide did not stick; backing off %llu ms", backoffMs);
+    ScheduleRefit();
+}
+
 void SystemChrome::Enforce()
 {
     if (exiting_)
         return;
-    if (g_taskbarVisibility.ShouldHide() && !reshowGuard_.ShouldBackOff(GetTickCount64())) {
-        // Hidden but not auto-hide, the taskbar keeps its strip of the work area and maximized
-        // windows stop its height short of the bottom. Auto-hide can be lost after it was set:
-        // set before Explorer's taskbar was ready at sign-in, Explorer restarted, another program.
-        if (const auto autoHide = QueryAutoHide(); autoHide.has_value() && !*autoHide) {
-            ChromeRecord intended = CurrentRecord();
-            intended.autoHide = true;
-            if (!SaveRecord(intended)) {
-                Log(L"chrome: could not save recovery record; taskbar auto-hide not re-applied");
-            } else if (SetAutoHide(true)) {
-                autoHideOurs_ = true;
-                Log(L"chrome: the taskbar was no longer auto-hide; set again");
-                ScheduleRefit();
-            } else {
-                intended.autoHide = autoHideOurs_.load();
-                if (!SaveRecord(intended))
-                    Log(L"chrome: could not update recovery record after SetAutoHide failed");
-            }
-        }
+    const ULONGLONG tickNow = GetTickCount64();
+    const HWND shell = ShellTaskbar();
+    if (g_taskbarVisibility.ShouldHide() && !reshowGuard_.ShouldBackOff(tickNow) && enforcePolicy_.CanEnforce(tickNow, reinterpret_cast<uintptr_t>(shell))) {
+        EnforceAutoHide(tickNow);
         HideTaskbars();
+        ResyncStuckWorkArea();
         Watch(); // Explorer may have been restarted
     }
     if (quietReady_) {
@@ -616,13 +706,45 @@ void SystemChrome::HideTaskbars()
 {
     if (!g_taskbarVisibility.ShouldHide())
         return;
+    WaitTaskbarStep(16, 15, [] {
+        return !g_taskbarVisibility.ShouldHide() ||
+               std::ranges::none_of(Taskbars(), [](HWND w) { return IsWindowVisible(w) && WindowResponsive(w, 150) && TaskbarHoldsExactWorkEdge(w); });
+    });
     for (HWND w : Taskbars())
-        if (g_taskbarVisibility.ShouldHide() && IsWindowVisible(w))
+        if (g_taskbarVisibility.ShouldHide() && g_taskbarVisibility.clear)
+            ClearTaskbar(w);
+        else if (g_taskbarVisibility.ShouldHide() && IsWindowVisible(w))
             ShowWindowAsync(w, SW_HIDE);
-    // A concurrent reveal or exit can have restored the taskbar while a
-    // cross-thread ShowWindowAsync was in flight. Restoration must win that race.
+    if (g_taskbarVisibility.ShouldHide() && !g_taskbarVisibility.clear)
+        WaitTaskbarsVisible(false);
+    // A concurrent reveal or exit can restore the taskbar mid-flight; restoration wins.
     if (!g_taskbarVisibility.ShouldHide())
         ShowTaskbars();
+}
+
+void SystemChrome::ResyncStuckWorkArea()
+{
+    if (exiting_ || !g_taskbarVisibility.ShouldHide())
+        return;
+    std::erase_if(resyncedWork_, [](const auto& kv) { return !IsWindow(kv.first); });
+    bool needResync = false;
+    for (HWND w : Taskbars()) {
+        RECT work{};
+        if (!WindowResponsive(w, 150) || !TaskbarHoldsExactWorkEdge(w, &work))
+            continue;
+        if (const auto it = resyncedWork_.find(w); it == resyncedWork_.end() || !EqualRect(&it->second, &work)) {
+            resyncedWork_[w] = work;
+            needResync = true;
+        }
+    }
+    if (!needResync)
+        return;
+    if (const auto before = SnapshotTaskbarWork(true); SetAutoHide(false)) {
+        if (!SetAutoHide(true))
+            SetAutoHide(true);
+        WaitWorkAreaSync(before, true), ScheduleRefit(), HideTaskbars();
+        Log(L"chrome: resynced taskbar work area");
+    }
 }
 
 void SystemChrome::Watch()
@@ -641,10 +763,13 @@ void SystemChrome::Watch()
 
 void CALLBACK SystemChrome::OnShow(HWINEVENTHOOK, DWORD, HWND w, LONG obj, LONG, DWORD, DWORD)
 {
-    if (obj != OBJID_WINDOW || !g_taskbarVisibility.ShouldHide() || !w || !IsTaskbar(w))
+    // In the clear mode a shown taskbar is as intended while it stays cleared.
+    if (obj != OBJID_WINDOW || !g_taskbarVisibility.ShouldHide() || !w || !IsTaskbar(w) || (g_taskbarVisibility.clear && IsCleared(w)))
         return;
     if (g_chrome) {
         const ULONGLONG now = GetTickCount64();
+        if (g_chrome->enforcePolicy_.InSettlePeriod(now, reinterpret_cast<uintptr_t>(ShellTaskbar())))
+            return;
         if (g_chrome->reshowGuard_.ShouldBackOff(now))
             return;
         if (g_chrome->reshowGuard_.Record(now)) {
@@ -701,13 +826,7 @@ void SystemChrome::RefitWorker()
 
 ChromeRecord SystemChrome::CurrentRecord() const
 {
-    return {
-        .taskbarHidden = g_taskbarVisibility.hidden.load(),
-        .autoHide = autoHideOurs_.load(),
-        .quiet = quietOurs_,
-        .quietRestore = quietBefore_,
-        .autoPlayBanner = autoPlayBannerOurs_,
-    };
+    return {g_taskbarVisibility.hidden.load(), autoHideOurs_.load(), quietOurs_, quietBefore_, autoPlayBannerOurs_};
 }
 
 bool SystemChrome::SaveRecord(const ChromeRecord& record) const { return SaveChromeRecord(StatePath(), record); }

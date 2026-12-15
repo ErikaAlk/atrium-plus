@@ -16,10 +16,10 @@ namespace {
 constexpr float kHoverTilt = 0.7f, kDepth = 340, kComeTilt = 34, kKeystone = 0.45f;
 constexpr float kStackDx = 9, kStackDy = 8, kStackZ = 26;
 constexpr float kShadowDrop = 6, kShadowAlpha = 0.5f;
-constexpr float kIcon = 34;
 constexpr double kFlightHoldMs = 150, kFlightFadeMs = 150, kFlightStepMs = 34;
 constexpr float kRestoreAt = 0.86f;
 constexpr UINT kFlightIdleMs = 60000;
+constexpr float kCloseR = design::kControlIconButtonSmall / 2; // DIP
 
 D2D1::Matrix4x4F Tilt(float cx, float cy, float ox, float oy, float angle, float depth, float z)
 {
@@ -64,9 +64,8 @@ StageManager::Pose StageManager::PoseOf(const Entry& e, size_t j, const WindowPi
 
 D2D1_POINT_2F StageManager::StripOffset() const
 {
-    MONITORINFO mi{sizeof(mi)};
-    GetMonitorInfoW(monitor_ ? monitor_ : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
-    const float s = PopupScale(WorkArea());
+    const MONITORINFO mi = MonitorInfo();
+    const float s = PopupScale(mi.rcWork);
     return D2D1::Point2F(float(rect_.left - mi.rcMonitor.left) / s, float(rect_.top - mi.rcMonitor.top) / s);
 }
 
@@ -96,9 +95,8 @@ bool StageManager::StripPose(HWND window, Pose& pose)
 
 StageManager::Pose StageManager::PlacePose(const RECT& frame) const
 {
-    MONITORINFO mi{sizeof(mi)};
-    GetMonitorInfoW(monitor_ ? monitor_ : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
-    const float s = PopupScale(WorkArea());
+    const MONITORINFO mi = MonitorInfo();
+    const float s = PopupScale(mi.rcWork);
     Pose pose;
     pose.rect = D2D1::RectF(float(frame.left - mi.rcMonitor.left) / s, float(frame.top - mi.rcMonitor.top) / s, float(frame.right - mi.rcMonitor.left) / s,
                             float(frame.bottom - mi.rcMonitor.top) / s);
@@ -119,11 +117,21 @@ void StageManager::DrawPicture(Canvas& c, const WindowPicture& p, const std::wst
     }
     const D2D1_RECT_F& r = pose.rect;
     const float f = (r.right - r.left) / float(p.width), sp = float(kShadowPad) * f, pp = float(kPicturePad) * f;
-    if (shadow > 0.004f && !p.shadow.Empty())
-        c.ImagePerspective(key + L"|s", p.shadow, D2D1::RectF(r.left - sp, r.top - sp, r.right + sp, r.bottom + sp),
-                           m * D2D1::Matrix4x4F::Translation(0, kShadowDrop * s, 0), kShadowAlpha * opacity * shadow);
-    if (image)
-        c.ImagePerspective(key, p.image, D2D1::RectF(r.left - pp, r.top - pp, r.right + pp, r.bottom + pp), m, opacity);
+    const bool flat = std::abs(pose.angle) < 0.001f && std::abs(pose.z) < 0.001f;
+    if (shadow > 0.004f && !p.shadow.Empty()) {
+        if (flat)
+            c.Image(key + L"|s", p.shadow, D2D1::RectF(r.left - sp, r.top - sp + kShadowDrop, r.right + sp, r.bottom + sp + kShadowDrop),
+                    kShadowAlpha * opacity * shadow);
+        else
+            c.ImagePerspective(key + L"|s", p.shadow, D2D1::RectF(r.left - sp, r.top - sp, r.right + sp, r.bottom + sp),
+                               m * D2D1::Matrix4x4F::Translation(0, kShadowDrop * s, 0), kShadowAlpha * opacity * shadow);
+    }
+    if (image) {
+        if (flat)
+            c.Image(key, p.image, D2D1::RectF(r.left - pp, r.top - pp, r.right + pp, r.bottom + pp), opacity);
+        else
+            c.ImagePerspective(key, p.image, D2D1::RectF(r.left - pp, r.top - pp, r.right + pp, r.bottom + pp), m, opacity);
+    }
 }
 
 // An end card's picture and shadow faded away (stage_fade.h): made once a picture, in its own px,
@@ -146,6 +154,17 @@ void StageManager::DrawFaded(Canvas& c, const WindowPicture& p, const std::wstri
     const IconImage made = c.Cached(faded) ? IconImage{} : FadeAway(p.image, float(kPicturePad), float(kPicturePad + p.height), sf, up);
     const float pp = (float(kPicturePad) + sf.margin) * f;
     c.ImagePerspective(faded, made, D2D1::RectF(r.left - pp, r.top - pp, r.right + pp, r.bottom + pp), m, opacity);
+}
+
+void StageManager::PaintClose(Canvas& c, Entry& e, int index, D2D1_POINT_2F corner, D2D1_POINT_2F at, float shown)
+{
+    e.closeAt = at;
+    if (!closeButton_ || shown < 0.01f)
+        return;
+    const kit::State s = states_.Of(c, L"close:" + std::to_wstring(index), index == closeHot_, index == closePressed_);
+    c.BeginGroup(std::clamp(shown, 0.f, 1.f), 1, corner.x, corner.y);
+    kit::IconButton(c, c.theme, corner, 2 * kCloseR, Icon::X, kit::Style::Raised, s);
+    c.EndGroup();
 }
 
 void StageManager::PaintEntryIcons(Canvas& c, Entry& e, const Pose& front, D2D1_RECT_F box, float slide, float k, float hv, int index, bool live, bool icons)
@@ -190,16 +209,15 @@ void StageManager::PaintEntry(Canvas& c, Entry& e, int index, bool live, int fad
         return;
     const D2D1_RECT_F box = Box(e);
     const float cx = (box.left + box.right) / 2, cy = (box.top + box.bottom) / 2;
-    const float k = (0.9f + 0.1f * e.appear) * (1 + 0.06f * hv + 0.04f * into) * (live && index == pressed_ ? 0.96f : 1.f);
+    const std::wstring cardId = e.keys.empty() ? std::wstring() : L"card:" + e.keys.front();
+    const kit::State ps = cardId.empty() ? kit::State{} : states_.Of(c, cardId, false, live && index == pressed_);
+    const float k = (0.9f + 0.1f * e.appear) * (1 + 0.06f * hv + 0.04f * into) * kit::PressScale(ps.press, true);
     // Out of the screen's edge, turning to the eye as it comes.
     const float slide = onRight_ ? (size_.width - box.left + 24) * (1 - rv) : -(box.right + 24) * (1 - rv);
     const float angle = dir * (kTilt * (1 - kHoverTilt * hv) + kComeTilt * (1 - rv));
     c.BeginGroup(opacity, k, cx, cy, slide, 0);
-    if (into > 0.004f) {
-        const D2D1_RECT_F ring = D2D1::RectF(box.left - 10, box.top - 10, box.right + 10, box.bottom + 10);
-        c.Fill(ring, 14, D2D1::ColorF(c.theme.accent.r, c.theme.accent.g, c.theme.accent.b, 0.14f * into));
-        c.Stroke(ring, 14, D2D1::ColorF(c.theme.accent.r, c.theme.accent.g, c.theme.accent.b, 0.85f * into), 2.f);
-    }
+    if (into > 0.004f)
+        kit::DropTarget(c, c.theme, D2D1::RectF(box.left - 10, box.top - 10, box.right + 10, box.bottom + 10), design::kRadiusL, into);
     // Back to front: the windows behind the most recent one a step inwards, up and away.
     Pose front{};
     bool hasFront = false;
@@ -274,6 +292,7 @@ bool StageManager::StepFlight(Canvas& c, Flight& f)
 void StageManager::PaintFlights(Canvas& c)
 {
     const bool drew = !flights_.empty();
+    bool ended = false;
     for (auto it = flights_.begin(); it != flights_.end();) {
         if (!StepFlight(c, *it)) {
             ++it;
@@ -290,11 +309,25 @@ void StageManager::PaintFlights(Canvas& c)
             SetTransitions(it->window, true);
         }
         it = flights_.erase(it);
+        ended = true;
         surface_.Invalidate(); // the card shows its picture now
     }
+    if (ended && flights_.empty() && shrinkAfterFlight_)
+        ScheduleOldLargeShrinks();
     if (!flights_.empty() || drew) {
         c.Continue();
     } else {
+        if (warmWindow_) {
+            if (const auto it = pictures_.find(warmWindow_);
+                it != pictures_.end() && it->second.gen == warmGen_ && it->second.picture && it->second.picture->ok) {
+                const std::wstring key = L"stage|w|" + std::to_wstring(reinterpret_cast<uintptr_t>(warmWindow_)) + L"|" + std::to_wstring(it->second.gen);
+                c.WarmImage(key, it->second.picture->image);
+                if (!it->second.picture->shadow.Empty())
+                    c.WarmImage(key + L"|s", it->second.picture->shadow);
+                if (it->second.large && it->second.large->ok)
+                    c.WarmImage(key + L"|L", it->second.large->image);
+            }
+        }
         // Clicks go through until the next flight; the layer goes if none comes for a while.
         HRGN none = CreateRectRgn(0, 0, 0, 0);
         if (!SetWindowRgn(flight_.Hwnd(), none, FALSE))
@@ -308,11 +341,14 @@ void StageManager::Paint(Canvas& c)
     const bool moving = Animate(c.now);
     for (Entry& e : leaving_)
         PaintEntry(c, e, -1, false);
-    // More sets than the strip holds (the wheel pages through them, round): the last card blurs more and
+    // More sets than the strip holds (the wheel pages through them): the last card blurs more and
     // more down to nothing, the first the same way up, so the strip reads as one that goes on (#112).
+    // Not round, an end it is at has nothing past it, so its card stays clear.
     const bool more = scrollCount_ > entries_.size() && entries_.size() > 1;
+    const bool wrap = scroll_.Wrap(), above = more && (wrap || scroll_.Offset() > 0),
+               below = more && (wrap || scroll_.Offset() + entries_.size() < scrollCount_);
     for (size_t i = 0; i < entries_.size(); ++i)
-        PaintEntry(c, entries_[i], int(i), true, !more ? 0 : i + 1 == entries_.size() ? 1 : i == 0 ? -1 : 0);
+        PaintEntry(c, entries_[i], int(i), true, below && i + 1 == entries_.size() ? 1 : above && i == 0 ? -1 : 0);
     UpdateRegion(moving);
     if (moving)
         c.Continue();

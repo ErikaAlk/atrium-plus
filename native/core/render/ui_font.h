@@ -14,10 +14,6 @@
 
 namespace atrium {
 
-// The icon glyphs' face: Segoe Fluent Icons (Windows 11), else Segoe MDL2 Assets (Windows 10 and
-// systems without it), which has every glyph Atrium draws at the same code points.
-const wchar_t* IconFontFamily();
-
 // A text format in the interface face at `px`, for one of the usual weights.
 HRESULT UiTextFormat(IDWriteFactory* dw, float px, DWRITE_FONT_WEIGHT weight, IDWriteTextFormat** out);
 
@@ -30,5 +26,8 @@ float MeasureUiText(IDWriteFactory* dw, const std::wstring& s, float px, DWRITE_
 // DrawText, with tabular digits when `s` has any.
 void DrawUiText(ID2D1RenderTarget* rt, IDWriteFactory* dw, const std::wstring& s, IDWriteTextFormat* f, D2D1_RECT_F r, ID2D1Brush* b,
                 D2D1_DRAW_TEXT_OPTIONS options = D2D1_DRAW_TEXT_OPTIONS_NONE);
+
+// Releases cached DirectWrite font collection and typography objects before COM teardown.
+void ShutdownUiFont();
 
 } // namespace atrium

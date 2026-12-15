@@ -1,4 +1,6 @@
 #include "ui/glass_menu.h"
+#include "design_tokens.h"
+#include "ui/kit.h"
 
 #include "log.h"
 #include "render/ui_font.h"
@@ -11,10 +13,11 @@ namespace atrium {
 
 namespace {
 
-// Rows inset from the glass by kPad; their plates concentric with its corners.
-constexpr float kRadius = 14, kPad = 6, kRowH = 32, kSepH = 11, kHeaderH = 28, kTextPx = 13.5f, kGutter = 24, kMinW = 200, kMaxW = 360;
-
-D2D1_COLOR_F Alpha(D2D1_COLOR_F c, float a) { return D2D1::ColorF(c.r, c.g, c.b, c.a * a); }
+// The menu (CONTROLS.md): R20 round capsule rows 32 tall, 4 in from the glass (R16, concentric); an icon
+// before the text, a check after it; dividers in an 8 DIP band.
+constexpr float kRadius = design::kControlMenuRadius, kPad = design::kControlMenuPad, kRowH = design::kControlMenuItem, kSepH = design::kControlMenuSeparator,
+                kHeaderH = design::kControlMenuHeader, kItemPad = design::kControlMenuItemPadX, kTextPx = design::kTypeBody,
+                kMark = design::kIconSmBox + design::kSpaceS, kMinW = design::kControlMenuMinWidth, kMaxW = design::kControlMenuMaxWidth;
 
 bool Choosable(const MenuEntry& e) { return !e.text.empty() && !e.disabled && !e.header; }
 
@@ -30,53 +33,44 @@ GlassMenu::GlassMenu(HINSTANCE instance) : surface_(instance, L"Atrium Menu", tr
 
 D2D1_SIZE_F GlassMenu::Size(float scale) const
 {
-    winrt::com_ptr<IDWriteFactory> dw;
-    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dw.put()));
+    if (!dwrite_)
+        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite_.put()));
     float text = 0, h = 2 * kPad;
     for (const MenuEntry& e : entries_) {
         h += e.text.empty() ? kSepH : e.header ? kHeaderH : kRowH;
         if (!e.text.empty())
-            text = std::max(text, MeasureUiText(dw.get(), e.text, kTextPx * scale, e.header ? DWRITE_FONT_WEIGHT_MEDIUM : DWRITE_FONT_WEIGHT_NORMAL) / scale);
+            text = std::max(text, MeasureUiText(dwrite_.get(), e.text, (e.header ? design::kTypeFootnote : kTextPx) * scale,
+                                                e.header ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL) /
+                                      scale);
     }
-    float w = std::clamp(std::ceil(text) + 2 * kPad + 2 * 12 + (marks_ ? kGutter : 0), kMinW, kMaxW);
+    float w = std::clamp(std::ceil(text) + 2 * kPad + 2 * kItemPad + (icons_ ? kMark : 0) + (checks_ ? kMark : 0), kMinW, kMaxW);
     return D2D1::SizeF(w, h);
 }
 
-void GlassMenu::Open(std::vector<MenuEntry> entries, POINT at, MenuPlace place, std::function<void(int)> onPick, std::function<void()> onClosed)
+void GlassMenu::RebuildRows(float widthDip)
 {
-    if (surface_.Visible()) {
-        // Replaced by another menu: the old one closes as if dismissed (its owner hears of it).
-        auto closed = std::move(onClosed_);
-        onClosed_ = nullptr;
-        onPick_ = nullptr;
-        surface_.Hide(false);
-        if (closed)
-            closed();
-    }
-    for (size_t i = 0; i < entries_.size(); ++i)
-        if (!entries_[i].icon.Empty())
-            surface_.ForgetImage(L"menu|" + std::to_wstring(i));
-    entries_ = std::move(entries);
-    reorder_ = nullptr;
-    dragging_ = false;
     rows_.assign(entries_.size(), D2D1::RectF(0, 0, 0, 0));
-    scroll_ = 0;
-    onPick_ = std::move(onPick);
-    onClosed_ = std::move(onClosed);
-    hover_ = pressed_ = -1;
-    hoverAnim_.clear();
-    marks_ = std::ranges::any_of(entries_, [](const MenuEntry& e) { return e.checked || !e.icon.Empty(); });
+    float y = kPad - scroll_;
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const MenuEntry& e = entries_[i];
+        if (e.text.empty()) {
+            y += kSepH;
+            continue;
+        }
+        const float rowH = e.header ? kHeaderH : kRowH;
+        rows_[i] = D2D1::RectF(kPad, y, widthDip - kPad, y + rowH);
+        y += rowH;
+    }
+}
 
-    RECT probe{at.x, at.y, at.x + 1, at.y + 1};
-    const float s = PopupScale(probe);
-    D2D1_SIZE_F size = Size(s);
-    contentH_ = size.height;
+RECT GlassMenu::ComputeRect(POINT at, MenuPlace place, D2D1_SIZE_F size, float scale) const
+{
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mi);
     const RECT& work = mi.rcWork;
     // Taller than the work area (a long overflow list): it scrolls.
-    LONG w = LONG(std::lround(size.width * s)), gap = LONG(std::lround(4 * s));
-    LONG h = std::min(LONG(std::lround(size.height * s)), LONG(work.bottom - work.top) - 2 * gap);
+    const LONG w = LONG(std::lround(size.width * scale)), gap = LONG(std::lround(4 * scale));
+    const LONG h = std::min(LONG(std::lround(size.height * scale)), LONG(work.bottom - work.top) - 2 * gap);
     LONG x = 0, y = 0;
     if (place == MenuPlace::Right || place == MenuPlace::RightCentered || place == MenuPlace::Left || place == MenuPlace::LeftCentered) {
         const bool right = place == MenuPlace::Right || place == MenuPlace::RightCentered;
@@ -101,8 +95,74 @@ void GlassMenu::Open(std::vector<MenuEntry> entries, POINT at, MenuPlace place, 
     }
     x = std::clamp(x, work.left, std::max(work.left, work.right - w));
     y = std::clamp(y, work.top, std::max(work.top, work.bottom - h));
-    surface_.Show(RECT{x, y, x + w, y + h}, true, at);
+    return RECT{x, y, x + w, y + h};
+}
+
+void GlassMenu::Open(std::vector<MenuEntry> entries, POINT at, MenuPlace place, std::function<void(int)> onPick, std::function<void()> onClosed)
+{
+    ++sessionGen_;
+    if (surface_.Visible()) {
+        // Replaced by another menu: the old one closes as if dismissed (its owner hears of it).
+        auto closed = std::move(onClosed_);
+        onClosed_ = nullptr;
+        onPick_ = nullptr;
+        surface_.Hide(false);
+        if (closed)
+            closed();
+    }
+    for (size_t i = 0; i < entries_.size(); ++i)
+        if (!entries_[i].icon.Empty())
+            surface_.ForgetImage(L"menu|" + std::to_wstring(i));
+    entries_ = std::move(entries);
+    reorder_ = nullptr;
+    dragging_ = false;
+    rows_.assign(entries_.size(), D2D1::RectF(0, 0, 0, 0));
+    scroll_ = 0;
+    onPick_ = std::move(onPick);
+    onClosed_ = std::move(onClosed);
+    anchor_ = at;
+    place_ = place;
+    hover_ = pressed_ = -1;
+    states_.Clear();
+    icons_ = std::ranges::any_of(entries_, [](const MenuEntry& e) { return !e.icon.Empty(); });
+    checks_ = std::ranges::any_of(entries_, [](const MenuEntry& e) { return e.checked; });
+
+    const RECT probe{at.x, at.y, at.x + 1, at.y + 1};
+    const float s = PopupScale(probe);
+    const D2D1_SIZE_F size = Size(s);
+    contentH_ = size.height;
+    const RECT rect = ComputeRect(at, place, size, s);
+    surface_.Show(rect, true, at);
     Log(L"menu: opened (%zu rows)", entries_.size());
+}
+
+bool GlassMenu::UpdateEntries(uint64_t expectedSessionGen, std::vector<MenuEntry> entries)
+{
+    if (!surface_.Visible() || expectedSessionGen != sessionGen_ || pressed_ >= 0)
+        return false;
+    for (size_t i = 0; i < entries_.size(); ++i)
+        if (!entries_[i].icon.Empty())
+            surface_.ForgetImage(L"menu|" + std::to_wstring(i));
+    entries_ = std::move(entries);
+    scroll_ = 0;
+    hover_ = -1;
+    states_.Clear();
+    icons_ = std::ranges::any_of(entries_, [](const MenuEntry& e) { return !e.icon.Empty(); });
+    checks_ = std::ranges::any_of(entries_, [](const MenuEntry& e) { return e.checked; });
+
+    const RECT probe{anchor_.x, anchor_.y, anchor_.x + 1, anchor_.y + 1};
+    const float s = PopupScale(probe);
+    const D2D1_SIZE_F size = Size(s);
+    contentH_ = size.height;
+    const RECT rect = ComputeRect(anchor_, place_, size, s);
+    viewH_ = float(rect.bottom - rect.top) / s;
+    RebuildRows(float(rect.right - rect.left) / s);
+    POINT cursor{};
+    if (GetCursorPos(&cursor) && PtInRect(&rect, cursor))
+        hover_ = RowAtDip(float(cursor.x - rect.left) / s, float(cursor.y - rect.top) / s);
+    surface_.Move(rect, true);
+    surface_.Invalidate();
+    return true;
 }
 
 void GlassMenu::Close()
@@ -111,6 +171,7 @@ void GlassMenu::Close()
         return;
     if (GetCapture() == surface_.Hwnd())
         ReleaseCapture();
+    ++sessionGen_;
     surface_.Hide();
     auto closed = std::move(onClosed_);
     onClosed_ = nullptr;
@@ -123,6 +184,7 @@ void GlassMenu::Pick(int index)
 {
     if (index < 0 || index >= int(entries_.size()) || !Choosable(entries_[size_t(index)]))
         return;
+    ++sessionGen_;
     int id = entries_[size_t(index)].id;
     auto pick = std::move(onPick_);
     auto closed = std::move(onClosed_);
@@ -152,7 +214,7 @@ void GlassMenu::Paint(Canvas& c)
     for (size_t i = 0; i < entries_.size(); ++i) {
         const MenuEntry& e = entries_[i];
         if (e.text.empty()) {
-            c.Line(kPad + 12, y + kSepH / 2, w - kPad - 12, y + kSepH / 2, t.divider);
+            c.Line(kPad + kItemPad, y + kSepH / 2, w - kPad - kItemPad, y + kSepH / 2, t.divider);
             y += kSepH;
             continue;
         }
@@ -160,25 +222,21 @@ void GlassMenu::Paint(Canvas& c)
         D2D1_RECT_F row = D2D1::RectF(kPad, y, w - kPad, y + rowH);
         rows_[i] = row;
         y += rowH;
-        float textLeft = row.left + 12 + (marks_ ? kGutter : 0);
+        const float textLeft = row.left + kItemPad + (icons_ ? kMark : 0), textRight = row.right - kItemPad - (checks_ ? kMark : 0);
         if (e.header) {
-            c.Text(e.text, D2D1::RectF(textLeft, row.top, row.right - 12, row.bottom), 12, t.subtext, DWRITE_FONT_WEIGHT_MEDIUM);
+            kit::SectionHeader(c, t, D2D1::RectF(textLeft, row.top, textRight, row.bottom), e.text);
             continue;
         }
-        auto& f = hoverAnim_[int(i)];
-        float hv = f.Step(int(i) == hover_ && !e.disabled, c.now);
-        if (f.moving)
-            c.Continue();
-        if (hv > 0.001f)
-            c.Fill(row, plateR, Alpha(t.hover, hv));
-        if (int(i) == pressed_ && !e.disabled)
-            c.Fill(row, plateR, t.press);
+        kit::State s = states_.Of(c, std::to_wstring(i), int(i) == hover_ && !e.disabled, int(i) == pressed_ && !e.disabled);
+        s.disabled = e.disabled;
+        c.Fill(row, plateR, kit::Plate(t, s));
         const D2D1_COLOR_F ink = e.disabled ? t.faint : t.text;
-        float cy = (row.top + row.bottom) / 2;
+        const float cy = (row.top + row.bottom) / 2, box = design::kIconSmBox;
         if (!e.icon.Empty())
-            c.Image(L"menu|" + std::to_wstring(i), e.icon, D2D1::RectF(row.left + 10, cy - 8, row.left + 26, cy + 8), e.disabled ? 0.45f : 1);
-        else if (e.checked)
-            c.Glyph(L"\uE73E", D2D1::RectF(row.left + 8, cy - 9, row.left + 26, cy + 9), 12, ink);
+            c.Image(L"menu|" + std::to_wstring(i), e.icon, D2D1::RectF(row.left + kItemPad, cy - box / 2, row.left + kItemPad + box, cy + box / 2),
+                    kit::DisabledContent(e.disabled));
+        if (e.checked)
+            c.Icon(Icon::Check, D2D1::RectF(row.right - kItemPad - box, cy - box / 2, row.right - kItemPad, cy + box / 2), kIconSm, ink);
         if (reorder_) {
             for (int offset : {-3, 0, 3})
                 c.Line(row.right - 21, cy + offset, row.right - 10, cy + offset, t.subtext);
@@ -187,20 +245,25 @@ void GlassMenu::Paint(Canvas& c)
                 c.Line(row.left + 8, lineY, row.right - 8, lineY, t.accent, 2);
             }
         }
-        c.Text(e.text, D2D1::RectF(textLeft, row.top, row.right - (reorder_ ? 30 : 12), row.bottom), kTextPx, ink);
+        c.Text(e.text, D2D1::RectF(textLeft, row.top, reorder_ ? row.right - 30 : textRight, row.bottom), kTextPx, ink);
     }
     c.Unclip();
 }
 
-int GlassMenu::RowAt(POINT pt) const
+int GlassMenu::RowAtDip(float x, float y) const
 {
-    float s = surface_.Scale(), x = float(pt.x) / s, y = float(pt.y) / s;
     for (size_t i = 0; i < rows_.size() && i < entries_.size(); ++i) {
         const D2D1_RECT_F& r = rows_[i];
         if (x >= r.left && x < r.right && y >= r.top && y < r.bottom && Choosable(entries_[i]))
             return int(i);
     }
     return -1;
+}
+
+int GlassMenu::RowAt(POINT pt) const
+{
+    const float s = surface_.Scale();
+    return RowAtDip(float(pt.x) / s, float(pt.y) / s);
 }
 
 void GlassMenu::Move(int step)

@@ -17,6 +17,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -126,6 +127,83 @@ bool ApplyUndoLeftover(const std::wstring& statePath, const UndoLeftoverOps& ops
 
 class SystemChrome;
 
+struct ShellEnforcePolicy {
+    static constexpr ULONGLONG kSettleMs = 3000;
+    static constexpr ULONGLONG kReapplyWindowMs = 15000;
+
+    static constexpr ULONGLONG DelayMs(int failures)
+    {
+        if (failures <= 1)
+            return 6000;
+        if (failures == 2)
+            return 12000;
+        if (failures == 3)
+            return 30000;
+        return 60000;
+    }
+
+    void OnShellRestart(ULONGLONG now, uintptr_t shellHwnd)
+    {
+        lastShellHwnd = shellHwnd;
+        settledAt = now + kSettleMs;
+    }
+
+    bool InSettlePeriod(ULONGLONG now, uintptr_t shellHwnd)
+    {
+        if (shellHwnd == 0) {
+            lastShellHwnd = 0;
+            return true;
+        }
+        if (shellHwnd != lastShellHwnd) {
+            lastShellHwnd = shellHwnd;
+            settledAt = now + kSettleMs;
+            return true;
+        }
+        return now < settledAt;
+    }
+
+    bool CanEnforce(ULONGLONG now, uintptr_t shellHwnd) { return !InSettlePeriod(now, shellHwnd) && now >= retryAt; }
+
+    void RecordAutoHideObserved(bool autoHideOn, ULONGLONG now)
+    {
+        if (autoHideOn && (lastApplyAt == 0 || (now >= lastApplyAt && now - lastApplyAt > kReapplyWindowMs))) {
+            failures = 0;
+            retryAt = 0;
+            lastApplyAt = 0;
+        }
+    }
+
+    ULONGLONG RecordAutoHideApply(bool verified, ULONGLONG now)
+    {
+        const bool repeatedSoon = lastApplyAt != 0 && now >= lastApplyAt && now - lastApplyAt <= kReapplyWindowMs;
+        lastApplyAt = now;
+        if (verified && !repeatedSoon) {
+            failures = 0;
+            retryAt = 0;
+            return 0;
+        }
+        failures = (std::min)(failures + 1, 10);
+        const ULONGLONG delay = DelayMs(failures);
+        retryAt = now + delay;
+        return delay;
+    }
+
+    void Reset()
+    {
+        lastShellHwnd = 0;
+        settledAt = 0;
+        retryAt = 0;
+        lastApplyAt = 0;
+        failures = 0;
+    }
+
+    uintptr_t lastShellHwnd = 0;
+    ULONGLONG settledAt = 0;
+    ULONGLONG retryAt = 0;
+    ULONGLONG lastApplyAt = 0;
+    int failures = 0;
+};
+
 // Rate-limits repeated taskbar re-hides (e.g. StartAllBack re-showing Shell_TrayWnd).
 struct TaskbarReshowGuard {
     static constexpr ULONGLONG kWindowMs = 2000;
@@ -182,10 +260,14 @@ public:
     SystemChrome& operator=(const SystemChrome&) = delete;
 
     void SetTaskbarHidden(bool hidden);
+    // How the taskbars are hidden: false hides their windows, true leaves them visible with an
+    // empty window region (invisible and click-through). Takes effect at once while hidden.
+    void SetTaskbarClear(bool clear);
     void SetBannersHidden(bool hidden);
     // Hides the taskbars again if Explorer has shown them (a restart of
     // Explorer, a display change); follows the user turning Do Not Disturb off.
     void Enforce();
+    void OnShellRestart();
     // Irreversible for this instance: disable every hide entry point, then
     // restore Windows before joining workers or waiting for the renderer.
     void RestoreForExit();
@@ -210,6 +292,8 @@ public:
 
 private:
     static void HideTaskbars();
+    void EnforceAutoHide(ULONGLONG tickNow);
+    void ResyncStuckWorkArea();
     void ScheduleRefit();
     void StopRefit(bool stop);
     void RefitWorker();
@@ -227,8 +311,10 @@ private:
     bool autoPlayBannerReady_ = false; // AutoPlay banners are off (ours or already)
     bool exiting_ = false;
     TaskbarReshowGuard reshowGuard_;
+    ShellEnforcePolicy enforcePolicy_;
     HWINEVENTHOOK hook_ = nullptr;
     DWORD hookedPid_ = 0;
+    std::map<HWND, RECT> resyncedWork_;
     std::mutex refitMutex_;
     std::condition_variable refitCv_;
     bool refitStop_ = false;

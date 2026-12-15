@@ -33,9 +33,30 @@ inline double BackupKeepIntervalMs(bool hasScreenPanel, double sinceMovedMs)
     return sinceMovedMs <= kBackupMovedWindowMs ? 0.0 : (hasScreenPanel ? kBackupActiveIntervalMs : kBackupIdleIntervalMs);
 }
 
-GlassParams ParamsFor(const Settings& s, float scale, float insetDip = 14.f);
-float GlassLuma(const Settings& s, float backdrop);
+inline constexpr double kInkSettleMs = 250.0;
+
+inline bool ShouldDeferPanelInk(bool inkOwed, int postedInk, double nowMs, double lastChangeMs, double settleMs = kInkSettleMs)
+{
+    return inkOwed && postedInk >= 0 && (nowMs - lastChangeMs) < settleMs;
+}
+
+inline bool ShouldWaitDesktopFrameHandle(bool anyScreenPaused, bool hasActiveDesktopPanel) { return !anyScreenPaused || hasActiveDesktopPanel; }
+
+inline DWORD ComputeIdleWaitTimeoutMs(bool anyScreenPaused, bool desktopBackdropPending)
+{
+    if (!anyScreenPaused)
+        return 1000;
+    return desktopBackdropPending ? 1000 : INFINITE;
+}
+
+GlassParams ParamsFor(const Settings& s, float scale, float insetDip = 14.f, MaterialSurface surface = MaterialSurface::Global);
+float GlassLuma(const Settings& s, float backdrop, MaterialSurface surface = MaterialSurface::Global);
 void PanelParams(const Settings& s, float scale, const GlassPanel& p, std::vector<GlassParams>& out);
+
+inline bool PanelHasVisibleGlass(const GlassPanel& p)
+{
+    return p.shapes.empty() || std::ranges::any_of(p.shapes, [](const GlassShape& s) { return s.fade < 1.f; });
+}
 
 class PanelGlassHost {
 public:
@@ -44,6 +65,7 @@ public:
     struct RenderResult {
         StepResult status = StepResult::Ok;
         bool moving = false;
+        bool gpuSubmitted = false;
     };
 
     using CreateRendererFn = std::function<std::unique_ptr<GlassRenderer>(const Gpu& gpu, HWND hwnd, int width, int height, bool desktop)>;
@@ -56,17 +78,29 @@ public:
     ~PanelGlassHost() = default;
 
     bool HasScreenPanelOnCaptureMonitor(const std::vector<GlassPanel>& panels) const;
-    void KeepFrame(ID3D11Texture2D* frame, bool hasScreenPanel);
+    bool HasVisibleGlassScreenPanelOnCaptureMonitor(const std::vector<GlassPanel>& panels) const;
+    bool HasAnyVisibleScreenPanel(const std::vector<GlassPanel>& panels) const;
+    bool KeepFrame(ID3D11Texture2D* frame, bool hasScreenPanel, float sdrWhiteScale = 1.0f);
     ID3D11Texture2D* BackupFrame() const { return lastFrame_.get(); }
-    void ReleaseBackupFrame() { lastFrame_ = nullptr; }
+    float BackupSdrWhiteScale() const { return lastFrameSdrWhiteScale_; }
+    void ReleaseBackupFrame()
+    {
+        lastFrame_ = nullptr;
+        lastFrameSdrWhiteScale_ = 1.0f;
+    }
     unsigned TakeBackupCopyCount();
 
     bool InkDue() const { return inkDue_; }
     bool AnyOwed() const;
+    bool AnyCaptureRequiresPolling() const;
     bool AnyReadbackPending() const;
+    void SetDesktopPaused(bool paused);
+    bool HasActiveDesktopPanel() const { return hasActiveDesktopPanel_; }
+    bool DesktopBackdropPending() const;
+    void NoteOwnWindowsVisible(bool visible) { mayShowInCapture_ = visible; }
 
     RenderResult Render(const std::vector<GlassPanel>& panels, const Settings& settings, RECT monitorRect, float barScale, ID3D11Texture2D* source,
-                        uint64_t tick, bool barKeepsOwnWindowsOut);
+                        uint64_t tick, bool barKeepsOwnWindowsOut, float primarySdrWhiteScale = 1.0f);
 
 private:
     struct PanelState {
@@ -82,8 +116,8 @@ private:
         int ink = -1;         // ink last posted: 1 dark, 0 light, -1 none yet
         RECT window{};        // where it was last drawn: a moved panel is drawn again at once
         unsigned desktopVersion = 0; // a widget: the desktop picture its backdrop came from
-        double desktopMs = -1e9;     // and when a new one came
-        bool inkOwed = false;        // its ink waits for the desktop to settle
+        double inkSettleMs = -1e9;   // when the backdrop or luminance grid last changed
+        bool inkOwed = false;        // its ink waits for the backdrop to settle
         // Presents of an animation, logged when it ends (smoothness checks).
         double burstStart = 0, burstLast = 0, burstGap = 0;
         int burstFrames = 0;
@@ -92,6 +126,11 @@ private:
         // picture, what is under it changed (readback), its parameters changed.
         int burstMoved = 0, burstDesktop = 0, burstReadback = 0, burstParams = 0;
         bool owed = false;      // a frame to draw once its last one is on screen (Ready), or at the next tick
+        bool pendingFresh = false;
+        double uncoveredSinceMs = 0.0;
+        double readyStalledSinceMs = 0.0;
+        unsigned stallRecreates = 0;
+        double inkBackdropMs = -1e9;
         uint64_t drawnTick = 0; // the compositor frame it was last drawn in
         bool dark = false;
         InkGrid grid;         // ink region by region (published for the popup)
@@ -102,18 +141,24 @@ private:
         std::unique_ptr<BackdropSource> source;
         winrt::com_ptr<ID3D11Texture2D> texture;
         RECT bounds{};
+        RECT copyBounds{};
+        double emptySinceMs = 0.0;
+        float sdrWhiteScale = 1.0f;
         bool fresh = false;
+        bool partialCopy = false;
     };
 
-    StepResult SyncPanelCaptures(const std::vector<GlassPanel>& panels, bool barKeepsOwnWindowsOut);
-    StepResult AcquirePanelCaptures();
+    StepResult SyncPanelCaptures(const std::vector<GlassPanel>& panels, bool barKeepsOwnWindowsOut, const std::wstring& widgetBackdrop);
+    StepResult AcquirePanelCaptures(const std::vector<GlassPanel>& panels);
+    StepResult SeedStaticSecondaryCapture(HMONITOR monitor, PanelCapture& extra, bool hasVisiblePanel);
     void FlushIdleBursts(double now);
     static void FinishBurst(PanelState& ps);
-    StepResult RenderSinglePanel(const GlassPanel& p, const Settings& settings, RECT monitorRect, float barScale, ID3D11Texture2D* source, uint64_t tick,
-                                 double now, bool& moving);
-    void UpdatePanelBackdrop(PanelState& ps, const GlassPanel& p, ID3D11Texture2D* source, RECT monitorRect, double now, bool moved, bool changed,
-                             bool& newDesktop);
-    void UpdatePanelInk(PanelState& ps, HWND hwnd, const Settings& settings, float panelScale, int w, int h, double now, bool& changed, bool& under);
+    StepResult RenderSinglePanel(const GlassPanel& p, const Settings& settings, RECT monitorRect, float barScale, ID3D11Texture2D* source,
+                                 float primarySdrWhiteScale, uint64_t tick, double now, bool& moving, bool& gpuSubmitted);
+    void UpdatePanelBackdrop(PanelState& ps, const GlassPanel& p, ID3D11Texture2D* source, float primarySdrWhiteScale, RECT monitorRect, double now, bool moved,
+                             bool changed, bool& newDesktop, bool& moving, bool& gpuSubmitted);
+    void UpdatePanelInk(PanelState& ps, HWND hwnd, const Settings& settings, MaterialSurface surface, float panelScale, int w, int h, double now, bool& changed,
+                        bool& under);
     void RecordPanelPresent(PanelState& ps, const GlassPanel& p, int w, int h, double now, double t0, double created, double t1, bool moved, bool newDesktop,
                             bool under, bool same);
 
@@ -129,11 +174,14 @@ private:
     std::map<HWND, PanelState> panels_;
     std::map<HMONITOR, PanelCapture> panelCaptures_;
     winrt::com_ptr<ID3D11Texture2D> lastFrame_;
+    float lastFrameSdrWhiteScale_ = 1.0f;
     double panelMovedMs_ = -1e9;
     double keptMs_ = -1e9;
     double slowLogged_ = -1e9;
     double heldLogged_ = -1e9;
     bool inkDue_ = false;
+    bool desktopPaused_ = false;
+    bool hasActiveDesktopPanel_ = false;
     unsigned backupCopyCount_ = 0;
     std::vector<GlassParams> gp_;
 };

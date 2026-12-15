@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.Graphics.Canvas.Geometry;
 using Microsoft.UI;
 using Microsoft.UI.Composition;
@@ -52,6 +53,10 @@ public sealed partial class ContinuousCorners : DependencyObject
         "ClipChildren", typeof(bool), typeof(ContinuousCorners), new PropertyMetadata(false));
     public static bool GetClipChildren(DependencyObject value) => (bool)value.GetValue(ClipChildrenProperty);
     public static void SetClipChildren(DependencyObject value, bool clip) => value.SetValue(ClipChildrenProperty, clip);
+    public static readonly DependencyProperty ExcludeProperty = DependencyProperty.RegisterAttached(
+        "Exclude", typeof(bool), typeof(ContinuousCorners), new PropertyMetadata(false));
+    public static bool GetExclude(DependencyObject value) => (bool)value.GetValue(ExcludeProperty);
+    public static void SetExclude(DependencyObject value, bool exclude) => value.SetValue(ExcludeProperty, exclude);
     private static readonly ConditionalWeakTable<FrameworkElement, State> States = [];
     private static readonly ConditionalWeakTable<Control, FocusChrome> FocusOwners = [];
     private static readonly SolidColorBrush Transparent = new(Colors.Transparent);
@@ -69,6 +74,7 @@ public sealed partial class ContinuousCorners : DependencyObject
 
     internal static void Install(FrameworkElement root)
     {
+        if (IsExcluded(root)) return;
         if (!root.IsLoaded)
         {
             if (!GetEnabled(root)) SetEnabled(root, true);
@@ -77,8 +83,16 @@ public sealed partial class ContinuousCorners : DependencyObject
         Visit(root);
     }
 
+    private static bool IsExcluded(DependencyObject? node)
+    {
+        for (var current = node; current != null; current = VisualTreeHelper.GetParent(current))
+            if (GetExclude(current) || current is ColorPicker) return true;
+        return false;
+    }
+
     private static void Visit(DependencyObject node)
     {
+        if (GetExclude(node) || node is ColorPicker) return;
         if (node is FrameworkElement element && !States.TryGetValue(element, out _) && State.Radius(element) > 0)
             States.Add(element, new State(element));
         int count = VisualTreeHelper.GetChildrenCount(node);
@@ -106,8 +120,9 @@ public sealed partial class ContinuousCorners : DependencyObject
         internal Brush? Background;
         private Brush? _stroke;
         private readonly Brush? _baseBackground, _baseStroke;
-        private readonly FocusChrome? _focus;
+        private FocusChrome? _focus;
         private CompositionGeometricClip? _nativeClip;
+        private CompositionPathGeometry? _nativeClipGeometry;
         private (double Width, double Height, double Radius) _clipGeometry;
         internal void RefreshPaint()
         {
@@ -160,17 +175,57 @@ public sealed partial class ContinuousCorners : DependencyObject
             element.RegisterPropertyChangedCallback(thicknessProperty, (_, _) => { if (!_changing) Update(); });
             element.SizeChanged += (_, _) => Update();
             element.ActualThemeChanged += (_, _) => Update();
-            element.Unloaded += (_, _) => { _fill?.Deactivate(); _outline?.Deactivate(); };
-            element.Loaded += (_, _) => Update();
-            for (var parent = Control.GetIsTemplateFocusTarget(element) ? VisualTreeHelper.GetParent(element) : null;
+            element.Unloaded += (_, _) => OnUnloaded();
+            element.Loaded += (_, _) => OnLoaded();
+            AttachFocus();
+            Update();
+        }
+
+        private void AttachFocus()
+        {
+            if (_focus != null) return;
+            for (var parent = Control.GetIsTemplateFocusTarget(_element) ? VisualTreeHelper.GetParent(_element) : null;
                  parent != null; parent = VisualTreeHelper.GetParent(parent))
             {
                 if (parent is not Control control) continue;
                 if (control is not ScrollViewer and not UserControl and not ItemsControl && (control.IsTabStop || control.UseSystemFocusVisuals))
-                    _focus = FocusOwners.GetValue(control, c => new FocusChrome(c, element));
+                    _focus = FocusOwners.GetValue(control, c => new FocusChrome(c, _element));
                 break;
             }
+        }
+
+        private void OnLoaded()
+        {
+            AttachFocus();
             Update();
+        }
+
+        private void OnUnloaded()
+        {
+            if (_element.IsLoaded) return;
+            _fill?.DisposeNative();
+            _fill = null;
+            _outline?.DisposeNative();
+            _outline = null;
+            if (_outlineVisual != null)
+            {
+                try { ElementCompositionPreview.SetElementChildVisual(_element, null); }
+                catch (System.Runtime.InteropServices.COMException) { }
+                _outlineVisual.Dispose();
+                _outlineVisual = null;
+            }
+            if (_nativeClip != null)
+            {
+                try { ElementCompositionPreview.GetElementVisual(_element).Clip = null; }
+                catch (System.Runtime.InteropServices.COMException) { }
+                _nativeClip.Dispose();
+                _nativeClip = null;
+            }
+            _nativeClipGeometry?.Dispose();
+            _nativeClipGeometry = null;
+            _clipGeometry = default;
+            _focus?.Dispose();
+            _focus = null;
         }
 
         internal static double Radius(FrameworkElement e) => e switch
@@ -208,7 +263,7 @@ public sealed partial class ContinuousCorners : DependencyObject
 
         private void Update()
         {
-            if (_element.ActualWidth <= 0 || _element.ActualHeight <= 0) return;
+            if (!_element.IsLoaded || _element.ActualWidth <= 0 || _element.ActualHeight <= 0) return;
             _changing = true;
             try
             {
@@ -222,6 +277,8 @@ public sealed partial class ContinuousCorners : DependencyObject
                 {
                     ApplyNativeClip();
                     _element.SetValue(_backgroundProperty, Background);
+                    _fill?.DisposeNative();
+                    _fill = null;
                 }
                 else
                 {
@@ -229,8 +286,13 @@ public sealed partial class ContinuousCorners : DependencyObject
                     else if (_nativeClip != null) ElementCompositionPreview.GetElementVisual(_element).Clip = null;
                     if (Background != null)
                     {
-                        _fill ??= new AnalyticBrush(_element);
+                        if (_fill == null || _fill.IsDisposed) _fill = new AnalyticBrush(_element);
                         _fill.Update(Corner, 0, Background, Transition);
+                    }
+                    else
+                    {
+                        _fill?.DisposeNative();
+                        _fill = null;
                     }
                     _element.SetValue(_backgroundProperty, Background == null ? null : _fill);
                 }
@@ -261,6 +323,8 @@ public sealed partial class ContinuousCorners : DependencyObject
 
         private void ApplyNativeClip()
         {
+            if (!_element.IsLoaded || _element.XamlRoot == null || _element.ActualWidth <= 0 || _element.ActualHeight <= 0)
+                return;
             var next = (_element.ActualWidth, _element.ActualHeight, Corner);
             if (_nativeClip != null && _clipGeometry == next)
             {
@@ -297,11 +361,13 @@ public sealed partial class ContinuousCorners : DependencyObject
             var path = compositor.CreatePathGeometry(new CompositionPath(geometry));
             _nativeClip ??= compositor.CreateGeometricClip();
             _nativeClip.Geometry = path;
+            _nativeClipGeometry?.Dispose();
+            _nativeClipGeometry = path;
             ElementCompositionPreview.GetElementVisual(_element).Clip = _nativeClip;
         }
     }
 
-    private sealed class FocusChrome
+    private sealed partial class FocusChrome : IDisposable
     {
         private readonly Control _control;
         private readonly FrameworkElement _owner;
@@ -309,12 +375,17 @@ public sealed partial class ContinuousCorners : DependencyObject
         private readonly SpriteVisual _outer, _inner;
         private readonly ContainerVisual _visual;
         private readonly double _primaryWidth, _secondaryWidth;
+        private readonly Thickness _primaryThickness, _secondaryThickness;
+        private readonly long _focusStateToken;
+        private bool _disposed;
         internal FocusChrome(Control control, FrameworkElement owner)
         {
             _control = control;
             _owner = owner;
-            _primaryWidth = control.FocusVisualPrimaryThickness.Left;
-            _secondaryWidth = control.FocusVisualSecondaryThickness.Left;
+            _primaryThickness = control.FocusVisualPrimaryThickness;
+            _secondaryThickness = control.FocusVisualSecondaryThickness;
+            _primaryWidth = _primaryThickness.Left;
+            _secondaryWidth = _secondaryThickness.Left;
             // Keep the original brushes (including their theme bindings), widths
             // and margin. Suppress only the platform's circular focus geometry.
             control.UseSystemFocusVisuals = true;
@@ -329,11 +400,12 @@ public sealed partial class ContinuousCorners : DependencyObject
             _visual.Children.InsertAtTop(_outer);
             _visual.Children.InsertAtTop(_inner);
             ElementCompositionPreview.SetElementChildVisual(control, _visual);
-            control.RegisterPropertyChangedCallback(UIElement.FocusStateProperty, (_, _) => Show());
+            _focusStateToken = control.RegisterPropertyChangedCallback(UIElement.FocusStateProperty, (_, _) => Show());
             Show();
         }
         internal void Update(double radius)
         {
+            if (_disposed || !_owner.IsLoaded || !_control.IsLoaded) return;
             var margin = _control.FocusVisualMargin;
             double w = Math.Max(0, _owner.ActualWidth - margin.Left - margin.Right);
             double h = Math.Max(0, _owner.ActualHeight - margin.Top - margin.Bottom);
@@ -346,10 +418,36 @@ public sealed partial class ContinuousCorners : DependencyObject
             _inner.Offset = new Vector3((float)_primaryWidth, (float)_primaryWidth, 0);
             _inner.Opacity = _secondaryWidth > 0 ? 1 : 0;
             _outer.Opacity = _primaryWidth > 0 ? 1 : 0;
-            var position = _owner.TransformToVisual(_control).TransformPoint(default);
-            _visual.Offset = new Vector3((float)(position.X + margin.Left), (float)(position.Y + margin.Top), 0);
+            try
+            {
+                var position = _owner.TransformToVisual(_control).TransformPoint(default);
+                _visual.Offset = new Vector3((float)(position.X + margin.Left), (float)(position.Y + margin.Top), 0);
+            }
+            catch (Exception ex) when (ex is ArgumentException or System.Runtime.InteropServices.COMException)
+            {
+                // Visual tree detachment during flyout teardown can invalidate TransformToVisual.
+            }
         }
-        private void Show() => _visual.Opacity = _control.FocusState == FocusState.Keyboard ? 1 : 0;
+        private void Show()
+        {
+            if (!_disposed) _visual.Opacity = _control.FocusState == FocusState.Keyboard ? 1 : 0;
+        }
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _control.UnregisterPropertyChangedCallback(UIElement.FocusStateProperty, _focusStateToken);
+            _control.FocusVisualPrimaryThickness = _primaryThickness;
+            _control.FocusVisualSecondaryThickness = _secondaryThickness;
+            FocusOwners.Remove(_control);
+            try { ElementCompositionPreview.SetElementChildVisual(_control, null); }
+            catch (System.Runtime.InteropServices.COMException) { }
+            _primary.DisposeNative();
+            _secondary.DisposeNative();
+            _outer.Dispose();
+            _inner.Dispose();
+            _visual.Dispose();
+        }
     }
 
     private sealed partial class AnalyticBrush : XamlCompositionBrushBase
@@ -369,6 +467,7 @@ public sealed partial class ContinuousCorners : DependencyObject
         private MaskKey? _activeMask;
         private (double W, double H, double R, double Stroke, double Scale) _geometry;
         private int _generation;
+
         internal CompositionBrush Native => _mask;
 
         internal AnalyticBrush(FrameworkElement owner, bool xaml = true)
@@ -399,6 +498,7 @@ public sealed partial class ContinuousCorners : DependencyObject
 
         internal void Update(double radius, double stroke, Brush? next, TimeSpan transition, double? width = null, double? height = null)
         {
+            if (IsDisposed) return;
             var nextGeometry = (width ?? _owner.ActualWidth, height ?? _owner.ActualHeight, radius, stroke, _owner.XamlRoot?.RasterizationScale ?? 1);
             if (_geometry != nextGeometry)
             {
@@ -436,6 +536,47 @@ public sealed partial class ContinuousCorners : DependencyObject
             _source = null;
         }
 
+        internal bool IsDisposed { get; private set; }
+
+        internal void DisposeNative()
+        {
+            if (IsDisposed) return;
+            IsDisposed = true;
+            Deactivate();
+            _generation++;
+            CompositionBrush?.Dispose();
+            CompositionBrush = null;
+            _mask.Dispose();
+            _color.Dispose();
+            _nine.Dispose();
+            _maskSource.Dispose();
+            _raster?.Dispose();
+            _rasterSurface?.Dispose();
+            _gradient?.Dispose();
+            _gradient = null;
+        }
+
+        protected override void OnConnected()
+        {
+            base.OnConnected();
+            if (!IsDisposed && _rasterSurface != null && CompositionBrush == null)
+            {
+                var surfaceBrush = _compositor.CreateSurfaceBrush(_rasterSurface);
+                surfaceBrush.Stretch = CompositionStretch.Fill;
+                CompositionBrush = surfaceBrush;
+            }
+        }
+
+        protected override void OnDisconnected()
+        {
+            // WinUI disconnects the brush when temporarily detached from the tree or
+            // swapped to another brush; dispose only the native bridge handle here and
+            // reserve full teardown for State.OnUnloaded / State.Update / FocusChrome.
+            CompositionBrush?.Dispose();
+            CompositionBrush = null;
+            base.OnDisconnected();
+        }
+
         private void SetSource(TimeSpan transition)
         {
             if (_source is LinearGradientBrush linear)
@@ -471,27 +612,42 @@ public sealed partial class ContinuousCorners : DependencyObject
 
         private async Task SetMaskAsync(int ticket)
         {
-            var (width, height, radius, stroke, rawScale) = _geometry;
-            float scale = (float)rawScale, w = (float)width * scale, h = (float)height * scale, r = (float)radius * scale, s = (float)stroke * scale;
-            var profile = CornerProfile.For(w, h, r);
-            var inner = CornerProfile.For(Math.Max(0, w - 2 * s), Math.Max(0, h - 2 * s), Math.Max(0, r - s));
-            var key = new MaskKey(profile, inner, s);
-            _nine.SetInsets(profile.Reach);
-            _nine.SetInsetScales(_raster == null ? 1 / scale : 1);
-            if (_activeMask == key && _maskSource.Surface != null) return;
-            var surface = await MaskForAsync(key);
-            if (ticket != _generation) return;
-            _maskSource.Surface = surface;
-            _activeMask = key;
+            try
+            {
+                if (IsDisposed) return;
+                var (width, height, radius, stroke, rawScale) = _geometry;
+                float scale = (float)rawScale, w = (float)width * scale, h = (float)height * scale, r = (float)radius * scale, s = (float)stroke * scale;
+                var profile = CornerProfile.For(w, h, r);
+                var inner = CornerProfile.For(Math.Max(0, w - 2 * s), Math.Max(0, h - 2 * s), Math.Max(0, r - s));
+                var key = new MaskKey(profile, inner, s);
+                _nine.SetInsets(profile.Reach);
+                _nine.SetInsetScales(_raster == null ? 1 / scale : 1);
+                if (_activeMask == key && _maskSource.Surface != null) return;
+                var surface = await MaskForAsync(key);
+                if (IsDisposed || surface == null || ticket != _generation) return;
+                _maskSource.Surface = surface;
+                _activeMask = key;
+            }
+            catch (System.Runtime.InteropServices.COMException)
+            {
+                // Window or Composition device may already be closed before mask decoding completes.
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 
     private readonly record struct MaskKey(CornerProfile Outer, CornerProfile Inner, float Stroke);
-    private static readonly Dictionary<MaskKey, (long Bytes, Task<LoadedImageSurface> Surface)> Masks = [];
+    private static readonly Dictionary<MaskKey, (long Bytes, Task<LoadedImageSurface?> Surface)> Masks = [];
     private static long _maskBytes;
-    private static Task<LoadedImageSurface> MaskForAsync(MaskKey key)
+    private static async Task<LoadedImageSurface?> MaskForAsync(MaskKey key)
     {
-        if (Masks.TryGetValue(key, out var cached)) return cached.Surface;
+        if (Masks.TryGetValue(key, out var cached))
+        {
+            try { return await cached.Surface; }
+            catch { return null; }
+        }
         int inset = (int)MathF.Ceiling(key.Outer.Reach) + 1, size = inset * 2 + 1;
         long bytes = (long)size * size * 4;
         while (Masks.Count > 0 && (Masks.Count >= 64 || _maskBytes + bytes > 4 * 1024 * 1024))
@@ -500,6 +656,31 @@ public sealed partial class ContinuousCorners : DependencyObject
             _maskBytes -= first.Value.Bytes;
             Masks.Remove(first.Key);
         }
+
+        var task = LoadMaskAsync(key, size);
+        Masks.Add(key, (bytes, task));
+        _maskBytes += bytes;
+        LoadedImageSurface? surface;
+        try { surface = await task; }
+        catch
+        {
+            if (Masks.TryGetValue(key, out var current) && ReferenceEquals(current.Surface, task))
+            {
+                _maskBytes -= current.Bytes;
+                Masks.Remove(key);
+            }
+            return null;
+        }
+        if (surface == null && Masks.TryGetValue(key, out var failed) && ReferenceEquals(failed.Surface, task))
+        {
+            _maskBytes -= failed.Bytes;
+            Masks.Remove(key);
+        }
+        return surface;
+    }
+
+    private static async Task<byte[]> EncodeMaskPngAsync(MaskKey key, int size)
+    {
         byte[] pixels = new byte[size * size * 4];
         for (int y = 0; y < size; ++y)
         {
@@ -517,23 +698,36 @@ public sealed partial class ContinuousCorners : DependencyObject
             }
         }
 
-        var surface = LoadPixelsAsync((uint)size, (uint)size, pixels);
-        Masks.Add(key, (bytes, surface));
-        _maskBytes += bytes;
-        return surface;
+        using var stream = new InMemoryRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream).AsTask().ConfigureAwait(false);
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)size, (uint)size, 96, 96, pixels);
+        await encoder.FlushAsync().AsTask().ConfigureAwait(false);
+        stream.Seek(0);
+        byte[] png = new byte[(int)stream.Size];
+        using var read = stream.AsStreamForRead();
+        await read.ReadExactlyAsync(png).ConfigureAwait(false);
+        return png;
     }
 
-    private static async Task<LoadedImageSurface> LoadPixelsAsync(uint width, uint height, byte[] pixels)
+    private static async Task<LoadedImageSurface?> LoadMaskAsync(MaskKey key, int size)
     {
+        byte[] png = await Task.Run(() => EncodeMaskPngAsync(key, size));
         using var stream = new InMemoryRandomAccessStream();
-        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
-        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, width, height, 96, 96, pixels);
-        await encoder.FlushAsync();
+        await stream.WriteAsync(png.AsBuffer());
         stream.Seek(0);
         var surface = LoadedImageSurface.StartLoadFromStream(stream);
-        var loaded = new TaskCompletionSource();
-        surface.LoadCompleted += (_, _) => loaded.TrySetResult();
-        await loaded.Task;
+        var loaded = new TaskCompletionSource<bool>();
+        void OnLoaded(LoadedImageSurface s, LoadedImageSourceLoadCompletedEventArgs args)
+        {
+            s.LoadCompleted -= OnLoaded;
+            loaded.TrySetResult(args.Status == LoadedImageSourceLoadStatus.Success);
+        }
+        surface.LoadCompleted += OnLoaded;
+        if (!await loaded.Task)
+        {
+            surface.Dispose();
+            return null;
+        }
         return surface;
     }
 }

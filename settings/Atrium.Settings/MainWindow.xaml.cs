@@ -1,38 +1,24 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
+using System.Numerics;
+using Microsoft.UI;
+using Microsoft.UI.Composition;
 using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
-using Windows.Storage;
-using Windows.Storage.Pickers;
+using Windows.Foundation;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 
 namespace Atrium.Settings;
 
 public sealed partial class MainWindow : Window, IDisposable
 {
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MonitorRect { public int Left, Top, Right, Bottom; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MonitorInfo { public int Size; public MonitorRect Bounds, Work; public uint Flags; }
-
-    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
-    [DllImport("user32.dll")] private static extern IntPtr MonitorFromRect(IntPtr rect, uint flags);
-    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")] private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool SetProp(IntPtr hwnd, string name, IntPtr data);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr RemoveProp(IntPtr hwnd, string name);
-    private delegate IntPtr SubclassProc(IntPtr hwnd, uint message, UIntPtr wparam, IntPtr lparam, UIntPtr id, UIntPtr data);
-    [DllImport("comctl32.dll")] private static extern bool SetWindowSubclass(IntPtr hwnd, SubclassProc proc, UIntPtr id, UIntPtr data);
-    [DllImport("comctl32.dll")] private static extern bool RemoveWindowSubclass(IntPtr hwnd, SubclassProc proc, UIntPtr id);
-    [DllImport("comctl32.dll")] private static extern IntPtr DefSubclassProc(IntPtr hwnd, uint message, UIntPtr wparam, IntPtr lparam);
-    private readonly SubclassProc? _updateMessage;
-
     // One slider tile: its group, UI range, and the mapping between the stored
     // value and the slider value (percentages are stored as 0..1).
     private sealed record SliderDef(string Group, string Title, double Min, double Max, double Step, string Unit,
@@ -61,7 +47,9 @@ public sealed partial class MainWindow : Window, IDisposable
             s => s.CornerRadius, (s, v) => s.CornerRadius = v, false),
         new("dock", Loc.T("Icon size"), 16, 64, 1, "px",
             s => s.IconSize, (s, v) => s.IconSize = v, false),
-        new("width", Loc.T("Maximum width"), 300, 2400, 10, "px",
+        new("dock", Loc.T("Icon spacing"), 2, 40, 1, "px",
+            s => s.IconSpacing, (s, v) => s.IconSpacing = v, false),
+        new("width", Loc.T("Fixed width"), 300, 4000, 10, "px",
             s => s.Width, (s, v) => s.Width = v, false),
         new("dock", Loc.T("Edge spacing"), 0, 200, 1, "px",
             s => s.Margin, (s, v) => s.Margin = v, false),
@@ -73,7 +61,8 @@ public sealed partial class MainWindow : Window, IDisposable
             s => s.NearEnter, (s, v) => s.NearEnter = v, false),
         new("near", Loc.T("Leave distance"), 2, 200, 2, "px",
             s => s.NearLeave, (s, v) => s.NearLeave = v, false),
-
+        new("appVolume", Loc.T("Volume change per notch"), 1, 20, 1, "%",
+            s => s.TaskbarAppVolumeStep, (s, v) => s.TaskbarAppVolumeStep = v, false),
     ];
 
     private static string[] PageTitles =>
@@ -81,11 +70,13 @@ public sealed partial class MainWindow : Window, IDisposable
         Loc.T("Material"), Loc.T("Shape"), Loc.T("Taskbar"), Loc.T("Notifications"), Loc.T("Widgets"),
         Loc.T("Stage Manager"), Loc.T("Displays"), Loc.T("System"), Loc.T("Design language"), Loc.T("About"),
         Loc.T("Start menu"), Loc.T("Tray"), Loc.T("Status bar"), Loc.T("Time"), Loc.T("Input method"), Loc.T("Now Playing"), Loc.T("File Stacks"),
-        Loc.T("Launchpad"), Loc.T("Finder"),
+        Loc.T("Launchpad"), Loc.T("Menu bar"), Loc.T("Spotlight"), Loc.T("Finder"),
     ];
+
     private readonly CoreClient _client = new();
     private readonly SettingsSession _session = new();
     private readonly List<(SliderDef Def, SliderTile Tile)> _rows = [];
+    private SliderTile? _widthTile;
     private readonly List<(uint Rgb, Button Button, FrameworkElement Ring)> _tintButtons = [];
     private bool _loading;
     private bool _previewBusy, _previewPending;
@@ -95,6 +86,7 @@ public sealed partial class MainWindow : Window, IDisposable
     private readonly FrameworkElement[] _mains = [];
     private readonly FrameworkElement?[] _sides = [];
     private int _page;
+    private bool _windowLoaded;
     private bool _folded; // a narrow window: the inspector's groups under the workspace
     private int _flashId;
     private bool _updatingCoreSwitch, _coreChanging = true;
@@ -104,6 +96,10 @@ public sealed partial class MainWindow : Window, IDisposable
     public MainWindow(int startPage = -1)
     {
         InitializeComponent();
+        SettingsSearch.PlaceholderText = Loc.T("Search settings");
+        AutomationProperties.SetName(SettingsSearch, Loc.T("Search settings"));
+        InitSidebarFade();
+        InitMenuBarPage();
         AutomationProperties.SetAutomationId(SaveButton, "SaveButton");
         AutomationProperties.SetAutomationId(ClockSecondsSwitch.Switch, "ClockSecondsSwitch");
         // Windows 10 (#106): no Mica there, and a bitmap decoded during the first frame takes its XAML
@@ -112,10 +108,11 @@ public sealed partial class MainWindow : Window, IDisposable
         RootGrid.Loaded += (_, _) => DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
             var logo = new BitmapImage(new Uri("ms-appx:///Assets/atrium-256.png"));
-            TitleLogo.Source = AboutLogo.Source = logo;
+            TitleLogo.Source = MainAbout.LogoImage.Source = logo;
         });
-        PopulateLanguagePicker();
+        BindPages();
         Title = App.WindowTitle;
+        RootGrid.Language = Loc.Tag;
         Loc.Localize(RootGrid);
         // The inspector lives in its own ScrollViewer; localize it directly as
         // well, and again when a page (re)appears below.
@@ -126,12 +123,13 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             Loc.Localize(RootGrid);
             Loc.Localize(InspectorStack);
-        };
-        RootGrid.Loaded += (_, _) => ContinuousCorners.Install(RootGrid);
-        RootGrid.Loaded += (_, _) => LoadStageArt(); // the Stage Manager page's pictures, ready before it opens
+            ContinuousCorners.Install(RootGrid);
+            LoadStageArt(); // the Stage Manager page's pictures, ready before it opens
 #if ATRIUM_DEVELOPMENT
-        RootGrid.Loaded += (_, _) => ExportStageArtIfAsked();
+            ExportStageArtIfAsked();
 #endif
+            if (!_windowLoaded) { _windowLoaded = true; ActivateCurrentPageAfterLoad(); }
+        };
         ExtendsContentIntoTitleBar = true;
         if (AppWindowTitleBar.IsCustomizationSupported())
             AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
@@ -159,18 +157,27 @@ public sealed partial class MainWindow : Window, IDisposable
             if (message == App.CloseForUninstallMessage) { _client.Dispose(); Close(); return IntPtr.Zero; }
             if (message == 0x02E0) UpdateWindowMinimumSize((uint)(wparam.ToUInt64() & 0xFFFF), lparam);
             if (message is 0x007E or 0x02E0 || (message == 0x001A && wparam.ToUInt64() == 0x002F))
-                DispatcherQueue.TryEnqueue(() => { RefreshDisplays(); UpdateWindowMinimumSize(); }); // hotplug, DPI or work-area changed
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (_session.Closed) return;
+                    RefreshDisplays();
+                    UpdateWindowMinimumSize();
+                }); // hotplug, DPI or work-area changed
+            }
+
             return DefSubclassProc(handle, message, wparam, lparam);
         };
         SetWindowSubclass(hwnd, _updateMessage, 1, UIntPtr.Zero);
         Closed += (_, _) =>
         {
+            TintButton.Flyout?.Hide();
             Dispose();
             RemoveProp(hwnd, App.WindowProp);
             RemoveWindowSubclass(hwnd, _updateMessage, 1);
             UnsubscribeTheme();
+            UnsubscribeHero();
             _updateCheck?.Cancel();
-            _updatesClosed = true;
             _session.Close();
             _downloadTimer?.Stop();
             _reconnectTimer?.Stop();
@@ -187,16 +194,17 @@ public sealed partial class MainWindow : Window, IDisposable
         _mains =
         [
             MainMaterial, MainShape, MainDock, MainNotify, MainWidgets, MainStage, MainDisplays, MainSystem, DesignStack, MainAbout,
-            MainStart, MainTray, MainStatus, MainClock, MainIme, ExtrasPage(NowPlayingPage), ExtrasPage(StacksPage), ExtrasPage(LaunchpadPage),
-            MainFinder,
+            MainStart, MainTray, MainStatus, MainClock, MainIme, ExtrasPage(NowPlayingPage), ExtrasPage(StacksPage), ExtrasPage(LaunchpadPage), MainMenuBar,
+            ExtrasPage(SpotlightPage), MainFinder,
         ];
         _sides =
         [
             SideMaterial, SideShape, SideDock, SideNotify, SideWidgets, SideStage, null, null, null, null,
-            SideStart, SideTray, SideStatus, SideClock, SideIme, ExtrasSide(NowPlayingPage), ExtrasSide(StacksPage), ExtrasSide(LaunchpadPage),
-            SideFinder,
+            SideStart, SideTray, SideStatus, SideClock, SideIme, ExtrasSide(NowPlayingPage), ExtrasSide(StacksPage), ExtrasSide(LaunchpadPage), SideMenuBar,
+            ExtrasSide(SpotlightPage), SideFinder,
         ];
         InitDisplays();
+        InitUpdates();
         LoupeSwitch.IsOn = true;
         BuildRows();
         BuildTintSwatches();
@@ -205,65 +213,59 @@ public sealed partial class MainWindow : Window, IDisposable
         InitHero();
         PhotoChanged += () =>
         {
-            if (_page == 4) { ShowWidgetMap(); RefreshGallery(); }
+            if (!_windowLoaded) return;
+            if (WidgetMapShown) ShowWidgetMap();
+            if (_page == 4) RefreshGallery();
             if (_page == 3) ShowNotifyPreview(false);
             if (_page == 5) ShowStagePreview(false);
-            if (IsModulePage(_page)) ShowModulePreview(_page);
+            if (_page is >= 10 and <= SpotlightPage) ShowModulePreview(_page);
+            if (MaterialScenePage >= 0) ShowModulePreview(MaterialScenePage);
         };
-        PathText.Text = CoreClient.SettingsPath;
-        StartupSwitch.IsEnabled = !CoreClient.Development;
-        if (CoreClient.Development) ToolTipService.SetToolTip(StartupSwitch, Loc.T("Development builds do not change Windows startup."));
+        MainAbout.PathLabel.Text = CoreClient.SettingsPath;
         var v = typeof(MainWindow).Assembly.GetName().Version;
-        VersionText.Text = Loc.F("Version {0}", v?.ToString(3) ?? "1.0.0");
+        MainAbout.VersionLabel.Text = Loc.F("Version {0}", v?.ToString(3) ?? "1.0.0");
         ShowStatus(false);
         // `--page widgets` (the widgets' menu): open on that page.
         int page = startPage >= 0 ? startPage : App.PageFromArgs(Environment.GetCommandLineArgs()) ?? 0;
         SelectPage(page);
         _ = ConnectAndLoadAsync();
-        if (!Environment.GetCommandLineArgs().Contains("--development")) _ = CheckForUpdatesAsync();
     }
 
-    private void UpdateWindowMinimumSize(uint dpi = 0, IntPtr suggestedRect = 0)
+    private void BindPages()
     {
-        if (AppWindow.Presenter is not OverlappedPresenter presenter) return;
-        if (dpi == 0) dpi = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
-        double scale = (dpi > 0 ? dpi : 96) / 96.0;
-        int minWidth = (int)(980 * scale), minHeight = (int)(680 * scale);
-        int workW = 0, workH = 0;
-        if (suggestedRect != IntPtr.Zero)
+        MainSystem.Bind(() => CurrentSettings, () => _loading, Changed);
+        SideStart.Bind(() => CurrentSettings, () => _loading, Changed);
+        SideStage.Bind(() => CurrentSettings, () => _loading, refreshPreview =>
         {
-            nint monitor = MonitorFromRect(suggestedRect, 2 /* MONITOR_DEFAULTTONEAREST */);
-            var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
-            if (monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info))
+            Changed();
+            if (refreshPreview && _page == 5) ShowStagePreview(true);
+        });
+        SideWidgets.Bind(
+            () => CurrentSettings,
+            () => _loading,
+            () => { UpdateGallery(); if (!_loading) Changed(); },
+            () =>
             {
-                workW = info.Work.Right - info.Work.Left;
-                workH = info.Work.Bottom - info.Work.Top;
-            }
-        }
-        else if (DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary) is { } area)
-        {
-            workW = area.WorkArea.Width;
-            workH = area.WorkArea.Height;
-        }
-        if (workW > 0 && workH > 0)
-        {
-            minWidth = Math.Min(minWidth, workW);
-            minHeight = Math.Min(minHeight, workH);
-        }
-        presenter.PreferredMinimumWidth = minWidth;
-        presenter.PreferredMinimumHeight = minHeight;
+                ShowWidgetMap();
+                Changed();
+            },
+            () => { Changed(); if (WidgetMapShown) ShowWidgetMap(); if (_page == 4) RefreshGallery(); },
+            () => { Changed(); if (WidgetMapShown) ShowWidgetMap(); if (_page == 4) RefreshGallery(); },
+            Changed);
     }
 
     // A language switch builds the new settings window while this one is
     // still open; release the core pipe first so the new window can connect.
     internal void ReleaseForReload()
     {
+        TintButton.Flyout?.Hide();
         RemoveProp(WinRT.Interop.WindowNative.GetWindowHandle(this), App.WindowProp);
-        _updatesClosed = true;
         UnsubscribeTheme();
+        UnsubscribeHero();
         _session.Close();
         _updateCheck?.Cancel();
         _downloadTimer?.Stop();
+        _reconnectTimer?.Stop();
         _settingsWatcher?.Dispose();
         _settingsWatcher = null;
         _widgetWatcher?.Dispose();
@@ -296,30 +298,26 @@ public sealed partial class MainWindow : Window, IDisposable
             ["dock"] = (DockRows, false, true),
             ["notify"] = (NotifyRows, true, true),
             ["near"] = (NearRows, false, true),
+            ["appVolume"] = (TaskbarAppVolumeRows, false, true),
         };
         var placed = new Dictionary<string, int>();
         foreach (var d in Sliders)
         {
             var (panel, first, flat) = groups[d.Group];
-            var tile = CreateSlider(d, flat);
+            var tile = new SliderTile { Flat = flat };
+            tile.Configure(d.Title, d.Min, d.Max, d.Step, d.Unit);
+            tile.UserValueChanged += v => OnSliderChanged(d, v);
             tile.Engaged += on => OnEngage(d.Title, on);
-            if (d.ShowInFinder)
-                FinderMaterialRows.Children.Add(CreateSlider(d, true));
+            _rows.Add((d, tile));
+            if (d.ShowInFinder) AddFinderSlider(d);
+            if (d.Group == "width") _widthTile = tile;
             int at = first ? placed.GetValueOrDefault(d.Group) : panel.Children.Count;
             panel.Children.Insert(at, tile);
             placed[d.Group] = at + 1;
         }
-        AutoWidthSwitch.GotFocus += (_, _) => OnEngage(Loc.T("Maximum width"), true);
-        AutoWidthSwitch.LostFocus += (_, _) => OnEngage(Loc.T("Maximum width"), false);
-    }
-
-    private SliderTile CreateSlider(SliderDef def, bool flat)
-    {
-        var tile = new SliderTile { Flat = flat };
-        tile.Configure(def.Title, def.Min, def.Max, def.Step, def.Unit);
-        tile.UserValueChanged += value => OnSliderChanged(def, value);
-        _rows.Add((def, tile));
-        return tile;
+        UpdateWidthSliderRange();
+        AutoWidthSwitch.GotFocus += (_, _) => OnEngage(Loc.T("Fixed width"), true);
+        AutoWidthSwitch.LostFocus += (_, _) => OnEngage(Loc.T("Fixed width"), false);
     }
 
     private static readonly (string Name, uint Rgb)[] TintChoices =
@@ -329,32 +327,31 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void BuildTintSwatches()
     {
+        const double Size = Design.ControlSwatchSize, Ring = Design.ControlSwatchRing;
+        var style = (Style)Application.Current.Resources["SwatchButtonStyle"];
         foreach (var (name, rgb) in TintChoices)
         {
             var ring = new Microsoft.UI.Xaml.Shapes.Ellipse
             {
-                Width = 28,
-                Height = 28,
+                Width = Ring,
+                Height = Ring,
                 Stroke = Tokens.Brush("AccentBrush"),
-                StrokeThickness = 2,
+                StrokeThickness = Design.ControlSwatchRingStroke,
                 Opacity = 0,
                 OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(160) }
             };
             var dot = new Microsoft.UI.Xaml.Shapes.Ellipse
             {
-                Width = 22,
-                Height = 22,
+                Width = Size,
+                Height = Size,
                 Fill = new SolidColorBrush(TintColor(rgb)),
                 Stroke = Tokens.Brush("CardStrokeBrush"),
                 StrokeThickness = 1,
             };
             var button = new Button
             {
-                Content = new Grid { Width = 28, Height = 28, Children = { dot, ring } },
-                Style = (Style)Application.Current.Resources["IconButtonStyle"],
-                Width = 32,
-                Height = 32,
-                CornerRadius = new CornerRadius(16),
+                Content = new Grid { Width = Ring, Height = Ring, Children = { dot, ring } },
+                Style = style,
             };
             AutomationProperties.SetName(button, Loc.F("Tint {0}", Loc.T(name)));
             ToolTipService.SetToolTip(button, Loc.T(name));
@@ -367,7 +364,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void SetTint(uint rgb)
     {
-        CurrentSettings.Tint = rgb;
+        EditMaterial(s => s.Tint = rgb);
         MarkCustom();
         _loading = true;
         TintPicker.Color = TintColor(rgb);
@@ -378,246 +375,18 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void ShowTint()
     {
-        var c = TintColor(CurrentSettings.Tint);
-        TintSwatch.Fill = new SolidColorBrush(c);
-        TintHex.Text = "#" + CurrentSettings.Tint.ToString("X6", System.Globalization.CultureInfo.InvariantCulture);
-        foreach (var (rgb, _, ring) in _tintButtons) ring.Opacity = rgb == CurrentSettings.Tint ? 1 : 0;
-    }
-
-    // ---- Connection ----
-
-    private async Task ConnectAndLoadAsync()
-    {
-        try { await LoadFromCoreAsync(); }
-        finally { FinishCoreChange(); }
-    }
-
-    private async Task LoadFromCoreAsync()
-    {
-        await _client.ConnectAsync(800);
-        long draftBefore = _session.DraftVersion;
-        var state = await _client.GetAsync();
-        if (_updatesClosed || _session.Closed) return;
-        var pending = App.TakePendingState();
-        if (pending.Current != null && pending.Saved != null)
-            _session.ApplyInitialState(state.Saved, state.Current, state.InstanceId, state.Revision, pending.Saved, pending.Current);
-        else if (draftBefore != _session.DraftVersion)
-            _session.ApplyReconnectSnapshot(state.Saved, state.Current, state.InstanceId, state.Revision, draftBefore);
-        else
-            _session.ApplyInitialState(state.Saved, state.Current, state.InstanceId, state.Revision);
-        _coreChanging = false;
-        WatchCore();
-        WatchSettingsFile();
-        ShowStatus(_client.Connected);
-        LoadIntoControls();
-        UpdateButtons();
-        if (_session.HasUnsavedChanges && !_session.HasPinOverflow) SchedulePreview();
-        if (Content is FrameworkElement { IsLoaded: true }) App.SignalStartupReady(_client.Connected && _client.StateConfirmed);
-        else if (Content is FrameworkElement root) root.Loaded += (_, _) => App.SignalStartupReady(_client.Connected && _client.StateConfirmed);
-        if (_reconnectTimer == null && !_updatesClosed)
+        uint tint = MaterialView.Tint;
+        bool isPreset = false;
+        foreach (var (rgb, _, ring) in _tintButtons)
         {
-            _reconnectTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-            _reconnectTimer.Tick += async (_, _) => await ReconnectAsync();
-            _reconnectTimer.Start();
+            bool match = rgb == tint;
+            ring.Opacity = match ? 1 : 0;
+            isPreset |= match;
         }
-    }
-
-    private async Task SyncConnectedStateAsync()
-    {
-        long draftBefore = _session.DraftVersion;
-        var state = await _client.GetAsync();
-        if (_updatesClosed || _session.Closed || !state.FromCore) return;
-        bool preview = _session.ApplyReconnectSnapshot(state.Saved, state.Current, state.InstanceId, state.Revision, draftBefore);
-        LoadIntoControls();
-        UpdateButtons();
-        if (preview && !_session.HasPinOverflow) SchedulePreview();
-    }
-
-    private void FinishCoreChange(bool watch = false)
-    {
-        _coreChanging = false;
-        if (_updatesClosed) return;
-        if (watch) WatchCore();
-        ShowStatus(_client.Connected);
-        if (_closeAfterCore) { _closeAfterCore = false; _ = CloseRequestedAsync(); }
-    }
-
-    // The core started again on its own (an update, the guard after a crash, a launch from
-    // elsewhere): this window connects to it by itself. Edits made meanwhile stay and are previewed.
-    private DispatcherTimer? _reconnectTimer;
-    private bool _reconnecting;
-
-    private async Task ReconnectAsync()
-    {
-        if (_reconnecting || _coreChanging || _updatesClosed || _client.Connected) return;
-        _reconnecting = true;
-        try
-        {
-            if (!await _client.ConnectAsync(300) || _updatesClosed)
-            {
-                if (!_updatesClosed && !_coreChanging) ShowStatus(_client.Connected);
-                return;
-            }
-            await SyncConnectedStateAsync();
-            if (_updatesClosed) return;
-            WatchCore();
-            ShowStatus(_client.Connected);
-        }
-        finally { _reconnecting = false; }
-    }
-
-    private static readonly SolidColorBrush RunningBrush = new(Color.FromArgb(255, 76, 194, 106));
-    private static readonly SolidColorBrush IdleBrush = new(Color.FromArgb(255, 150, 150, 156));
-
-    private void ShowStatus(bool connected)
-    {
-        StatusDot.Fill = connected ? RunningBrush : IdleBrush;
-        _updatingCoreSwitch = true;
-        CoreSwitch.IsOn = connected || (_coreProcess != null && !_coreProcess.HasExited);
-        _updatingCoreSwitch = false;
-        CoreSwitch.IsEnabled = !_coreChanging && CoreClient.CoreExe() != null;
-        if (!_coreChanging)
-        {
-            StatusMessage.Text = connected ? Loc.T("Running") : _client.ConnectionError ??
-                (_coreProcess != null && !_coreProcess.HasExited
-                    ? Loc.T("The core is still running; the settings connection closed")
-                    : Loc.T("Closed; Windows' taskbar is back"));
-        }
-    }
-
-    private void ShowMessage(InfoBarSeverity severity, string title, string message)
-    {
-        Status.Severity = severity;
-        Status.Title = title;
-        Status.Message = message;
-        Status.IsOpen = true;
-    }
-
-    // WinUI shows one dialog at a time and none on a window that is closing: then the answer is None.
-    private async Task<ContentDialogResult> AskAsync(ContentDialog dialog)
-    {
-        if (_dialog != null || Content.XamlRoot == null) return ContentDialogResult.None;
-        dialog.Style = (Style)Application.Current.Resources["AtriumDialogStyle"];
-        dialog.XamlRoot = Content.XamlRoot;
-        _dialog = dialog;
-        try { return await dialog.ShowAsync(); }
-        finally { _dialog = null; }
-    }
-
-    // An app (.exe or .lnk) the user picks; null when cancelled. Windows shows no picker to an
-    // unpackaged app run as administrator.
-    private async Task<StorageFile?> PickProgramAsync()
-    {
-        var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.ComputerFolder };
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
-        picker.FileTypeFilter.Add(".exe");
-        picker.FileTypeFilter.Add(".lnk");
-        try { return await picker.PickSingleFileAsync(); }
-        catch (COMException)
-        {
-            ShowMessage(InfoBarSeverity.Warning, Loc.T("The file picker is unavailable"),
-                Loc.T("Windows does not show it to apps run as administrator. Open the settings without administrator rights."));
-            return null;
-        }
-    }
-
-    // Follow the process exit event rather than polling the pipe while the settings window is idle.
-    private void WatchCore()
-    {
-        if (_updatesClosed) return;
-        if (!_client.Connected && _coreProcess != null && !_coreProcess.HasExited) return;
-        _coreProcess?.Dispose();
-        _coreProcess = null;
-        if (!_client.Connected || _updatesClosed) return;
-        try
-        {
-            var process = Process.GetProcessById(_client.ProcessId);
-            _coreProcess = process;
-            process.Exited += (_, _) => DispatcherQueue.TryEnqueue(() =>
-            {
-                if (_coreProcess != process) return;
-                _client.Disconnect(coreStopped: true);
-                _coreProcess.Dispose();
-                _coreProcess = null;
-                ShowStatus(false);
-            });
-            process.EnableRaisingEvents = true;
-        }
-        catch (ArgumentException) { _client.Disconnect(coreStopped: true); }
-    }
-
-    private async void OnCoreToggled(object sender, RoutedEventArgs e)
-    {
-        if (_updatingCoreSwitch || _coreChanging) return;
-        bool start = CoreSwitch.IsOn;
-        _coreChanging = true;
-        CoreSwitch.IsEnabled = false;
-        StatusMessage.Text = start ? Loc.T("Starting…") : Loc.T("Closing…");
-        Status.IsOpen = false;
-        try
-        {
-            string exe = CoreClient.CoreExe() ?? throw new FileNotFoundException(Loc.T("Atrium.exe was not found"));
-            if (start)
-            {
-                using var launched = Process.Start(CoreClient.CoreStartInfo(exe));
-                if (!await _client.ConnectAsync(8000)) throw new TimeoutException(Loc.T("Could not connect to Atrium Plus. Try again later."));
-                await SyncConnectedStateAsync();
-            }
-            else
-            {
-                _client.Disconnect();
-                WatchCore();
-                using var quit = Process.Start(new ProcessStartInfo(exe, "--exit") { UseShellExecute = false, CreateNoWindow = true })
-                    ?? throw new InvalidOperationException(Loc.T("Could not send the quit request."));
-                using var waitTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                try { await quit.WaitForExitAsync(waitTimeout.Token); }
-                catch (OperationCanceledException) { throw new TimeoutException(Loc.T("Atrium Plus has not quit yet. Try again later.")); }
-                if (quit.ExitCode != 0) throw new InvalidOperationException(Loc.T("Atrium Plus has not quit yet. Try again later."));
-                _client.Disconnect(coreStopped: true);
-            }
-        }
-        catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException or TimeoutException or IOException)
-        {
-            ShowMessage(InfoBarSeverity.Error, start ? Loc.T("Could not start") : Loc.T("Could not close"), error.Message);
-        }
-        finally { FinishCoreChange(watch: true); }
-    }
-
-    // ---- Changes made elsewhere ----
-
-    // The core writes settings.json for changes made at the bar (its menu, the control centre):
-    // what changed there comes into the controls, the edits made here meanwhile stay.
-    private FileSystemWatcher? _settingsWatcher;
-    private int _settingsReload;
-
-    private void WatchSettingsFile()
-    {
-        string? dir = Path.GetDirectoryName(CoreClient.SettingsPath);
-        if (_settingsWatcher != null || dir == null || !Directory.Exists(dir)) return;
-        _settingsWatcher = new FileSystemWatcher(dir, "settings.json")
-        {
-            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
-            EnableRaisingEvents = true,
-        };
-        void OnChanged(object _1, FileSystemEventArgs _2) => DispatcherQueue.TryEnqueue(ReloadExternal);
-        _settingsWatcher.Changed += OnChanged;
-        _settingsWatcher.Created += OnChanged;
-        _settingsWatcher.Renamed += (_, _) => DispatcherQueue.TryEnqueue(ReloadExternal);
-    }
-
-    private async void ReloadExternal()
-    {
-        int id = ++_settingsReload;
-        await Task.Delay(120); // one reload for a burst of writes
-        if (id != _settingsReload || _updatesClosed || _session.Closed || !_client.Connected) return;
-        var state = await _client.GetAsync();
-        if (id != _settingsReload || _updatesClosed || _session.Closed || !state.FromCore) return;
-        if (!_session.ApplyExternalChange(state.Saved, state.Revision)) return;
-        LoadIntoControls();
-        UpdateButtons();
-        if (_page == 4) ShowWidgetMap();
-        if (_page == 5) ShowStagePreview(true);
-        if (_session.HasUnsavedChanges && !_session.HasPinOverflow) SchedulePreview(); // the edits made here, over the new state
+        TintSwatch.Fill = isPreset ? Tokens.Brush("FillBrush") : new SolidColorBrush(TintColor(tint));
+        TintPlusIcon.Visibility = isPreset ? Visibility.Visible : Visibility.Collapsed;
+        TintCustomRing.Opacity = isPreset ? 0 : 1;
+        TintHex.Text = "#" + tint.ToString("X6", System.Globalization.CultureInfo.InvariantCulture);
     }
 
     // ---- Controls <-> settings ----
@@ -626,8 +395,8 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         _loading = true;
         foreach (var (d, card) in _rows)
-            card.SetValue(d.Get(CurrentSettings));
-        (CurrentSettings.Preset switch { "liquid" => PresetLiquid, "frosted" => PresetFrosted, _ => PresetCustom }).IsChecked = true;
+            if (!d.Material) card.SetValue(d.Get(CurrentSettings));
+        LoadMaterialControls(); // the material: the global one's or the chosen surface's
         (Photo.Selected switch
         { "wallpaper" => BgWallpaper, "paper" => BgPaper, "geometry" => BgGeometry, "layers" => BgLayers, _ => BgSpecimen }).IsChecked = true;
         ClockSwitch.IsOn = CurrentSettings.ShowClock;
@@ -635,25 +404,41 @@ public sealed partial class MainWindow : Window, IDisposable
         UpdateClockOptions();
         TraySwitch.IsOn = CurrentSettings.ShowTray;
         TrayHostSwitch.IsOn = CurrentSettings.TrayHost;
-        StartTraySwitch.IsOn = CurrentSettings.StartTray;
-        StartStatusSwitch.IsOn = CurrentSettings.StartStatus;
-        StartCenteredSwitch.IsOn = CurrentSettings.StartCentered;
-        StartWithBarSwitch.IsOn = CurrentSettings.StartWithBar;
-        (CurrentSettings.StartSize switch { "small" => StartSmall, "large" => StartLarge, "xlarge" => StartXLarge, _ => StartMedium }).IsChecked = true;
-        (CurrentSettings.StartIcon switch
-        { "small" => StartIconSmall, "large" => StartIconLarge, "xlarge" => StartIconXLarge, _ => StartIconMedium }).IsChecked = true;
+        SideStart.Load(CurrentSettings);
         StatusSwitch.IsOn = CurrentSettings.ShowStatus;
         NotificationsSwitch.IsOn = CurrentSettings.ShowNotifications;
         DesktopSwitch.IsOn = CurrentSettings.ShowDesktop;
         AttentionLightSwitch.IsOn = CurrentSettings.AttentionLight;
         AttentionBounceSwitch.IsOn = CurrentSettings.AttentionBounce;
+        MoonriseSwitch.IsOn = CurrentSettings.Moonrise;
+        MoonriseGameHideSwitch.IsOn = CurrentSettings.MoonriseGameHide;
+        MoonClickThroughSwitch.IsOn = CurrentSettings.MoonClickThrough;
+        MoonNoAutoFallSwitch.IsOn = CurrentSettings.MoonNoAutoFall;
+        (CurrentSettings.MoonQuality switch
+        {
+            "best" => MoonQualityBest,
+            "none" => MoonQualityNone,
+            _ => MoonQualityBalanced,
+        }).IsChecked = true;
+        (CurrentSettings.MoonEdge == "bottom" ? MoonEdgeBottom : MoonEdgeDock).IsChecked = true;
         BarBadgesSwitch.IsOn = CurrentSettings.BarBadges;
         AutoWidthSwitch.IsOn = CurrentSettings.AutoWidth;
+        UpdateWidthSliderRange();
         HoverRiseSwitch.IsOn = CurrentSettings.HoverRise;
         RiseNearSwitch.IsOn = CurrentSettings.RiseNear;
         MagnifyNearSwitch.IsOn = CurrentSettings.MagnifyNear;
         UpdateRiseNearDependent();
         RunningSwitch.IsOn = CurrentSettings.ShowRunning;
+        ClickWindowPickerSwitch.IsOn = CurrentSettings.ClickWindowPicker;
+        TouchGesturesSwitch.IsOn = CurrentSettings.TouchGestures;
+        TaskbarAppVolumeSwitch.IsOn = CurrentSettings.TaskbarAppVolume;
+        TaskbarAppVolumeOptions.Visibility = CurrentSettings.TaskbarAppVolume ? Visibility.Visible : Visibility.Collapsed;
+        GenieSwitch.IsOn = CurrentSettings.GenieMinimize;
+        LoadMenuBarPage();
+        GenieSpeedRow.Visibility = CurrentSettings.GenieMinimize ? Visibility.Visible : Visibility.Collapsed;
+        (CurrentSettings.GenieSpeed switch
+        { "fastest" => GenieSpeedFastest, "fast" => GenieSpeedFast, "slow" => GenieSpeedSlow, _ => GenieSpeedNormal }).IsChecked = true;
+        NotifyShowIconSwitch.IsOn = CurrentSettings.NotifyShowIcon;
         HideBodySwitch.IsOn = CurrentSettings.NotifyHideBody;
         NotifyFullscreenSwitch.IsOn = CurrentSettings.NotifyFullscreen;
         ImeStatusSwitch.IsOn = CurrentSettings.ImeStatus;
@@ -666,80 +451,65 @@ public sealed partial class MainWindow : Window, IDisposable
         (_notifyCorner switch
         { "topLeft" => NotifyTopLeft, "bottomLeft" => NotifyBottomLeft, "bottomRight" => NotifyBottomRight, _ => NotifyTopRight }).IsChecked = true;
         RefreshSources();
-        BuildModuleGallery(); // also when the page already shows (opened on it, before the settings came)
+        if (ModuleGallery.Children.Count > 0) RefreshModuleGallery(); // also when the page already shows (opened on it, before the settings came)
         LoadExtras();
         BarSwitch.IsOn = CurrentSettings.Bar;
         UpdateBarModule();
-        WidgetsSwitch.IsOn = CurrentSettings.Widgets;
-        (CurrentSettings.WidgetsOnRight ? WidgetsRight : WidgetsLeft).IsChecked = true;
-        HideTaskbarSwitch.IsOn = CurrentSettings.HideTaskbar;
-        GenieSwitch.IsOn = CurrentSettings.GenieMinimize;
+        SideWidgets.Load(CurrentSettings);
+        SideStage.Load(CurrentSettings);
         FinderSwitch.IsOn = CurrentSettings.Finder;
         RefreshFinder();
-        PeekSwitch.IsOn = CurrentSettings.WindowPeek;
-        StageSwitch.IsOn = CurrentSettings.StageManager;
-        (CurrentSettings.StageOnRight ? StageRight : StageLeft).IsChecked = true;
-        (CurrentSettings.StageAutoHide ? StageAutoHide : StageAlways).IsChecked = true;
-        StageMinimizeSwitch.IsOn = CurrentSettings.StageMinimize;
-        StageDragMergeSwitch.IsOn = CurrentSettings.StageDragMerge;
-        StageCloseButtonSwitch.IsOn = CurrentSettings.StageCloseButton;
-        StageAvoidSwitch.IsOn = CurrentSettings.StageAvoid;
         RebuildExcluded();
-        (CurrentSettings.WidgetBackdrop == "wallpaper" ? BackdropWallpaper : BackdropDesktop).IsChecked = true;
-        (CurrentSettings.WidgetMaterial switch { "dusk" => MaterialDusk, "color" => MaterialColor, _ => MaterialGlass }).IsChecked = true;
-        HideBannersSwitch.IsOn = CurrentSettings.HideBanners;
-        WinKeySwitch.IsOn = CurrentSettings.WinKeyStart;
-        WinNumbersSwitch.IsOn = CurrentSettings.WinNumbers;
-        RemoteVisibleSwitch.IsOn = CurrentSettings.RemoteVisible;
+        MainSystem.Load(CurrentSettings);
+        MainAbout.Load(CurrentSettings);
         (CurrentSettings.StatusStyle == "icons" ? StatusIcons : StatusRing).IsChecked = true;
+        (CurrentSettings.ControlButtonSize <= 56 ? ButtonSmall : CurrentSettings.ControlButtonSize >= 72 ? ButtonLarge : ButtonMedium).IsChecked = true;
         (CurrentSettings.AutoHide switch { "never" => HideNever, "always" => HideAlways, _ => HideFullscreen }).IsChecked = true;
+        BarDodgeSwitch.IsOn = CurrentSettings.BarDodge;
+        BarDodgeSwitch.Visibility = CurrentSettings.AutoHide != "always" ? Visibility.Visible : Visibility.Collapsed;
         BarReserveSwitch.IsOn = CurrentSettings.BarReserve;
         BarFullscreenHideSwitch.IsOn = CurrentSettings.BarFullscreenHide;
+        DesktopIconsAvoidSwitch.IsOn = CurrentSettings.DesktopIconsAvoid;
         VisibleOptions.Visibility = CurrentSettings.AutoHide == "never" ? Visibility.Visible : Visibility.Collapsed;
         (CurrentSettings.BarEdge switch { "top" => EdgeTop, "left" => EdgeLeft, "right" => EdgeRight, _ => EdgeBottom }).IsChecked = true;
-        StartupSwitch.IsOn = CurrentSettings.StartOnLogin;
-        string currentLanguage = CurrentSettings.Language == "zh" ? "zh-Hans" : CurrentSettings.Language;
-        LanguagePicker.SelectedIndex = 0;
-        for (int i = 0; i < LanguagePicker.Items.Count; i++)
-        {
-            if (LanguagePicker.Items[i] is ComboBoxItem item && (item.Tag as string) == currentLanguage)
-                LanguagePicker.SelectedIndex = i;
-        }
-
         LoadDisplayControls();
         (CurrentSettings.TextColor switch { "light" => TextLight, "dark" => TextDark, _ => TextAuto }).IsChecked = true;
         UpdateGallery();
         RebuildPins();
-        WindowsContextMenuSwitch.IsOn = CurrentSettings.WindowsContextMenu;
-        TintPicker.Color = TintColor(CurrentSettings.Tint);
-        ShowTint();
+        MainDock.ContextMenuSwitch.IsOn = CurrentSettings.WindowsContextMenu;
         _loading = false;
-        UpdateHero();
-        UpdateCustomSwatch();
-        if (_page == 3) ShowNotifyPreview(false);
-        if (_page == 4) ShowWidgetMap();
-        if (_page == 5) ShowStagePreview(false);
-        if (_mains.Length > _page && _mains[_page] == MainFinder) ShowFinderPreview();
-        if (IsModulePage(_page)) ShowModulePreview(_page);
+        RefreshLoadedPreviews(true);
     }
 
     private static Color TintColor(uint rgb) => Color.FromArgb(255, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb);
 
+    private void Set(Action<BarSettings> apply)
+    {
+        if (_loading) return;
+        apply(CurrentSettings);
+        Changed();
+    }
+
     private void OnSliderChanged(SliderDef d, double v)
     {
         if (_loading) return;
-        d.Set(CurrentSettings, v);
-        _loading = true;
-        foreach (var (def, tile) in _rows)
-            if (ReferenceEquals(def, d)) tile.SetValue(v);
-        _loading = false;
+        if (d.Material) EditMaterial(s => d.Set(s, v));
+        else d.Set(CurrentSettings, v);
+        if (d.Group == "width" && CurrentSettings.AutoWidth)
+        {
+            CurrentSettings.AutoWidth = false;
+            bool was = _loading;
+            _loading = true;
+            AutoWidthSwitch.IsOn = false;
+            _loading = was;
+        }
         if (d.Material) MarkCustom();
         Changed();
     }
 
     private void MarkCustom()
     {
-        CurrentSettings.Preset = "custom";
+        EditMaterial(s => s.Preset = "custom");
         bool was = _loading;
         _loading = true;
         PresetCustom.IsChecked = true;
@@ -749,9 +519,12 @@ public sealed partial class MainWindow : Window, IDisposable
     private void OnPresetChecked(object sender, RoutedEventArgs e)
     {
         if (_loading || sender is not RadioButton { Tag: string tag }) return;
-        if (tag == "liquid") CurrentSettings.ApplyMaterial(BarSettings.Liquid());
-        else if (tag == "frosted") CurrentSettings.ApplyMaterial(BarSettings.Frosted());
-        else CurrentSettings.Preset = "custom";
+        EditMaterial(s =>
+        {
+            if (tag == "liquid") s.ApplyMaterial(BarSettings.Liquid());
+            else if (tag == "frosted") s.ApplyMaterial(BarSettings.Frosted());
+            else s.Preset = "custom";
+        });
         LoadIntoControls();
         Changed();
     }
@@ -759,7 +532,8 @@ public sealed partial class MainWindow : Window, IDisposable
     private void OnTintChanged(ColorPicker sender, ColorChangedEventArgs args)
     {
         if (_loading) return;
-        CurrentSettings.Tint = ((uint)args.NewColor.R << 16) | ((uint)args.NewColor.G << 8) | args.NewColor.B;
+        uint tint = ((uint)args.NewColor.R << 16) | ((uint)args.NewColor.G << 8) | args.NewColor.B;
+        EditMaterial(s => s.Tint = tint);
         MarkCustom();
         ShowTint();
         Changed();
@@ -777,47 +551,40 @@ public sealed partial class MainWindow : Window, IDisposable
     private void UpdateClockOptions()
     {
         ClockSecondsSwitch.IsEnabled = CurrentSettings.ShowClock;
-        ClockSecondsSwitch.Opacity = CurrentSettings.ShowClock ? 1 : 0.45;
+        ClockSecondsSwitch.Opacity = CurrentSettings.ShowClock ? 1 : Design.ControlDisabledContent;
     }
 
-    private void OnClockSecondsToggled(object sender, RoutedEventArgs e)
+    private void OnBarContentToggled(object sender, RoutedEventArgs e) => Set(s =>
+    {
+        s.ShowTray = TraySwitch.IsOn;
+        s.TrayHost = TrayHostSwitch.IsOn;
+        MainSystem.RefreshRemoteNote(s.TrayHost);
+        s.ShowStatus = StatusSwitch.IsOn;
+        s.ShowNotifications = NotificationsSwitch.IsOn;
+        s.ShowDesktop = DesktopSwitch.IsOn;
+        s.AttentionLight = AttentionLightSwitch.IsOn;
+        s.AttentionBounce = AttentionBounceSwitch.IsOn;
+        s.BarBadges = BarBadgesSwitch.IsOn;
+    });
+
+    private void OnMoonriseToggled(object sender, RoutedEventArgs e) => Set(s => s.Moonrise = MoonriseSwitch.IsOn);
+    private void OnMoonriseGameHideToggled(object sender, RoutedEventArgs e)
     {
         if (_loading) return;
-        CurrentSettings.ShowClockSeconds = ClockSecondsSwitch.IsOn;
-        Changed();
+        Set(s => s.MoonriseGameHide = MoonriseGameHideSwitch.IsOn);
     }
-
-    private void OnBarContentToggled(object sender, RoutedEventArgs e)
+    private void OnMoonNoAutoFallToggled(object sender, RoutedEventArgs e) => Set(s => s.MoonNoAutoFall = MoonNoAutoFallSwitch.IsOn);
+    private void OnMoonClickThroughToggled(object sender, RoutedEventArgs e) => Set(s => s.MoonClickThrough = MoonClickThroughSwitch.IsOn);
+    private void OnMoonQualityChecked(object sender, RoutedEventArgs e)
     {
         if (_loading) return;
-        CurrentSettings.ShowTray = TraySwitch.IsOn;
-        CurrentSettings.TrayHost = TrayHostSwitch.IsOn;
-        CurrentSettings.StartTray = StartTraySwitch.IsOn;
-        CurrentSettings.StartStatus = StartStatusSwitch.IsOn;
-        CurrentSettings.ShowStatus = StatusSwitch.IsOn;
-        CurrentSettings.ShowNotifications = NotificationsSwitch.IsOn;
-        CurrentSettings.ShowDesktop = DesktopSwitch.IsOn;
-        CurrentSettings.StartCentered = StartCenteredSwitch.IsOn;
-        CurrentSettings.StartWithBar = StartWithBarSwitch.IsOn;
-        CurrentSettings.AttentionLight = AttentionLightSwitch.IsOn;
-        CurrentSettings.AttentionBounce = AttentionBounceSwitch.IsOn;
-        CurrentSettings.BarBadges = BarBadgesSwitch.IsOn;
-        Changed();
+        string tag = (sender as FrameworkElement)?.Tag as string ?? "balanced";
+        Set(s => s.MoonQuality = tag is "best" or "none" ? tag : "balanced");
     }
-
-    private void OnWidgetAlignmentChecked(object sender, RoutedEventArgs e)
-    {
-        if (_loading || sender is not RadioButton { Tag: string tag }) return;
-        CurrentSettings.WidgetsOnRight = tag == "right";
-        ShowWidgetMap();
-        Changed();
-    }
-
-    private void OnAutoWidthToggled(object sender, RoutedEventArgs e)
+    private void OnMoonEdgeChecked(object sender, RoutedEventArgs e)
     {
         if (_loading) return;
-        CurrentSettings.AutoWidth = AutoWidthSwitch.IsOn;
-        Changed();
+        Set(s => s.MoonEdge = (sender as FrameworkElement)?.Tag as string == "bottom" ? "bottom" : "dock");
     }
 
     private void OnHoverRiseToggled(object sender, RoutedEventArgs e)
@@ -831,29 +598,8 @@ public sealed partial class MainWindow : Window, IDisposable
     // The early rise only means something while the glass rises with the wave at all.
     private void UpdateRiseNearDependent()
     {
-        RiseNearSwitch.Opacity = CurrentSettings.HoverRise ? 1 : 0.45;
+        RiseNearSwitch.Opacity = CurrentSettings.HoverRise ? 1 : Design.ControlDisabledContent;
         RiseNearSwitch.IsHitTestVisible = CurrentSettings.HoverRise;
-    }
-
-    private void OnRiseNearToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.RiseNear = RiseNearSwitch.IsOn;
-        Changed();
-    }
-
-    private void OnMagnifyNearToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.MagnifyNear = MagnifyNearSwitch.IsOn;
-        Changed();
-    }
-
-    private void OnRunningToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.ShowRunning = RunningSwitch.IsOn;
-        Changed();
     }
 
     private void OnImeStatusToggled(object sender, RoutedEventArgs e)
@@ -861,13 +607,6 @@ public sealed partial class MainWindow : Window, IDisposable
         if (_loading) return;
         CurrentSettings.ImeStatus = ImeStatusSwitch.IsOn;
         ImeBubbleSwitch.IsEnabled = ImeStatusSwitch.IsOn; // the bubble announces what the status reads
-        Changed();
-    }
-
-    private void OnImeBubbleToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.ImeBubble = ImeBubbleSwitch.IsOn;
         Changed();
     }
 
@@ -884,264 +623,86 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         foreach (var part in new FrameworkElement[] { DockContent, DockLayout, SideNotify })
         {
-            part.Opacity = CurrentSettings.Bar ? 1 : 0.45;
+            part.Opacity = CurrentSettings.Bar ? 1 : Design.ControlDisabledContent;
             part.IsHitTestVisible = CurrentSettings.Bar;
         }
-    }
-
-    private void OnWidgetsToggled(object sender, RoutedEventArgs e)
-    {
-        UpdateGallery();
-        if (_loading) return;
-        CurrentSettings.Widgets = WidgetsSwitch.IsOn;
-        Changed();
-    }
-
-    // The widgets' material: the map and the gallery show it at once, the core with the preview.
-    private void OnWidgetMaterialChecked(object sender, RoutedEventArgs e)
-    {
-        if (_loading || sender is not RadioButton { Tag: string tag } || tag == CurrentSettings.WidgetMaterial) return;
-        CurrentSettings.WidgetMaterial = tag;
-        Changed();
-        if (_page == 4) { ShowWidgetMap(); RefreshGallery(); }
-    }
-
-    private void OnWidgetBackdropChecked(object sender, RoutedEventArgs e)
-    {
-        if (_loading || sender is not RadioButton { Tag: string tag }) return;
-        CurrentSettings.WidgetBackdrop = tag;
-        Changed();
-    }
-
-    private void OnGenieToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.GenieMinimize = GenieSwitch.IsOn;
-        Changed();
-    }
-
-    private void OnPeekToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.WindowPeek = PeekSwitch.IsOn;
-        Changed();
-    }
-
-    private void OnHideTaskbarToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.HideTaskbar = HideTaskbarSwitch.IsOn;
-        Changed();
-    }
-
-    private void OnStageToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.StageManager = StageSwitch.IsOn;
-        Changed();
-        if (_page == 5) ShowStagePreview(true);
-    }
-
-    private void OnStageSideChecked(object sender, RoutedEventArgs e)
-    {
-        if (_loading || sender is not RadioButton { Tag: string tag }) return;
-        CurrentSettings.StageOnRight = tag == "right";
-        Changed();
-        if (_page == 5) ShowStagePreview(true);
-    }
-
-    private void OnStageModeChecked(object sender, RoutedEventArgs e)
-    {
-        if (_loading || sender is not RadioButton { Tag: string tag }) return;
-        CurrentSettings.StageAutoHide = tag == "hover";
-        Changed();
-        if (_page == 5) ShowStagePreview(true);
-    }
-
-    private void OnStartupToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.StartOnLogin = StartupSwitch.IsOn;
-        Changed();
-    }
-
-    // The picker follows locales/manifest.json: adding a language file and a
-    // manifest entry is enough; no code change here.
-    private void PopulateLanguagePicker()
-    {
-        bool loading = _loading;
-        _loading = true;
-        LanguagePicker.Items.Clear();
-        LanguagePicker.Items.Add(new ComboBoxItem { Content = Loc.T("Follow system"), Tag = "auto" });
-        foreach (var (tag, name) in Loc.Languages)
-            LanguagePicker.Items.Add(new ComboBoxItem { Content = name, Tag = tag });
-        _loading = loading;
-    }
-
-    private void OnLanguageChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.Language = (LanguagePicker.SelectedItem as ComboBoxItem)?.Tag as string ?? "auto";
-        Changed();
-    }
-
-    private void OnHideBannersToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.HideBanners = HideBannersSwitch.IsOn;
-        Changed();
-    }
-
-    private void OnStageAvoidToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.StageAvoid = StageAvoidSwitch.IsOn;
-        Changed();
-    }
-
-    private void OnStageCloseButtonToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.StageCloseButton = StageCloseButtonSwitch.IsOn;
-        Changed();
-    }
-
-    private void OnStageDragMergeToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.StageDragMerge = StageDragMergeSwitch.IsOn;
-        Changed();
-    }
-
-    private void OnStageMinimizeToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.StageMinimize = StageMinimizeSwitch.IsOn;
-        Changed();
-    }
-
-    private void OnWinKeyToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.WinKeyStart = WinKeySwitch.IsOn;
-        Changed();
-    }
-
-    private void OnStartSizeChecked(object sender, RoutedEventArgs e)
-    {
-        if (_loading || sender is not RadioButton { Tag: string tag }) return;
-        CurrentSettings.StartSize = tag;
-        Changed();
-    }
-
-    private void OnStartIconSizeChecked(object sender, RoutedEventArgs e)
-    {
-        if (_loading || sender is not RadioButton { Tag: string tag }) return;
-        CurrentSettings.StartIcon = tag;
-        Changed();
-    }
-
-    private void OnWinNumbersToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.WinNumbers = WinNumbersSwitch.IsOn;
-        Changed();
-    }
-
-    private void OnRemoteVisibleToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        CurrentSettings.RemoteVisible = RemoteVisibleSwitch.IsOn;
-        Changed();
-    }
-
-    private void OnStatusStyleChecked(object sender, RoutedEventArgs e)
-    {
-        if (_loading || sender is not RadioButton { Tag: string tag }) return;
-        CurrentSettings.StatusStyle = tag;
-        Changed();
     }
 
     private void OnAutoHideChecked(object sender, RoutedEventArgs e)
     {
         if (_loading || sender is not RadioButton { Tag: string tag }) return;
         CurrentSettings.AutoHide = tag;
+        BarDodgeSwitch.Visibility = tag != "always" ? Visibility.Visible : Visibility.Collapsed;
         VisibleOptions.Visibility = tag == "never" ? Visibility.Visible : Visibility.Collapsed;
         Changed();
     }
 
-    private void OnBarReserveToggled(object sender, RoutedEventArgs e)
+    private void UpdateWidthSliderRange()
     {
-        if (_loading) return;
-        CurrentSettings.BarReserve = BarReserveSwitch.IsOn;
-        Changed();
+        if (_widthTile is null) return;
+        double maxWidth = DesktopDisplay.ComputeDisplayWidthLimit(
+            _displays, CurrentSettings.DockDisplayMode, CurrentSettings.DockDisplay, CurrentSettings.BarEdge);
+        bool was = _loading;
+        _loading = true;
+        _widthTile.SetRange(300, maxWidth);
+        _widthTile.SetValue(CurrentSettings.Width);
+        _loading = was;
     }
 
-    private void OnBarFullscreenHideToggled(object sender, RoutedEventArgs e)
+    private void OnClockSecondsToggled(object s, RoutedEventArgs e) => Set(x => x.ShowClockSeconds = ClockSecondsSwitch.IsOn);
+    private void OnAutoWidthToggled(object s, RoutedEventArgs e) => Set(x => x.AutoWidth = AutoWidthSwitch.IsOn);
+    private void OnRiseNearToggled(object s, RoutedEventArgs e) => Set(x => x.RiseNear = RiseNearSwitch.IsOn);
+    private void OnMagnifyNearToggled(object s, RoutedEventArgs e) => Set(x => x.MagnifyNear = MagnifyNearSwitch.IsOn);
+    private void OnRunningToggled(object s, RoutedEventArgs e) => Set(x => x.ShowRunning = RunningSwitch.IsOn);
+    private void OnTaskbarAppVolumeToggled(object s, RoutedEventArgs e) => Set(x =>
     {
-        if (_loading) return;
-        CurrentSettings.BarFullscreenHide = BarFullscreenHideSwitch.IsOn;
+        x.TaskbarAppVolume = TaskbarAppVolumeSwitch.IsOn;
+        TaskbarAppVolumeOptions.Visibility = x.TaskbarAppVolume ? Visibility.Visible : Visibility.Collapsed;
+    });
+    private void OnClickWindowPickerToggled(object s, RoutedEventArgs e) => Set(x => x.ClickWindowPicker = ClickWindowPickerSwitch.IsOn);
+    private void OnTouchGesturesToggled(object s, RoutedEventArgs e) => Set(x => x.TouchGestures = TouchGesturesSwitch.IsOn);
+    private void OnGenieToggled(object s, RoutedEventArgs e) => Set(x =>
+    {
+        x.GenieMinimize = GenieSwitch.IsOn;
+        GenieSpeedRow.Visibility = GenieSwitch.IsOn ? Visibility.Visible : Visibility.Collapsed;
+    });
+    private void OnGenieSpeedChecked(object s, RoutedEventArgs e) { if (s is RadioButton { Tag: string t }) Set(x => x.GenieSpeed = t); }
+    private void OnImeBubbleToggled(object s, RoutedEventArgs e) => Set(x => x.ImeBubble = ImeBubbleSwitch.IsOn);
+    private void OnBarDodgeToggled(object s, RoutedEventArgs e) => Set(x => x.BarDodge = BarDodgeSwitch.IsOn);
+    private void OnBarReserveToggled(object s, RoutedEventArgs e) => Set(x => x.BarReserve = BarReserveSwitch.IsOn);
+    private void OnBarFullscreenHideToggled(object s, RoutedEventArgs e) => Set(x => x.BarFullscreenHide = BarFullscreenHideSwitch.IsOn);
+    private void OnDesktopIconsAvoidToggled(object s, RoutedEventArgs e) => Set(x => x.DesktopIconsAvoid = DesktopIconsAvoidSwitch.IsOn);
+    private void OnStatusStyleChecked(object s, RoutedEventArgs e) { if (s is RadioButton { Tag: string t }) Set(x => x.StatusStyle = t); }
+    private void OnButtonSizeChecked(object s, RoutedEventArgs e)
+    {
+        if (s is RadioButton { Tag: string t } && int.TryParse(t, out int size)) Set(x => x.ControlButtonSize = size);
+    }
+    private void OnBarEdgeChecked(object s, RoutedEventArgs e)
+    {
+        if (_loading || s is not RadioButton { Tag: string t }) return;
+        CurrentSettings.BarEdge = t;
+        UpdateWidthSliderRange();
         Changed();
     }
-
-    private void OnBarEdgeChecked(object sender, RoutedEventArgs e)
-    {
-        if (_loading || sender is not RadioButton { Tag: string tag }) return;
-        CurrentSettings.BarEdge = tag;
-        Changed();
-    }
-
-    private void OnTextColorChecked(object sender, RoutedEventArgs e)
-    {
-        if (_loading || sender is not RadioButton { Tag: string tag }) return;
-        CurrentSettings.TextColor = tag;
-        Changed();
-    }
-
-    private void OnNotifyPlacementChecked(object sender, RoutedEventArgs e)
-    {
-        bool corner = (string)((RadioButton)sender).Tag == "corner";
-        NotifyCornerRow.Visibility = corner ? Visibility.Visible : Visibility.Collapsed;
-        if (_loading) return;
-        // A corner: the one chosen last (top right at first, as before there were four).
-        CurrentSettings.NotifyPlacement = corner ? _notifyCorner : "dock";
-        _notifyEntrancePending = true;
-        Changed();
-    }
-
-    private void OnNotifyCornerChecked(object sender, RoutedEventArgs e)
-    {
-        _notifyCorner = (string)((RadioButton)sender).Tag;
-        if (_loading || CurrentSettings.NotifyPlacement == _notifyCorner) return;
-        CurrentSettings.NotifyPlacement = _notifyCorner;
-        _notifyEntrancePending = true;
-        Changed();
-    }
-
-    private string _notifyCorner = "topRight";
+    private void OnTextColorChecked(object s, RoutedEventArgs e) { if (s is RadioButton { Tag: string t }) Set(x => x.TextColor = t); }
 
     private void Changed()
     {
         _session.MarkEdited();
         UpdateButtons();
-        UpdateHero();
-        UpdateCustomSwatch();
-        if (_page == 3) ShowNotifyPreview(false);
-        if (_page == 5) StageRenderGlass(StageCanvas.Width, StageCanvas.Height); // the material changed
-        if (_mains.Length > _page && _mains[_page] == MainFinder) ShowFinderPreview();
-        if (IsModulePage(_page)) ShowModulePreview(_page);
+        RefreshLoadedPreviews(false);
         SchedulePreview();
     }
 
     // Title-bar actions appear while there is something to save, and briefly after a save.
     private void UpdateButtons()
     {
-        bool dirty = _session.HasUnsavedChanges;
+        bool dirty = _session.Initialized && _session.HasUnsavedChanges;
         bool canEdit = dirty && _saveTask == null;
         RevertButton.IsEnabled = canEdit; SaveButton.IsEnabled = canEdit && !_session.HasPinOverflow;
         _flashId++;
         DirtyText.Text = Loc.T("Unsaved");
-        DirtyDot.Fill = new SolidColorBrush(Color.FromArgb(255, 0xFF, 0x9F, 0x0A));
+        DirtyDot.Fill = Tokens.Brush("OrangeBrush");
         RevertButton.Visibility = SaveButton.Visibility = Visibility.Visible;
         ShowSaveBar(dirty);
     }
@@ -1157,35 +718,36 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         int id = ++_flashId;
         DirtyText.Text = Loc.T("Saved");
-        DirtyDot.Fill = new SolidColorBrush(Color.FromArgb(255, 0x30, 0xD1, 0x58));
+        DirtyDot.Fill = Tokens.Brush("GreenBrush");
         RevertButton.Visibility = SaveButton.Visibility = Visibility.Collapsed;
         ShowSaveBar(true);
         await Task.Delay(1600);
-        if (id == _flashId) ShowSaveBar(false);
+        if (!_session.Closed && id == _flashId) ShowSaveBar(false);
     }
 
     // At most one preview in flight; the newest state is sent when it returns,
     // so dragging a slider never queues up stale frames.
     private async void SchedulePreview()
     {
-        if (!_client.Connected || _updatesClosed || _session.HasPinOverflow) return;
+        if (!_session.Initialized || !_client.Connected || _session.Closed || _session.HasPinOverflow) return;
         if (_previewBusy) { _previewPending = true; return; }
         _previewBusy = true;
         do
         {
             _previewPending = false;
-            if (_session.HasPinOverflow) break;
+            if (!_session.Initialized || _session.HasPinOverflow) break;
             await _client.PreviewAsync(CurrentSettings.Clone());
             await Task.Delay(16);
-        } while (_previewPending && !_updatesClosed && !_session.HasPinOverflow);
+        } while (_previewPending && _session.Initialized && !_session.Closed && !_session.HasPinOverflow);
         _previewBusy = false;
-        if (!_updatesClosed && !_client.Connected) ShowStatus(false);
+        if (!_session.Closed && !_client.Connected) ShowStatus(false);
     }
 
-    private async void OnSave(object sender, RoutedEventArgs e) { if (_saveTask == null) await SaveAsync(); }
+    private async void OnSave(object sender, RoutedEventArgs e) { if (_session.Initialized && _saveTask == null) await SaveAsync(); }
 
     private async Task<bool> SaveAsync()
     {
+        if (!_session.Initialized) return false;
         if (_saveTask != null)
         {
             if (!await _saveTask) return false;
@@ -1198,10 +760,10 @@ public sealed partial class MainWindow : Window, IDisposable
         finally
         {
             if (ReferenceEquals(_saveTask, task)) _saveTask = null;
-            if (!_updatesClosed && !_session.Closed)
+            if (!_session.Closed)
             {
-                RevertButton.IsEnabled = _session.HasUnsavedChanges;
-                SaveButton.IsEnabled = _session.HasUnsavedChanges && !_session.HasPinOverflow;
+                RevertButton.IsEnabled = _session.Initialized && _session.HasUnsavedChanges;
+                SaveButton.IsEnabled = _session.Initialized && _session.HasUnsavedChanges && !_session.HasPinOverflow;
             }
         }
     }
@@ -1212,9 +774,10 @@ public sealed partial class MainWindow : Window, IDisposable
         // What is saved is this snapshot: edits made while it is on its way stay unsaved.
         var sent = _session.Draft.Clone();
         if (!sent.Finder && _session.Saved.Finder && !await RunFinderAssociationAsync(false)) return false;
+        if (_session.Closed) return false;
         bool languageChanged = sent.Language != _session.Saved.Language;
         var result = await _client.CommitAsync(sent.Clone(), _session.InstanceId, _session.Revision);
-        if (_updatesClosed || _session.Closed) return false;
+        if (_session.Closed) return false;
         if (result.IsConflict && result.ServerSaved != null)
         {
             _session.ApplyConflict(result.ServerSaved, result.Revision, result.InstanceId);
@@ -1230,7 +793,7 @@ public sealed partial class MainWindow : Window, IDisposable
                 return false;
             }
         }
-        else if (!result.Succeeded) { ShowMessage(InfoBarSeverity.Error, Loc.T("Could not save"), result.Error ?? "error"); return false; }
+        else if (!result.Succeeded) { ShowMessage(InfoBarSeverity.Error, Loc.T("Could not save"), result.Error ?? Loc.T("Could not save")); return false; }
         else { _session.ApplyCommitSuccess(sent, result.InstanceId, result.Revision); }
         RefreshFinder();
         // The settings window's XAML is Chinese source text: re-create it in
@@ -1252,10 +815,9 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private async void OnRevert(object sender, RoutedEventArgs e)
     {
-        _session.Revert();
-        Status.IsOpen = false;
-        LoadIntoControls();
-        UpdateButtons();
+        if (!_session.Initialized) return;
+        _session.Revert(); Status.IsOpen = false;
+        LoadIntoControls(); UpdateButtons();
         await _client.CancelAsync();
     }
 
@@ -1264,9 +826,22 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         if (sender is not FrameworkElement { Tag: string group }) return;
         var d = BarSettings.Liquid();
+        if (group is "clarity" or "edge" or "light")
+        {
+            // The page's material: the global one or the chosen surface's.
+            EditMaterial(s =>
+            {
+                foreach (var (def, _) in _rows)
+                    if (def.Group == group) def.Set(s, def.Get(d));
+                if (group == "clarity") s.Tint = d.Tint;
+                s.Preset = s.SameMaterial(BarSettings.Liquid()) ? "liquid" : s.SameMaterial(BarSettings.Frosted()) ? "frosted" : "custom";
+            });
+            LoadIntoControls();
+            Changed();
+            return;
+        }
         foreach (var (def, _) in _rows)
             if (def.Group == group) def.Set(CurrentSettings, def.Get(d));
-        if (group == "clarity") CurrentSettings.Tint = d.Tint;
         if (group == "width") CurrentSettings.AutoWidth = d.AutoWidth;
         if (group == "size")
         {
@@ -1278,14 +853,16 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             CurrentSettings.NotifyTimeout = d.NotifyTimeout;
             CurrentSettings.NotifyAlways = d.NotifyAlways;
+            CurrentSettings.NotifyShowIcon = d.NotifyShowIcon;
             CurrentSettings.NotifyHideBody = d.NotifyHideBody;
             CurrentSettings.NotifyFullscreen = d.NotifyFullscreen;
             CurrentSettings.NotifyPlacement = d.NotifyPlacement;
-        }
-        if (group is "clarity" or "edge" or "light")
-        {
-            CurrentSettings.Preset = CurrentSettings.SameMaterial(BarSettings.Liquid()) ? "liquid"
-                : CurrentSettings.SameMaterial(BarSettings.Frosted()) ? "frosted" : "custom";
+            CurrentSettings.Moonrise = d.Moonrise;
+            CurrentSettings.MoonriseGameHide = d.MoonriseGameHide;
+            CurrentSettings.MoonClickThrough = d.MoonClickThrough;
+            CurrentSettings.MoonNoAutoFall = d.MoonNoAutoFall;
+            CurrentSettings.MoonQuality = d.MoonQuality;
+            CurrentSettings.MoonEdge = d.MoonEdge;
         }
         LoadIntoControls();
         Changed();
@@ -1294,61 +871,108 @@ public sealed partial class MainWindow : Window, IDisposable
     // The material back to the Liquid preset (layout, apps and sources stay as they are).
     private void OnDefaults(object sender, RoutedEventArgs e)
     {
-        CurrentSettings.ApplyMaterial(BarSettings.Liquid());
+        EditMaterial(s => s.ApplyMaterial(BarSettings.Liquid()));
         LoadIntoControls();
         Changed();
     }
 
-    private async void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    // ---- Theme ----
+
+    // Windows' colours: switched between light and dark while the window is open, the window follows.
+    private readonly UISettings _colors = new();
+    private TypedEventHandler<UISettings, object>? _colorsChanged;
+
+    private void InitTheme()
     {
-        args.Cancel = true;
-        await CloseRequestedAsync();
+        _colorsChanged = (_, _) => DispatcherQueue.TryEnqueue(FollowSystemTheme);
+        _colors.ColorValuesChanged += _colorsChanged;
+        FollowSystemTheme();
     }
 
-    // Window.Close does not raise AppWindow.Closing. Both the title-bar close
-    // and update button explicitly use the same save/exit path before calling it.
-    private async Task CloseRequestedAsync()
+    private void UnsubscribeTheme()
     {
-        if (_closePending) return;
-        if (_coreChanging) { _closeAfterCore = true; return; }
-        if (_dialog != null) // a close while a dialog is up dismisses the dialog
+        if (_colorsChanged == null) return;
+        _colors.ColorValuesChanged -= _colorsChanged;
+        _colorsChanged = null;
+    }
+
+    private void FollowSystemTheme()
+    {
+        if (_session.Closed || App.ThemeOverride != null) return;
+        var background = _colors.GetColorValue(UIColorType.Background);
+        bool dark = background.R + background.G + background.B < 3 * 128;
+        RootGrid.RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light;
+        Tokens.SetDark(dark);
+        if (ModuleGallery.Children.Count > 0) RefreshModuleGallery();
+        var bar = AppWindow.TitleBar;
+        bar.ButtonForegroundColor = dark ? Colors.White : Colors.Black;
+        bar.ButtonHoverForegroundColor = bar.ButtonPressedForegroundColor = bar.ButtonForegroundColor;
+        bar.ButtonInactiveForegroundColor = dark ? Color.FromArgb(0x80, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x80, 0, 0, 0);
+        bar.ButtonHoverBackgroundColor = dark ? Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x0F, 0, 0, 0);
+    }
+
+    // ---- Sidebar ----
+
+    // The sidebar's list scrolls under its footer (the core's state, and an update when there is one). The
+    // list is drawn through a mask that fades it out above the footer, over the window's Mica: its own
+    // visual stays (input, focus, accessibility) but is not seen; a copy of it (a visual surface) is shown
+    // through the mask. The fade follows the footer's top, gliding when the update button comes or goes.
+    private const float SidebarFadeDip = 36;   // the fade's height above the footer
+    private const float SidebarClearDip = 10;  // the list is gone this far above the footer's top
+    private CompositionVisualSurface? _navSurface;
+    private SpriteVisual? _navSprite;
+    private CompositionLinearGradientBrush? _navMask;
+    private float _navFadeTop = -1;
+
+    private void InitSidebarFade()
+    {
+        var source = ElementCompositionPreview.GetElementVisual(Nav);
+        var c = source.Compositor;
+        _navSurface = c.CreateVisualSurface();
+        _navSurface.SourceVisual = source;
+        _navMask = c.CreateLinearGradientBrush();
+        _navMask.MappingMode = CompositionMappingMode.Absolute;
+        _navMask.ColorStops.Add(c.CreateColorGradientStop(0, Colors.Black));
+        _navMask.ColorStops.Add(c.CreateColorGradientStop(1, Colors.Transparent));
+        var brush = c.CreateMaskBrush();
+        brush.Source = c.CreateSurfaceBrush(_navSurface);
+        brush.Mask = _navMask;
+        _navSprite = c.CreateSpriteVisual();
+        _navSprite.Brush = brush;
+        ElementCompositionPreview.SetElementChildVisual(NavHost, _navSprite);
+        source.Opacity = 0; // the copy shows it
+        NavHost.SizeChanged += (_, _) => UpdateSidebarFade(false);
+        SidebarFooter.SizeChanged += (_, _) => UpdateSidebarFade(true);
+    }
+
+    private void UpdateSidebarFade(bool animate)
+    {
+        if (_navSurface == null || _navSprite == null || _navMask == null || NavHost.ActualHeight <= 0) return;
+        var size = new Vector2((float)NavHost.ActualWidth, (float)NavHost.ActualHeight);
+        _navSurface.SourceSize = size;
+        _navSprite.Size = size;
+        // The footer's top in the list's coordinates; the list's end can scroll up past it.
+        float footerTop = (float)SidebarFooter.TransformToVisual(NavHost).TransformPoint(default).Y;
+        float clear = size.Y - footerTop + SidebarClearDip;
+        Nav.Padding = new Thickness(0, 0, 12, Math.Max(0, clear + SidebarFadeDip)); // the list's end comes to rest above the fade
+        float end = footerTop - SidebarClearDip, start = end - SidebarFadeDip;
+        if (!animate || _navFadeTop < 0)
         {
-            _dialog.Hide();
-            return;
+            _navMask.StartPoint = new Vector2(0, start);
+            _navMask.EndPoint = new Vector2(0, end);
         }
-        _closePending = true;
-        try
+        else if (Math.Abs(_navFadeTop - start) > 0.5f)
         {
-            if (_session.HasUnsavedChanges)
+            var c = _navMask.Compositor;
+            var ease = c.CreateCubicBezierEasingFunction(new Vector2(0.2f, 0.8f), new Vector2(0.3f, 1f));
+            foreach ((string property, float y) in new[] { ("StartPoint", start), ("EndPoint", end) })
             {
-                var dialog = new ContentDialog
-                {
-                    Title = Loc.T("Save changes?"),
-                    Content = Loc.T("Unsaved changes will be discarded when this window closes."),
-                    PrimaryButtonText = Loc.T("Save"),
-                    SecondaryButtonText = Loc.T("Don't save"),
-                    CloseButtonText = Loc.T("Cancel"),
-                    DefaultButton = ContentDialogButton.Primary,
-                };
-                var result = await AskAsync(dialog);
-                if (result == ContentDialogResult.None) { _restartUpdate = null; return; }
-                if (result == ContentDialogResult.Primary && !await SaveAsync()) { _restartUpdate = null; return; }
+                var glide = c.CreateVector2KeyFrameAnimation();
+                glide.InsertKeyFrame(1, new Vector2(0, y), ease);
+                glide.Duration = TimeSpan.FromMilliseconds(260);
+                _navMask.StartAnimation(property, glide);
             }
-            if (_restartUpdate != null)
-            {
-                try { ReleaseInstaller.Restart(_restartUpdate, _client.Connected); }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-                {
-                    _restartUpdate = null;
-                    UpdateStatus.Text = error is UnauthorizedAccessException
-                        ? Loc.T("The installation folder is not writable; the update was not installed")
-                        : Loc.F("Could not restart for the update: {0}", error.Message);
-                    return;
-                }
-            }
-            _client.Dispose(); // the core reverts any unsaved preview on disconnect
-            Close();
         }
-        finally { _closePending = false; }
+        _navFadeTop = start;
     }
 }

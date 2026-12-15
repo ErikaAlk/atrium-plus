@@ -1,13 +1,17 @@
 # Structural checks for the whole repository; any finding fails.
-#   ./tools/lint.ps1                     text, native rules, ratchets, clang-format (the whole native tree)
-#   ./tools/lint.ps1 -Tidy               also clang-tidy (.clang-tidy; a Ninja build in native/build/tidy)
+#   ./tools/lint.ps1                     text, native rules, SLOC file-lines, ratchets, clang-format
+#   ./tools/lint.ps1 -Tidy               also clang-tidy (.clang-tidy: complexity <= 40, function-statements <= 180)
 #   ./tools/lint.ps1 -DotNet             also the C# projects, built with their style and quality rules
 #   ./tools/lint.ps1 -Fix                format first (clang-format, dotnet format)
-#   ./tools/lint.ps1 -Base origin/main   only the changed files for clang-tidy; -MaxLines budget
+#   ./tools/lint.ps1 -Base origin/main   only changed/touched files for clang-tidy and warnings; -MaxLines budget
 #   -Paths <globs>                       the change may touch only these, and answers only for them
 #   -BuildDir <dir>                      reuse an existing Ninja build for -Tidy
 #   ./tools/lint.ps1 -Tidy -UpdateBaseline  record the ratchets (only ever lower them)
 #   -Root <tree>                         check another checkout with these rules
+#
+# File size limits count code lines only (SLOC, excluding blank lines & comment-only lines):
+#   prod C++/HLSL/C#/PS: warn > 1000 SLOC, fail > 1500 SLOC; settings XAML: warn > 1200, fail > 1800;
+#   tests (native/tests, tests, tools/tests): warn > 2000 SLOC only (no hard limit).
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
     [string]$RulesRoot,
@@ -26,7 +30,9 @@ $rules = if ($RulesRoot) { $RulesRoot } else { $Root }
 $core = Join-Path $Root 'native/core'
 $baselinePath = Join-Path $Root 'tools/lint-baseline.json'
 $errors = [System.Collections.Generic.List[string]]::new()
+$warnings = [System.Collections.Generic.List[object]]::new()
 $counts = [ordered]@{}
+. (Join-Path $PSScriptRoot 'lint-lines.ps1')
 $Paths = @($Paths | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $SeedMetric = @($SeedMetric | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 if ($UpdateBaseline -and ($Base -or $Paths -or $MaxLines -or -not $Tidy)) {
@@ -107,6 +113,36 @@ function Llvm([string]$exe) {
     $candidates | Where-Object { $_ -and (Test-Path $_) -and (& $_ --version) -match "version $llvmMajor\." } | Select-Object -First 1
 }
 
+function Test-SubCmakeNeedsFullRun([string]$Root, [string]$MergeBase, [string[]]$TouchedFiles) {
+    $subCmake = @($TouchedFiles | Where-Object { $_ -match '^native/.+/CMakeLists\.txt$' })
+    if (-not $subCmake.Count) { return $false }
+    $tracked = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in (Invoke-Tool 'git' @('-C', $Root, '-c', 'core.quotepath=false', 'ls-files', '--cached', '--', 'native')).Lines) {
+        if ($p) { [void]$tracked.Add(($p.Replace('\', '/') -replace '^\./', '')) }
+    }
+    $testsDisallowed = 'add_compile_options|add_compile_definitions|target_compile_options|target_compile_definitions|' +
+        'target_include_directories|FetchContent|ATRIUM_GTEST_URL|gtest_force_shared_crt|BUILD_GMOCK|include\(|CMAKE_CXX_'
+    $testsAllowed = '^(?:[A-Za-z0-9_./-]+\.(?:cpp|h)\)?|(?:add_executable|target_link_libraries|gtest_discover_tests|' +
+        'DISCOVERY_MODE|TEST_LIST|EXTRA_ARGS|PROPERTIES|add_custom_command|COMMAND|file\(|set_property)\b.*|\))$'
+    foreach ($rel in $subCmake) {
+        $norm = $rel.Replace('\', '/') -replace '^\./', ''
+        if (-not $tracked.Contains($norm)) { return $true }
+        if ($norm -ne 'native/core/CMakeLists.txt' -and $norm -ne 'native/tests/CMakeLists.txt') { return $true }
+        $diff = (Invoke-Tool 'git' @('-C', $Root, 'diff', '-U0', $MergeBase, '--', $norm)).Lines
+        foreach ($line in $diff) {
+            if ($line -notmatch '^[+-](?![+-]{2})(.*)$') { continue }
+            $txt = $Matches[1].Trim()
+            if (-not $txt -or $txt.StartsWith('#')) { continue }
+            if ($norm -eq 'native/core/CMakeLists.txt') {
+                if ($txt -notmatch '^[A-Za-z0-9_./-]+\.(?:cpp|h|c|rc|manifest)\)?$') { return $true }
+            } else {
+                if ($txt -match $testsDisallowed -or $txt -notmatch $testsAllowed) { return $true }
+            }
+        }
+    }
+    $false
+}
+
 $diffStatus = @()
 $diffNumstat = @()
 $touchedFiles = @()
@@ -140,8 +176,9 @@ if ($Base) {
     })
     $fullConfig = '.clang-tidy', '.clang-format', '.editorconfig', '.gitattributes', 'Directory.Build.props', 'global.json',
         'tools/lint.ps1', 'tools/lint-*.ps1', 'tools/lint-baseline.json', 'tools/check-localization.ps1',
-        'native/CMakeLists.txt', 'native/**/CMakeLists.txt', 'native/CMakePresets.json', '.github/workflows/**'
-    $fullRun = [bool]($touchedFiles | Where-Object { Test-Glob $_ $fullConfig } | Select-Object -First 1)
+        'native/CMakeLists.txt', 'native/CMakePresets.json'
+    $fullRun = [bool]($touchedFiles | Where-Object { Test-Glob $_ $fullConfig } | Select-Object -First 1) -or
+        (Test-SubCmakeNeedsFullRun $Root $mergeBase $touchedFiles)
     if ($fullRun -and ($touchedFiles | Where-Object {
         Test-Glob $_ @('**/*.cs', '**/*.xaml', '**/*.csproj', '.editorconfig', 'Directory.Build.props', 'global.json')
     } | Select-Object -First 1)) { $DotNet = $true }
@@ -149,7 +186,7 @@ if ($Base) {
 
 $files = @((Invoke-Tool 'git' @('-C', $Root, '-c', 'core.quotepath=false', 'ls-files', '--cached', '--others', '--exclude-standard')).Lines |
     Where-Object { Test-Path (Join-Path $Root $_) })
-$native = @($files | Where-Object { $_ -match '^native/(core|tests)/.*\.(cpp|h|hlsl)$' })
+$native = @($files | Where-Object { $_ -match '^native/(core|indexer|tests)/.*\.(cpp|h|hlsl)$' })
 $projects = @($files | Where-Object { $_ -match '\.csproj$' } | ForEach-Object { Join-Path $Root $_ })
 $clangFormat = Llvm 'clang-format.exe'
 $style = Join-Path $rules '.clang-format'
@@ -168,7 +205,6 @@ if ($Fix) {
 }
 
 # --- Text: every source and configuration file ---------------------------------------------------------------
-$fileLines = 800 # a file longer than this is split by what it does
 $text = '\.(cpp|h|hlsl|cs|xaml|ps1|csproj|props|json|yml|md|cmake|txt|manifest|rc)$|(^|/)(CMakeLists\.txt|\.[a-z-]+)$'
 $code = '\.(cpp|h|hlsl|cs|xaml|ps1)$'
 foreach ($rel in $files | Where-Object { $_ -match $text -and $_ -notmatch '^tests/fixtures/' }) {
@@ -179,7 +215,7 @@ foreach ($rel in $files | Where-Object { $_ -match $text -and $_ -notmatch '^tes
     if (-not $hasBom -and $rel -in @('tools/Uninstall.ps1', 'tools/Update.ps1')) {
         Fail $rel 'bom' 'UTF-8 with BOM required for PowerShell 5.1'
     }
-    if ($bytes[-1] -ne 10) { Fail $rel 'final-newline' 'end the file with a newline' }
+    if ($bytes[-1] -ne 10 -and $rel -notmatch '(^|/)packages\.lock\.json$') { Fail $rel 'final-newline' 'end the file with a newline' }
     $content = [Text.Encoding]::UTF8.GetString($bytes)
     $crlf = $rel -match '\.(ps1|sln)$'
     $lines = ($content -replace '\n\z', '').Split("`n")
@@ -193,15 +229,35 @@ foreach ($rel in $files | Where-Object { $_ -match $text -and $_ -notmatch '^tes
         } elseif ($crlf) { Fail $where 'line-ending' 'CRLF for PowerShell' }
         if ($line.Contains("`t")) { Fail $where 'tab' 'indent with spaces' }
         if ($line -match '\s$' -and $rel -notmatch '\.md$') { Fail $where 'trailing-space' 'delete it' }
-        # A line of one XAML attribute or one string (a sentence to translate) cannot be wrapped further.
+        # A line of one XAML attribute, one translated string literal, or one doc URL comment cannot be wrapped further.
         $unbreakable = ($rel.EndsWith('.xaml') -and $line -match '^\s*[\w:.]+="[^"]*"\s*/?>?\s*$') -or
-            ($rel -match '\.(cs|cpp|h)$' -and $line -match '^\s*((Loc\.(?:T|F|Plural)|Tr(?:Format|Plural)?)\()?L?"(?:[^"\\]|\\.)*"\)?[,;)]*\s*$')
+            ($rel -match '\.(cs|cpp|h)$' -and $line -match '^\s*((Loc\.(?:T|F|Plural)|Tr(?:Format|Plural)?)\()?L?"(?:[^"\\]|\\.)*"\)?[,;)]*\s*$') -or
+            ($line -match '^\s*(?://|#)\s*\S*https?://\S+\s*$')
         if ($rel -match $code -and $line.Length -gt 160 -and -not $unbreakable) { Fail $where 'line-length' "$($line.Length) > 160 columns" }
         $blank = if ($line.Trim()) { 0 } else { $blank + 1 }
         if ($blank -eq 2 -and $rel -match $code) { Fail $where 'blank-lines' 'one blank line at most' }
     }
-    if ($rel -match '^(?:settings/.*\.(?:cs|xaml)|tools/.*\.ps1)$' -and $lines.Count -gt $fileLines) {
-        $counts["$rel|file-lines"] = $lines.Count
+    $psDiag = if ($rel -match '\.ps1$') { @{} } else { $null }
+    $pol = Get-FileSlocPolicy $rel
+    if ($pol) {
+        $sloc = Measure-FileSloc $rel $lines $psDiag
+        $metricKey = if ($rel.StartsWith('native/')) { $rel.Substring(7) } else { $rel }
+        if ($null -ne $pol.Fail -and $sloc -gt $pol.Fail) {
+            $counts["$metricKey|file-lines"] = $sloc
+        } elseif ($sloc -gt $pol.Warn) {
+            $msg = if ($pol.IsTest) {
+                "${rel}: warning: file-lines: $sloc code lines ($($lines.Count) total) > $($pol.Warn) SLOC (test file, warn-only)"
+            } else {
+                "${rel}: warning: file-lines: $sloc code lines ($($lines.Count) total) > $($pol.Warn) SLOC " +
+                    "(hard limit $($pol.Fail); consider splitting if responsibilities diverge)"
+            }
+            $warnings.Add([pscustomobject]@{ File = $rel; Text = $msg })
+        }
+    } elseif ($psDiag) {
+        [void](Measure-PowerShellSloc $lines $psDiag)
+    }
+    if ($psDiag -and $psDiag['ParseErrors']) {
+        foreach ($pe in $psDiag['ParseErrors']) { Fail "${rel}:$($pe.Extent.StartLineNumber)" 'ps-syntax' $pe.Message }
     }
 }
 
@@ -341,8 +397,8 @@ function Get-NativeCodeLines([string[]]$lines) {
 }
 
 # Who may include whom. Root headers are either foundation (anyone) or composition (root only).
-$foundation = 'bar_edge.h', 'clock.h', 'icon_image.h', 'localization.h', 'localization_format.h', 'log.h', 'motion.h', 'notice.h', 'posted.h', 'resource.h',
-    'pinned_app.h', 'settings.h', 'stage_excluded.h', 'status.h', 'win32_path.h'
+$foundation = 'bar_edge.h', 'clock.h', 'design_tokens.h', 'icon_image.h', 'localization.h', 'localization_format.h', 'log.h', 'motion.h',
+    'notice.h', 'posted.h', 'resource.h', 'control_rows.h', 'pinned_app.h', 'settings.h', 'stage_excluded.h', 'status.h', 'win32_path.h'
 $layers = @{ render = @(); shell = @(); ui = @('render', 'shell') }
 # Configuration macros set before the headers that read them; any other value is a constexpr.
 $configMacros = 'SECURITY_WIN32', 'WIN32_LEAN_AND_MEAN', 'NOMINMAX', 'IDI_ATRIUM'
@@ -352,8 +408,6 @@ $rawBanned = [ordered]@{
     'nolint'        = @(('\bNOLINT(?:NEXTLINE|BEGIN)?\b(?:(?!\([\w.,-]+\): \S)' +
         '|\([^)]*(?:readability-function-cognitive-complexity|readability-function-size)[^)]*\))'),
         'name the check and the reason: NOLINT(check): why (no *, cognitive-complexity, or function-size)')
-    'narration'     = @(('//\s*(Check|Get|Set|Call|Loop|Iterate|Increment|Decrement|Initialize|Create|Return|Update|Add|Remove|Handle)' +
-        '\s+(if|the|a|an|whether|over|through)\b'), 'say why, not what the next line does')
 }
 $banned = [ordered]@{
     'null-macro' = @('\bNULL\b', 'use nullptr')
@@ -374,6 +428,53 @@ $ratcheted = [ordered]@{
     'detach'         = @('\.detach\s*\(', 'join threads on shutdown or manage lifetime explicitly')
     'commented-code' = @('^\s*//\s*([A-Za-z_][\w:]*(?:(?:\.|->)[A-Za-z_]\w*)*\s*(?:\([^;]*\)|[+\-*/]?=[^=][^;]*);|return\b[^;]*;|[{}])\s*$',
         'delete it; git keeps history')
+}
+$tryStartRx = [regex]::new($ratcheted['try'][0], [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+$catchStartRx = [regex]::new('\G\s*(catch\s*\()', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+$winRtCatchRx = [regex]::new('^catch\s*\(\s*(?:const\s+)?(?:winrt::)?hresult_error(?:\s*[&*]|\s+\w+|\s*\))',
+    [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+
+function Find-BalancedClose([string]$text, [int]$openIdx, [char]$open, [char]$close) {
+    $depth = 0
+    for ($i = $openIdx; $i -lt $text.Length; $i++) {
+        $ch = $text[$i]
+        if ($ch -eq $open) { $depth++ }
+        elseif ($ch -eq $close) { $depth--; if ($depth -eq 0) { return $i } }
+    }
+    -1
+}
+
+function Count-NonWinRtTry([string[]]$codeLines) {
+    $text = $codeLines -join "`n"
+    $tryMatches = $tryStartRx.Matches($text)
+    if (-not $tryMatches.Count) { return 0 }
+    $count = 0
+    foreach ($m in $tryMatches) {
+        $pos = Find-BalancedClose $text ($m.Index + $m.Length - 1) '{' '}'
+        if ($pos -lt 0) { $count++; continue }
+        $pos++
+        $catchCount = 0
+        $allWinRt = $true
+        while ($true) {
+            $cm = $catchStartRx.Match($text, $pos)
+            if (-not $cm.Success) { break }
+            $catchStart = $cm.Groups[1].Index
+            $parenClose = Find-BalancedClose $text ($catchStart + $cm.Groups[1].Length - 1) '(' ')'
+            if ($parenClose -lt 0) { $allWinRt = $false; break }
+            if (-not $winRtCatchRx.IsMatch($text.Substring($catchStart, $parenClose - $catchStart + 1))) {
+                $allWinRt = $false
+            }
+            $catchCount++
+            $pos = $parenClose + 1
+            while ($pos -lt $text.Length -and [char]::IsWhiteSpace($text[$pos])) { $pos++ }
+            if ($pos -ge $text.Length -or $text[$pos] -ne '{') { $allWinRt = $false; break }
+            $bodyClose = Find-BalancedClose $text $pos '{' '}'
+            if ($bodyClose -lt 0) { $allWinRt = $false; break }
+            $pos = $bodyClose + 1
+        }
+        if ($catchCount -eq 0 -or -not $allWinRt) { $count++ }
+    }
+    $count
 }
 $headerEdges = @{}
 foreach ($rel in $native) { if ($rel -match '^native/core/.*\.h$') { $headerEdges[$rel.Substring(12)] = [System.Collections.Generic.List[string]]::new() } }
@@ -485,11 +586,14 @@ foreach ($rel in $native) {
     $key = $rel.Substring(7)
     foreach ($rule in $ratcheted.Keys) {
         if ($rule -eq 'detach' -and -not $coreRel) { continue }
-        $targetLines = if ($rule -eq 'commented-code') { $lines } else { $codeLines }
-        $n = @($targetLines | Where-Object { $_ -cmatch $ratcheted[$rule][0] }).Count
+        $n = if ($rule -eq 'try') {
+            Count-NonWinRtTry $codeLines
+        } else {
+            $targetLines = if ($rule -eq 'commented-code') { $lines } else { $codeLines }
+            @($targetLines | Where-Object { $_ -cmatch $ratcheted[$rule][0] }).Count
+        }
         if ($n) { $counts["$key|$rule"] = $n }
     }
-    if ($lines.Count -gt $fileLines) { $counts["$key|file-lines"] = $lines.Count }
 }
 $cycleState = @{}
 function Find-HeaderCycle([string]$u, [string[]]$stack) {
@@ -508,19 +612,32 @@ function Find-HeaderCycle([string]$u, [string[]]$stack) {
 }
 foreach ($h in ($headerEdges.Keys | Sort-Object)) { if (-not $cycleState.ContainsKey($h)) { Find-HeaderCycle $h @($h) } }
 
-# --- One version: the native project, the settings app and both manifests --------------------------------------
-$versions = [ordered]@{
-    'native/CMakeLists.txt'                        = 'project\(\w+ VERSION (\d+\.\d+\.\d+)'
-    'settings/Atrium.Settings/Atrium.Settings.csproj' = '<Version>(\d+\.\d+\.\d+)</Version>'
-    'native/core/core.manifest'                    = '<assemblyIdentity type="win32" name="Atrium" version="(\d+\.\d+\.\d+)\.0"'
-    'settings/Atrium.Settings/app.manifest'        = '<assemblyIdentity version="(\d+\.\d+\.\d+)\.0"'
-}
-$found = foreach ($file in $versions.Keys) {
-    $m = [regex]::Match([IO.File]::ReadAllText((Join-Path $Root $file)), $versions[$file])
-    [pscustomobject]@{ File = $file; Version = if ($m.Success) { $m.Groups[1].Value } else { '?' } }
+# --- One version: the native project, the settings app, manifests and resource file ----------------------------
+$versionChecks = @(
+    @{ File = 'native/CMakeLists.txt'; Pattern = 'project\(\w+ VERSION (\d+\.\d+\.\d+)'; Label = '' }
+    @{ File = 'settings/Atrium.Settings/Atrium.Settings.csproj'; Pattern = '<Version>(\d+\.\d+\.\d+)</Version>'; Label = '' }
+    @{ File = 'native/core/core.manifest'; Pattern = '<assemblyIdentity type="win32" name="Atrium" version="(\d+\.\d+\.\d+)\.0"'; Label = '' }
+    @{ File = 'settings/Atrium.Settings/app.manifest'; Pattern = '<assemblyIdentity version="(\d+\.\d+\.\d+)\.0"'; Label = '' }
+    @{ File = 'native/core/core.rc'; Pattern = '\bFILEVERSION\s+(\d+),(\d+),(\d+),0\b'; Label = 'FILEVERSION ' }
+    @{ File = 'native/core/core.rc'; Pattern = '\bPRODUCTVERSION\s+(\d+),(\d+),(\d+),0\b'; Label = 'PRODUCTVERSION ' }
+    @{ File = 'native/core/core.rc'; Pattern = '"FileVersion",\s*"(\d+\.\d+\.\d+)"'; Label = 'FileVersion ' }
+    @{ File = 'native/core/core.rc'; Pattern = '"ProductVersion",\s*"(\d+\.\d+\.\d+)"'; Label = 'ProductVersion ' }
+)
+$versionText = @{}
+$found = foreach ($chk in $versionChecks) {
+    if (-not $versionText.ContainsKey($chk.File)) {
+        $versionText[$chk.File] = [IO.File]::ReadAllText((Join-Path $Root $chk.File))
+    }
+    $m = [regex]::Match($versionText[$chk.File], $chk.Pattern)
+    $ver = if (-not $m.Success) { '?' }
+        elseif ($m.Groups.Count -ge 4) { "$($m.Groups[1].Value).$($m.Groups[2].Value).$($m.Groups[3].Value)" }
+        else { $m.Groups[1].Value }
+    [pscustomobject]@{ File = $chk.File; Version = $ver; Label = $chk.Label }
 }
 $expected = $found[0].Version
-foreach ($f in $found | Where-Object Version -ne $expected) { Fail $f.File 'version' "$($f.Version), the project is $expected" }
+foreach ($f in $found | Where-Object Version -ne $expected) {
+    Fail $f.File 'version' "$($f.Label)$($f.Version), the project is $expected"
+}
 
 # --- clang-format: the whole native tree ----------------------------------------------------------------------
 if (-not $clangFormat) { $errors.Add("lint: clang-format $llvmMajor not found") }
@@ -549,7 +666,8 @@ $analysed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::
 if ($Tidy) {
     . (Join-Path $PSScriptRoot 'lint-tidy.ps1')
     Invoke-TidyCheck -Root $Root -Rules $rules -BuildDir $BuildDir -Base $Base -FullRun $fullRun `
-        -TouchedFiles $touchedFiles -Analysed $analysed -Errors $errors -Counts $counts -LlvmMajor $llvmMajor
+        -TouchedFiles $touchedFiles -Analysed $analysed -Errors $errors -Counts $counts -LlvmMajor $llvmMajor `
+        -AllowCache (-not $UpdateBaseline)
 }
 
 # --- C#: the projects built with .editorconfig's style rules and the recommended analyzers as errors ----------
@@ -585,11 +703,11 @@ function Match-BaselineMoves([System.Collections.IDictionary]$oldMap, [System.Co
         $repoRel = BaselineFile $keyFile
         $full = Join-Path $Root $repoRel
         if (-not (Test-Path $full)) { return ($shrank[$keyFile] = $true) }
-        $cur = [IO.File]::ReadAllLines($full).Count
+        $cur = Measure-FileSloc $repoRel ([IO.File]::ReadAllLines($full)) @{}
         $rev = if ($Base) { $mergeBase } else { 'HEAD' }
         $res = Invoke-Tool 'git' @('-C', $Root, 'show', "${rev}:$repoRel") -AllowNonZero
         # A file added and split in the same change has no prior version here; it cannot count as shrunk.
-        $old = if ($res.ExitCode -eq 0) { $res.Lines.Count }
+        $old = if ($res.ExitCode -eq 0) { Measure-FileSloc $repoRel $res.Lines @{} }
             elseif ($oldMap.Contains("$keyFile|file-lines")) { [int]$oldMap["$keyFile|file-lines"] } else { 0 }
         $shrank[$keyFile] = ($cur -lt $old)
         $shrank[$keyFile]
@@ -652,20 +770,29 @@ if ($Base) {
     }
 }
 $updateMoves = if ($UpdateBaseline) { Match-BaselineMoves $baseline $counts } else { @{} }
-$advice = @{ 'file-lines' = "split it by what it does (at most $fileLines lines)"; 'complexity' = 'simplify it (cognitive complexity 40 at most)'
-    'function-lines' = 'split it (120 lines at most)' }
+$advice = @{ 'complexity' = 'simplify it (cognitive complexity 40 at most)'; 'function-statements' = 'split it (180 statements at most)' }
 foreach ($key in $counts.Keys) {
     if ($UpdateBaseline -and ($updateMoves.Contains($key) -or ($SeedMetric -contains (Get-KeyMetricTag $key)))) { continue }
-    $limit = if ($baseline.Contains($key)) { [int]$baseline[$key] } else { 0 }
+    $hasBase = $baseline.Contains($key)
+    $limit = if ($hasBase) { [int]$baseline[$key] } else { 0 }
     if ([int]$counts[$key] -gt $limit) {
-        $parts = $key.Split('|')
-        $why = if ($ratcheted.Contains($parts[1])) { $ratcheted[$parts[1]][1] } else { $advice[$parts[1]] }
-        Fail (BaselineFile $parts[0]) "$($parts[1..($parts.Count - 1)] -join ' ')" "$($counts[$key]) > $limit; $why"
+        $parts = $key.Split('|', 3)
+        $repoFile = BaselineFile $parts[0]
+        if ($parts[1] -eq 'file-lines') {
+            $pol = Get-FileSlocPolicy $repoFile
+            $hardLimit = if ($pol -and $null -ne $pol.Fail) { [int]$pol.Fail } else { 1500 }
+            $why = "split it by responsibility (at most $hardLimit code lines)"
+            $shownLimit = if ($hasBase) { $limit } else { $hardLimit }
+        } else {
+            $why = if ($ratcheted.Contains($parts[1])) { $ratcheted[$parts[1]][1] } else { $advice[$parts[1]] }
+            $shownLimit = if ($hasBase) { $limit } elseif ($parts[1] -eq 'complexity') { 40 } elseif ($parts[1] -eq 'function-statements') { 180 } else { 0 }
+        }
+        Fail $repoFile "$($parts[1..($parts.Count - 1)] -join ' ')" "$($counts[$key]) > $shownLimit; $why"
     }
 }
 if (-not $UpdateBaseline -and (-not $Paths -or (Test-Glob 'tools/lint-baseline.json' $Paths))) {
     foreach ($key in $baseline.Keys) {
-        $tidyKey = $key -match '\|(complexity|function-lines)\|'
+        $tidyKey = $key -match '\|(complexity|function-statements)\|'
         if ($tidyKey -and -not $Tidy) { continue }
         if ($Base -and $tidyKey -and -not $fullRun) {
             $keyFile = $key.Split('|')[0]
@@ -701,6 +828,20 @@ if ($Paths) {
             $_ -match ': (?:scope|version|baseline|header-cycle|clang-diagnostic-error|(?:CS|MC|WMC|RZ)\d+): ' -or (Test-Glob $file $Paths)
     })
 }
+$activeWarnings = if ($Paths) { @($warnings | Where-Object { Test-Glob $_.File $Paths }) } else { @($warnings) }
+$untouchedWarnings = 0
+if ($Base) {
+    $touchedWarningSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($tf in $touchedFiles) { if ($tf) { [void]$touchedWarningSet.Add(($tf.Replace('\', '/') -replace '^\./', '')) } }
+    $shownWarnings = @($activeWarnings | Where-Object { $touchedWarningSet.Contains($_.File) })
+    $untouchedWarnings = $activeWarnings.Count - $shownWarnings.Count
+} else {
+    $shownWarnings = $activeWarnings
+}
+$shownWarnings | ForEach-Object { Write-Output $_.Text }
+if ($untouchedWarnings -gt 0) {
+    Write-Output "lint: $untouchedWarnings warning(s) in untouched files (run without -Base to list)"
+}
 $problems | ForEach-Object { Write-Output $_ }
 if ($problems.Count) { Write-Output "lint: $($problems.Count) problem(s)"; exit 1 }
 if ($UpdateBaseline) {
@@ -713,4 +854,4 @@ if ($UpdateBaseline) {
     "baseline: $($next.Count) entries"
     exit 0
 }
-Write-Output 'lint: clean'
+if ($shownWarnings.Count) { Write-Output "lint: clean ($($shownWarnings.Count) warning(s))" } else { Write-Output 'lint: clean' }

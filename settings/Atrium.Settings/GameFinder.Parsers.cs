@@ -23,7 +23,9 @@ internal static partial class GameFinder
 
     internal static bool IsExcludedRuntime(string name) =>
         name.StartsWith("Steamworks", StringComparison.OrdinalIgnoreCase) ||
-        name.Contains("Redistributable", StringComparison.OrdinalIgnoreCase);
+        name.Contains("Redistributable", StringComparison.OrdinalIgnoreCase) ||
+        // Sold on Steam, not a game (native/core/shell/games.cpp kStoreApps).
+        name.Equals("Wallpaper Engine", StringComparison.OrdinalIgnoreCase);
 
     internal static (string Name, string Folder, string LaunchExe)? ParseEpicManifest(string json)
     {

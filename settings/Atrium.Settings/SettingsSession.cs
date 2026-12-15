@@ -13,6 +13,7 @@ internal sealed class SettingsSession
     public string? InstanceId { get; private set; }
     public ulong Revision { get; private set; }
     public long DraftVersion { get; private set; }
+    public bool Initialized { get; private set; }
     public bool Closed { get; private set; }
 
     public bool HasUnsavedChanges => !Draft.SameAs(Saved);
@@ -64,6 +65,7 @@ internal sealed class SettingsSession
         BarSettings? pendingCurrent = null)
     {
         if (Closed) return false;
+        Initialized = true;
         Saved = saved.Clone();
         InstanceId = instanceId;
         Revision = revision;
@@ -87,6 +89,7 @@ internal sealed class SettingsSession
         long draftVersionBeforeAwait)
     {
         if (Closed) return false;
+        Initialized = true;
         InstanceId = instanceId;
         Revision = revision;
         bool keepDraft = DraftVersion != draftVersionBeforeAwait || !Draft.SameAs(Saved);
@@ -157,7 +160,7 @@ internal sealed class SettingsSession
         foreach (var kv in draftJson) keys.Add(kv.Key);
         foreach (string key in keys)
         {
-            if (key is "pins" or "stageExcluded" or "nowPlayingApps" or "folderStacks" or "folderStackFiles" or "controlModules") continue;
+            if (key is "pins" or "stageExcluded" or "nowPlayingApps" or "folderStacks" or "folderStackFiles") continue;
             baseJson.TryGetPropertyValue(key, out var baseVal);
             draftJson.TryGetPropertyValue(key, out var draftVal);
             bool draftChanged = !JsonNode.DeepEquals(draftVal, baseVal);
@@ -172,12 +175,6 @@ internal sealed class SettingsSession
         result.FolderStacks = MergeStringList(baseSaved.FolderStacks, targetSaved.FolderStacks, draft.FolderStacks, NormalizeFolderKey, 32);
         result.FolderStackFiles = MergeStringList(
             baseSaved.FolderStackFiles, targetSaved.FolderStackFiles, draft.FolderStackFiles, NormalizeFileKey, 32);
-        result.ControlModules = MergeStringList(
-            NormalizeControlModules(baseSaved.ControlModules),
-            NormalizeControlModules(targetSaved.ControlModules),
-            NormalizeControlModules(draft.ControlModules),
-            TrimAsciiKey,
-            BarSettings.ControlModuleIds.Length);
         return result;
     }
 
@@ -217,12 +214,6 @@ internal sealed class SettingsSession
     private static string TrimAsciiKey(string s) => s.AsSpan().Trim(AsciiWs).ToString();
 
     private static string NormalizeFileKey(string s) => s.AsSpan().Trim(AsciiWs).ToString().Replace('/', '\\');
-
-    private static List<string> NormalizeControlModules(IEnumerable<string> list) =>
-        [.. list.Select(id => TrimAsciiKey(id) is "nightlight" ? "darkmode" : TrimAsciiKey(id))
-                .Where(BarSettings.ControlModuleIds.Contains)
-                .Distinct(StringComparer.Ordinal)
-                .Take(BarSettings.ControlModuleIds.Length)];
 
     private static bool IsFolderRootSlash(ReadOnlySpan<char> path)
     {

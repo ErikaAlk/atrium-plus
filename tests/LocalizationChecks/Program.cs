@@ -1,6 +1,8 @@
 using System.Globalization;
 using Atrium.Settings;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 
 static void Require(bool condition, string message)
 {
@@ -15,6 +17,67 @@ Require(text.Text == "Aç", "Non-Chinese UI trees are translated.");
 var button = new ContentControl { Content = "Open" };
 Loc.Localize(button);
 Require((string?)button.Content == "Aç", "Non-Chinese button labels are translated.");
+var ucText = new TextBlock { Text = "Open" };
+var uc = new UserControl { Content = ucText };
+Loc.Localize(uc);
+Require(ucText.Text == "Aç", "Collapsed UserControl content is translated when visual tree has no children yet.");
+
+var collapsedCombo = new ComboBox();
+collapsedCombo.Items.Add(new ComboBoxItem { Content = "Open" });
+var collapsedBox = new TextBox { PlaceholderText = "Open" };
+var collapsedTree = new UserControl
+{
+    Content = new Panel
+    {
+        Children =
+        {
+            new Border
+            {
+                Child = new Panel { Children = { collapsedCombo, collapsedBox } },
+            },
+        },
+    },
+};
+Loc.Localize(collapsedTree);
+Require((string?)((ComboBoxItem)collapsedCombo.Items[0]).Content == "Aç", "Collapsed Panel/Border ComboBox items are translated before Loaded.");
+Require(collapsedBox.PlaceholderText == "Aç", "Collapsed Panel/Border TextBox placeholders are translated before Loaded.");
+
+var selectedCombo = new ComboBox { SelectedIndex = 0 };
+selectedCombo.Items.Add(new ComboBoxItem { Content = "Open" });
+var closedPresenter = new ContentPresenter { Name = "ContentPresenter", Content = "Open" };
+VisualTreeHelper.SetVisualChildren(selectedCombo, closedPresenter);
+Loc.Localize(selectedCombo);
+Require((string?)((ComboBoxItem)selectedCombo.Items[0]).Content == "Aç", "Selected ComboBoxItem content is translated.");
+Require((string?)closedPresenter.Content == "Aç", "Selected ComboBox closed ContentPresenter refreshes to the localized label.");
+
+var templateGrid = new Panel();
+var templateCombo = new ComboBox { SelectedIndex = 0 };
+templateCombo.Items.Add(new ComboBoxItem { Content = "Open" });
+var templatePresenter = new ContentPresenter { Name = "ContentPresenter", Content = "Open" };
+VisualTreeHelper.SetVisualChildren(templateCombo, templatePresenter);
+var templateBtn = new Button();
+ToolTipService.SetToolTip(templateBtn, "Open");
+AutomationProperties.SetName(templateBtn, "Open");
+var boundTitle = new TextBlock { Text = "Open" };
+templateGrid.Children.Add(boundTitle);
+templateGrid.Children.Add(templateCombo);
+templateGrid.Children.Add(templateBtn);
+Loc.LocalizeTemplateControls(templateGrid);
+Require((string?)templatePresenter.Content == "Aç", "Template ComboBox refreshes closed ContentPresenter.");
+Require((string?)ToolTipService.GetToolTip(templateBtn) == "Aç", "Template Button tooltip is translated.");
+Require(AutomationProperties.GetName(templateBtn) == "Aç", "Template Button automation name is translated.");
+Require(boundTitle.Text == "Open", "Template data-bound TextBlock text is preserved.");
+
+var flyoutText = new TextBlock { Text = "Open" };
+var subItem = new MenuFlyoutItem { Text = "Open" };
+var subMenu = new MenuFlyoutSubItem { Text = "Open", Items = { subItem } };
+var menuItem = new MenuFlyoutItem { Text = "Open" };
+var flyoutBtn = new Button { Flyout = new Flyout { Content = flyoutText } };
+var contextHost = new Panel { ContextFlyout = new MenuFlyout { Items = { menuItem, subMenu } } };
+contextHost.Children.Add(flyoutBtn);
+Loc.Localize(contextHost);
+Require(flyoutText.Text == "Aç", "Button.Flyout content is translated.");
+Require(menuItem.Text == "Aç" && subMenu.Text == "Aç" && subItem.Text == "Aç", "ContextFlyout MenuFlyout items and sub-items are translated.");
 Require(Loc.T("open") == "lowercase", "Keys remain case sensitive.");
 Require(Loc.T("Open", "menu") == "Menüyü aç" && Loc.T("打开", "menu") == "Menüyü aç", "Contexts work through the legacy bridge.");
 Require(Loc.T("Open", "missing") == "Aç", "Missing contexts fall back to the base key.");
@@ -37,6 +100,20 @@ Loc.Apply("../../x-test");
 Require(Loc.Tag == "en", "A setting cannot traverse outside the locale directory.");
 Loc.Apply("ZH-hans");
 Require(Loc.Tag == "zh-Hans" && Loc.T("Open") == "打开", "Tags are case insensitive and old zh aliases remain supported.");
+Require(Loc.DateCulture.Name == "zh-CN", "Chinese locale selects zh-CN date formatting culture.");
+foreach (string comboKey in new[]
+{
+    "Open existing window",
+    "Allow multiple windows",
+    "Registry Run",
+    "Windows Scheduled Task",
+    "All taskbars",
+    "Main taskbar and taskbars with open windows",
+    "Taskbars with open windows",
+})
+{
+    Require(Loc.T(comboKey) != comboKey, $"zh-Hans must translate ComboBox option '{comboKey}'.");
+}
 Require(!LocalizationValidation.NativeMatches("%s %lu", "%lu %s"), "Native argument order and lengths are checked.");
 Require(!LocalizationValidation.NativeMatches("%s", "%n") && !LocalizationValidation.NativeMatches("%s", "%2$s"),
     "Unsafe or unsupported conversions are rejected.");

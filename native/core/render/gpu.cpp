@@ -8,14 +8,14 @@ namespace atrium {
 
 namespace {
 
-Gpu Create(const winrt::com_ptr<IDXGIFactory2>& factory, const winrt::com_ptr<IDXGIAdapter1>& adapter)
+Gpu Create(const winrt::com_ptr<IDXGIFactory2>& factory, const winrt::com_ptr<IDXGIAdapter1>& adapter,
+           D3D_DRIVER_TYPE fallbackDriver = D3D_DRIVER_TYPE_HARDWARE)
 {
     Gpu g;
     g.factory = factory;
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-    winrt::check_hresult(D3D11CreateDevice(adapter.get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                           D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, g.device.put(), nullptr,
-                                           g.context.put()));
+    winrt::check_hresult(D3D11CreateDevice(adapter.get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : fallbackDriver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
+                                           ARRAYSIZE(levels), D3D11_SDK_VERSION, g.device.put(), nullptr, g.context.put()));
     // Only the render thread uses the immediate context, but WGC works with the
     // device from its own threads.
     if (auto mt = g.device.try_as<ID3D11Multithread>())
@@ -112,6 +112,24 @@ Gpu Gpu::ForMonitor(HMONITOR monitor)
     }
     Log(L"gpu: no adapter owns the monitor, using the default adapter");
     return Create(factory, nullptr);
+}
+
+Gpu Gpu::ForWarp()
+{
+    winrt::com_ptr<IDXGIFactory2> factory;
+    winrt::check_hresult(CreateDXGIFactory2(0, IID_PPV_ARGS(factory.put())));
+    if (auto f4 = factory.try_as<IDXGIFactory4>()) {
+        winrt::com_ptr<IDXGIAdapter1> adapter;
+        if (SUCCEEDED(f4->EnumWarpAdapter(IID_PPV_ARGS(adapter.put())))) {
+            Gpu g = Create(factory, adapter);
+            Log(L"gpu: WARP adapter %s", g.adapterName.c_str());
+            return g;
+        }
+    }
+    Gpu g = Create(factory, nullptr, D3D_DRIVER_TYPE_WARP);
+    g.adapterName = L"Microsoft Basic Render Driver";
+    Log(L"gpu: WARP fallback %s", g.adapterName.c_str());
+    return g;
 }
 
 } // namespace atrium

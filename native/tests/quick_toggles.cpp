@@ -1,7 +1,9 @@
+// Only the record's encoding and energy-saver planning: what this PC's switches are set to is not the tests' business.
 #include "shell/quick_toggles.h"
 
+#include <gtest/gtest.h>
+
 #include <cstdint>
-#include <iostream>
 #include <optional>
 #include <vector>
 
@@ -36,14 +38,7 @@ using namespace atrium;
 
 namespace {
 
-bool Check(bool condition, const char* message)
-{
-    if (!condition)
-        std::cerr << "FAIL: " << message << '\n';
-    return condition;
-}
-
-bool CheckNightLightEncoding()
+TEST(QuickTogglesTest, NightLightEncoding)
 {
     // Captured from this PC (Windows 11 build 26300) in OFF and ON states.
     const std::vector<uint8_t> capturedOff = {
@@ -55,72 +50,85 @@ bool CheckNightLightEncoding()
         0x2A, 0x2B, 0x0E, 0x07, 0x43, 0x42, 0x01, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
     };
 
-    bool ok = true;
-    ok &= Check(IsNightLightOn(capturedOff) == false, "captured OFF record parses as off");
-    ok &= Check(IsNightLightOn(capturedOn) == true, "captured ON record parses as on");
-    ok &= Check(!IsNightLightOn({}).has_value(), "empty record returns nullopt");
+    EXPECT_EQ(IsNightLightOn(capturedOff), std::optional<bool>{false}) << "captured OFF record parses as off";
+    EXPECT_EQ(IsNightLightOn(capturedOn), std::optional<bool>{true}) << "captured ON record parses as on";
+    EXPECT_FALSE(IsNightLightOn({}).has_value()) << "empty record returns nullopt";
 
     const auto toOn = ToggleNightLightData(capturedOff, true, 1795407683ULL);
-    ok &= Check(toOn == capturedOn, "OFF -> ON produces exact captured ON record");
+    EXPECT_EQ(toOn, capturedOn) << "OFF -> ON produces exact captured ON record";
 
     const auto toOff = ToggleNightLightData(capturedOn, false, 1795407685ULL);
-    ok &= Check(IsNightLightOn(toOff) == false, "ON -> OFF parses as off");
-    ok &= Check(toOff.size() == capturedOff.size(), "ON -> OFF restores 27-byte length");
-    ok &= Check(toOff[18] == 0x05, "ON -> OFF decrements length byte back to 0x05");
+    EXPECT_EQ(IsNightLightOn(toOff), std::optional<bool>{false}) << "ON -> OFF parses as off";
+    ASSERT_EQ(toOff.size(), capturedOff.size()) << "ON -> OFF restores 27-byte length";
+    EXPECT_EQ(toOff[18], 0x05u) << "ON -> OFF decrements length byte back to 0x05";
 
     const auto bumped = ToggleNightLightData(capturedOff, true, 1);
-    ok &= Check(IsNightLightOn(bumped) == true, "stale timestamp toggle still turns on");
-    ok &= Check(bumped[10] != capturedOff[10], "stale timestamp is bumped");
-    return ok;
+    EXPECT_EQ(IsNightLightOn(bumped), std::optional<bool>{true}) << "stale timestamp toggle still turns on";
+    ASSERT_GT(bumped.size(), 10u) << "stale timestamp is bumped";
+    EXPECT_NE(bumped[10], capturedOff[10]) << "stale timestamp is bumped";
 }
 
-bool CheckEnergySaverPlanning()
+TEST(QuickTogglesTest, EnergySaverPlanning)
 {
-    bool ok = true;
-
     // Plugged in (AC): toggles AC threshold only, leaving custom DC threshold untouched.
     const auto acOn = PlanEnergySaver({.on = true, .onAc = true, .curAc = 0, .curDc = 30});
-    ok &= Check(acOn.writeAc == 100u && !acOn.writeDc.has_value(), "AC enable writes AC=100 without touching DC");
-    ok &= Check(acOn.saveAc == 0u && !acOn.saveDc.has_value() && acOn.NeedsApply(), "AC enable records prior AC=0");
+    EXPECT_EQ(acOn.writeAc, std::optional<uint32_t>{100u}) << "AC enable writes AC=100 without touching DC";
+    EXPECT_FALSE(acOn.writeDc.has_value()) << "AC enable writes AC=100 without touching DC";
+    EXPECT_EQ(acOn.saveAc, std::optional<uint32_t>{0u}) << "AC enable records prior AC=0";
+    EXPECT_FALSE(acOn.saveDc.has_value()) << "AC enable records prior AC=0";
+    EXPECT_TRUE(acOn.NeedsApply()) << "AC enable records prior AC=0";
 
     // Restoring after restart when saved AC threshold is reloaded.
     const auto acOff = PlanEnergySaver({.on = false, .onAc = true, .curAc = 100, .curDc = 30, .savedAc = 0u});
-    ok &= Check(acOff.writeAc == 0u && !acOff.writeDc.has_value(), "AC disable restores saved AC=0 and leaves DC=30");
-    ok &= Check(acOff.clearAc && !acOff.clearDc && acOff.NeedsApply(), "AC disable clears saved AC entry");
+    EXPECT_EQ(acOff.writeAc, std::optional<uint32_t>{0u}) << "AC disable restores saved AC=0 and leaves DC=30";
+    EXPECT_FALSE(acOff.writeDc.has_value()) << "AC disable restores saved AC=0 and leaves DC=30";
+    EXPECT_TRUE(acOff.clearAc) << "AC disable clears saved AC entry";
+    EXPECT_FALSE(acOff.clearDc) << "AC disable clears saved AC entry";
+    EXPECT_TRUE(acOff.NeedsApply()) << "AC disable clears saved AC entry";
 
     // On battery (DC): preserves custom threshold 30 across toggle/restart.
     const auto dcOn = PlanEnergySaver({.on = true, .onAc = false, .curAc = 0, .curDc = 30});
-    ok &= Check(dcOn.writeDc == 100u && !dcOn.writeAc.has_value(), "DC enable writes DC=100 without touching AC");
-    ok &= Check(dcOn.saveDc == 30u && !dcOn.saveAc.has_value(), "DC enable saves custom DC=30");
+    EXPECT_EQ(dcOn.writeDc, std::optional<uint32_t>{100u}) << "DC enable writes DC=100 without touching AC";
+    EXPECT_FALSE(dcOn.writeAc.has_value()) << "DC enable writes DC=100 without touching AC";
+    EXPECT_EQ(dcOn.saveDc, std::optional<uint32_t>{30u}) << "DC enable saves custom DC=30";
+    EXPECT_FALSE(dcOn.saveAc.has_value()) << "DC enable saves custom DC=30";
 
     // Turned on while on DC, then plugged into AC before turning off: restores DC=30 cleanly.
     const auto dcToAcOff = PlanEnergySaver({.on = false, .onAc = true, .curAc = 0, .curDc = 100, .savedDc = 30u});
-    ok &= Check(dcToAcOff.writeDc == 30u && !dcToAcOff.writeAc.has_value(), "disable after DC->AC switch restores DC=30");
-    ok &= Check(dcToAcOff.clearDc && !dcToAcOff.clearAc, "disable after DC->AC switch clears saved DC entry");
+    EXPECT_EQ(dcToAcOff.writeDc, std::optional<uint32_t>{30u}) << "disable after DC->AC switch restores DC=30";
+    EXPECT_FALSE(dcToAcOff.writeAc.has_value()) << "disable after DC->AC switch restores DC=30";
+    EXPECT_TRUE(dcToAcOff.clearDc) << "disable after DC->AC switch clears saved DC entry";
+    EXPECT_FALSE(dcToAcOff.clearAc) << "disable after DC->AC switch clears saved DC entry";
 
     // Already off with custom DC threshold and no saved state: no-op (does not clobber 30 with 20).
     const auto noopOff = PlanEnergySaver({.on = false, .onAc = false, .curAc = 0, .curDc = 30});
-    ok &= Check(!noopOff.NeedsApply() && !noopOff.writeDc.has_value() && !noopOff.writeAc.has_value(),
-                "disable when already off does not mutate custom threshold");
+    EXPECT_FALSE(noopOff.NeedsApply()) << "disable when already off does not mutate custom threshold";
+    EXPECT_FALSE(noopOff.writeDc.has_value()) << "disable when already off does not mutate custom threshold";
+    EXPECT_FALSE(noopOff.writeAc.has_value()) << "disable when already off does not mutate custom threshold";
 
     // Externally enabled on AC without saved entry: falls back to scheme AC default (0), not DC default (20).
     const auto fallbackAcOff = PlanEnergySaver({.on = false, .onAc = true, .curAc = 100, .curDc = 30, .defaultAc = 0, .defaultDc = 30});
-    ok &= Check(fallbackAcOff.writeAc == 0u && !fallbackAcOff.writeDc.has_value(), "AC disable without saved entry restores AC default 0");
+    EXPECT_EQ(fallbackAcOff.writeAc, std::optional<uint32_t>{0u}) << "AC disable without saved entry restores AC default 0";
+    EXPECT_FALSE(fallbackAcOff.writeDc.has_value()) << "AC disable without saved entry restores AC default 0";
 
     // Repeated enable while already at 100 with saved state: preserves original saved threshold and avoids redundant apply.
     const auto repeatOn = PlanEnergySaver({.on = true, .onAc = false, .curAc = 0, .curDc = 100, .savedDc = 30u});
-    ok &= Check(!repeatOn.saveDc.has_value() && !repeatOn.NeedsApply(), "repeated DC enable does not overwrite saved=30");
-    return ok;
+    EXPECT_FALSE(repeatOn.saveDc.has_value()) << "repeated DC enable does not overwrite saved=30";
+    EXPECT_FALSE(repeatOn.NeedsApply()) << "repeated DC enable does not overwrite saved=30";
+}
+
+TEST(QuickTogglesTest, StatusToggles)
+{
+    EXPECT_EQ(ParseAirplaneRadioState(S_OK, 1, S_OK, 0), std::optional<bool>{true}) << "systemRadiosEnabled=0 parses as airplane mode ON";
+    EXPECT_EQ(ParseAirplaneRadioState(S_OK, 1, S_OK, 1), std::optional<bool>{false}) << "systemRadiosEnabled=1 parses as airplane mode OFF";
+    EXPECT_FALSE(ParseAirplaneRadioState(S_OK, 0, S_OK, 0).has_value()) << "unsupported radio manager returns nullopt";
+    EXPECT_FALSE(ParseAirplaneRadioState(E_FAIL, 1, S_OK, 0).has_value()) << "failed IsRMSupported returns nullopt";
+    EXPECT_FALSE(ParseAirplaneRadioState(S_OK, 1, E_FAIL, 0).has_value()) << "failed GetSystemRadioState returns nullopt";
+
+    EXPECT_FALSE(IsQuietProfileActive(L"")) << "empty quiet profile is not active";
+    EXPECT_FALSE(IsQuietProfileActive(L"Microsoft.QuietHoursProfile.Unrestricted")) << "Unrestricted profile is not active";
+    EXPECT_TRUE(IsQuietProfileActive(L"Microsoft.QuietHoursProfile.AlarmsOnly")) << "AlarmsOnly profile is active";
+    EXPECT_TRUE(IsQuietProfileActive(L"Microsoft.QuietHoursProfile.PriorityOnly")) << "PriorityOnly profile is active";
 }
 
 } // namespace
-
-// Only the record's encoding and energy-saver planning: what this PC's switches are set to is not the tests' business.
-int main()
-{
-    const bool ok = CheckNightLightEncoding() && CheckEnergySaverPlanning();
-    if (!ok)
-        return 1;
-    std::cout << "quick_toggles tests passed\n";
-    return 0;
-}

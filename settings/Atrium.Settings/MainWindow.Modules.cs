@@ -1,6 +1,5 @@
 using System.Numerics;
 using System.Runtime.InteropServices.WindowsRuntime;
-using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -76,7 +75,8 @@ public sealed partial class MainWindow
 
     private void OnModuleStageSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (Math.Abs(e.NewSize.Width - e.PreviousSize.Width) + Math.Abs(e.NewSize.Height - e.PreviousSize.Height) > 0.5) SceneFor(_page)?.Resize();
+        if (Math.Abs(e.NewSize.Width - e.PreviousSize.Width) + Math.Abs(e.NewSize.Height - e.PreviousSize.Height) > 0.5)
+            SceneFor(MaterialScenePage >= 0 ? MaterialScenePage : _page)?.Resize();
     }
 
     // The bar preview's apps whose icons are read.
@@ -120,43 +120,6 @@ public sealed partial class MainWindow
     // motion::Approach: closes the share `rate` of the distance per second, whatever the frame time.
     private static double Approach(double v, double target, double dtMs, double rate) => v + (target - v) * (1 - Math.Exp(-dtMs / 1000 * rate));
 
-    // ---- The popups' ink (Theme::For) over light glass (dark ink) or dark glass ----
-
-    private sealed class PanelInk
-    {
-        public readonly SolidColorBrush Text = new(), Sub = new(), Faint = new(), Hover = new(), Divider = new(), Card = new(), Border = new(),
-                                        Wash45 = new(), Search = new(), Track = new(), Quiet = new(), Level = new(), OnFill = new(),
-                                        Disabled = new(), DisabledTrack = new(), DisabledGlyph = new(), Chevron = new(), Ring = new();
-        public bool? Dark;
-
-        public static Color A(Color c, double a) => Color.FromArgb((byte)Math.Round(c.A * Math.Clamp(a, 0, 1)), c.R, c.G, c.B);
-
-        public void Set(bool dark)
-        {
-            if (Dark == dark) return;
-            Dark = dark;
-            Color ink = dark ? Color.FromArgb(255, 0x11, 0x13, 0x17) : Colors.White, wash = dark ? Colors.Black : Colors.White;
-            Text.Color = A(ink, dark ? 0.92 : 0.96);
-            Sub.Color = A(ink, dark ? 0.66 : 0.76);
-            Faint.Color = A(ink, dark ? 0.46 : 0.56);
-            Hover.Color = A(wash, dark ? 0.10 : 0.20);
-            Divider.Color = A(wash, dark ? 0.12 : 0.24);
-            Card.Color = A(wash, dark ? 0.05 : 0.08);
-            Border.Color = A(wash, dark ? 0.10 : 0.30);
-            Wash45.Color = A(Hover.Color, 0.45);
-            Search.Color = A(Card.Color, 0.6);
-            Track.Color = A(Text.Color, 0.14);
-            Quiet.Color = A(Text.Color, 0.16);
-            Ring.Color = A(Text.Color, 0.18);
-            Level.Color = A(Text.Color, 0.9);
-            OnFill.Color = dark ? Color.FromArgb(247, 255, 255, 255) : Color.FromArgb(247, 18, 18, 23);
-            Disabled.Color = A(Text.Color, 0.4);
-            DisabledTrack.Color = A(Text.Color, 0.08);
-            DisabledGlyph.Color = A(Text.Color, 0.35);
-            Chevron.Color = A(Text.Color, 0.08);
-        }
-    }
-
     private static readonly SolidColorBrush AccentBrush = new(Color.FromArgb(255, 0x0A, 0x84, 0xFF));
     private static readonly SolidColorBrush WhiteInk = new(Color.FromArgb(250, 255, 255, 255));
 
@@ -175,15 +138,11 @@ public sealed partial class MainWindow
         FontFamily = (FontFamily)Application.Current.Resources[bold ? "TitleFont" : "TextFont"],
     };
 
-    private static TextBlock Symbol(string glyph, double size, Brush brush) => new()
+    private static IconView Symbol(Icon icon, IconSize size, Brush brush) => new()
     {
-        Text = glyph,
-        FontSize = size,
+        Icon = icon,
+        Size = size,
         Foreground = brush,
-        TextAlignment = TextAlignment.Center,
-        IsTextScaleFactorEnabled = false,
-        IsHitTestVisible = false,
-        FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
     };
 
     // In the box (x, y, w, h): one line centred on its height (DWrite's centred paragraph); wrapping
@@ -218,21 +177,15 @@ public sealed partial class MainWindow
     }
 
     // A tile's icon, drawn here: a rounded square in its colour, its symbol in white.
-    private static Grid DrawnIcon(string glyph, uint top, uint bottom)
+    private static Grid DrawnIcon(Icon icon, uint top, uint bottom)
     {
         static Color Rgb(uint c) => Color.FromArgb(255, (byte)(c >> 16), (byte)(c >> 8), (byte)c);
         var fill = new LinearGradientBrush { StartPoint = new Point(0.5, 0), EndPoint = new Point(0.5, 1) };
         fill.GradientStops.Add(new GradientStop { Color = Rgb(top), Offset = 0 });
         fill.GradientStops.Add(new GradientStop { Color = Rgb(bottom), Offset = 1 });
         var g = new Grid { Width = 40, Height = 40, IsHitTestVisible = false };
-        g.Children.Add(new Border { Background = fill, CornerRadius = new CornerRadius(10) });
-        g.Children.Add(new FontIcon
-        {
-            Glyph = glyph,
-            FontSize = 19,
-            Foreground = WhiteInk,
-            FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
-        });
+        g.Children.Add(new Border { Background = fill, CornerRadius = new CornerRadius(12) });
+        g.Children.Add(new IconView { Icon = icon, Size = IconSize.Md, Foreground = WhiteInk });
         return g;
     }
 
@@ -241,8 +194,9 @@ public sealed partial class MainWindow
 
     // ---- A page's scene: the picture, the bar and the popup above it ----
 
+    // Material: the bar's (the first tile); PopupMaterial: the popup's pieces.
     private sealed record GlassJob(int Id, double W, double H, double Rs, bool Low, double Scale, Lazy<Photo> Photo, int PhotoGeneration, BarSettings Material,
-                                   GlassTile[] Tiles, object State);
+                                   BarSettings PopupMaterial, GlassTile[] Tiles, object State);
     private sealed record GlassFrame(int Id, GlassTile[] Tiles, GlassOverlay[] Overlays, double Rs, bool Low, double Ms, object State);
 
     private abstract class ModuleScene
@@ -270,6 +224,7 @@ public sealed partial class MainWindow
         protected double Now { get; set; }
         protected bool Ticking { get; private set; }
         private bool _open, _popPending;
+        private Microsoft.UI.Dispatching.DispatcherQueueTimer? _replayTimer;
         private long _last;
         private int _posted, _applied;
         private string _postedKey = "";
@@ -315,8 +270,10 @@ public sealed partial class MainWindow
         protected virtual void Paused() { }
         protected virtual void Resumed() { }
         protected virtual StatusLook BarStatus() => StatusLook.Current();
+        protected virtual MaterialSurface Surface => MaterialSurface.Global; // whose material the popup's glass takes
 
         protected bool HasFrame => _shown != null;
+        protected bool OnMaterialPage => M._page == MaterialPage; // lent to the material page: its popup is shown regardless
         protected double BarHeight => M.CurrentSettings.Height;
         protected double Radius => Math.Clamp(M.CurrentSettings.CornerRadius, 8, Math.Max(8, M.CurrentSettings.Height / 2));
         protected double PopupBottom => Bar!.BarY - PopupGap * S;
@@ -348,7 +305,15 @@ public sealed partial class MainWindow
             if (Fit()) Kick();
         }
 
-        public void Leave() { if (!Active) return; Active = false; StopTicking(); Left(); }
+        public void Leave()
+        {
+            _replayTimer?.Stop();
+            _replayTimer = null;
+            if (!Active) return;
+            Active = false;
+            StopTicking();
+            Left();
+        }
         public void Stop() { Leave(); _worker.Stop(); }
         public void Resize() { if (!Active) return; _postedKey = ""; if (Fit()) Kick(); }
 
@@ -471,11 +436,13 @@ public sealed partial class MainWindow
             double rs = Math.Clamp(M.Content.XamlRoot?.RasterizationScale ?? 1, 1, 2);
             if (moving && !_postedLow) _motion = 1; // a motion starts on the smaller one: the first frames come at once
             double r = moving ? rs * MotionScales[_motion] : rs;
-            string key = string.Join(";", all) + $"|{r}|{W}x{H}|{Photo.Generation}|{GlassSpec.For(M.CurrentSettings, S * rs)}";
+            var bar = M.CurrentSettings.ForSurface(MaterialSurface.Taskbar);
+            var popup = M.CurrentSettings.ForSurface(Surface);
+            string key = string.Join(";", all) + $"|{r}|{W}x{H}|{Photo.Generation}|{GlassSpec.For(bar, S * rs)}|{GlassSpec.For(popup, S * rs)}";
             if (key == _postedKey) return;
             _postedKey = key;
             _postedLow = moving;
-            _worker.Post(new GlassJob(++_posted, W, H, r, moving, S, Photo.Capture(), Photo.Generation, M.CurrentSettings.Clone(), all, (Bar, state)));
+            _worker.Post(new GlassJob(++_posted, W, H, r, moving, S, Photo.Capture(), Photo.Generation, bar, popup, all, (Bar, state)));
         }
 
         private void Render(GlassJob j)
@@ -483,14 +450,14 @@ public sealed partial class MainWindow
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
             if (Picture(j, j.Rs) is not { } picture) { M.DispatcherQueue.TryEnqueue(() => RenderFailed(j)); return; }
             var (bg, key) = picture;
-            var spec = GlassSpec.For(j.Material, j.Scale * j.Rs);
             var next = new Dictionary<(GlassTile, GlassSpec, string), GlassOverlay>();
             var overlays = new GlassOverlay[j.Tiles.Length];
             for (int i = 0; i < j.Tiles.Length; i++)
             {
-                var k = (j.Tiles[i], spec, key);
+                var material = i == 0 ? j.Material : j.PopupMaterial;
+                var k = (j.Tiles[i], GlassSpec.For(material, j.Scale * j.Rs), key);
                 if (!_cache.TryGetValue(k, out var o) && !_warm.TryGetValue(k, out o))
-                    o = GlassRenderer.CardOverlays(bg, j.Material, j.Rs, [j.Tiles[i]], j.Scale)[0];
+                    o = GlassRenderer.CardOverlays(bg, material, j.Rs, [j.Tiles[i]], j.Scale)[0];
                 overlays[i] = next[k] = o;
             }
             _cache = next;
@@ -618,7 +585,7 @@ public sealed partial class MainWindow
                 ClockX = Slot(a.ClockX, b.ClockX),
                 ClockW = Mix(a.ClockW, b.ClockW),
                 SepX = Slot(a.SepX, b.SepX),
-                StartX = Mix(a.StartX, b.StartX),
+                StartX = Slot(a.StartX, b.StartX),
                 TrayX = Slot(a.TrayX, b.TrayX),
                 ImeX = Slot(a.ImeX, b.ImeX),
                 StatusX = Slot(a.StatusX, b.StatusX),
@@ -626,6 +593,7 @@ public sealed partial class MainWindow
                 LaunchX = Slot(a.LaunchX, b.LaunchX),
                 MusicX = Slot(a.MusicX, b.MusicX),
                 StacksX = Slot(a.StacksX, b.StacksX),
+                SpotlightX = Slot(a.SpotlightX, b.SpotlightX),
                 StatusExtra = Mix(a.StatusExtra, b.StatusExtra),
             };
         }
@@ -663,14 +631,16 @@ public sealed partial class MainWindow
         // The popup closes and opens again (a choice of where it opens): `between` runs while it is away.
         protected void Replay(Action between)
         {
-            if (!_open || !HasFrame) { between(); return; }
+            _replayTimer?.Stop();
+            if (!_open || !HasFrame) { _replayTimer = null; between(); return; }
             PopOut();
-            var timer = M.DispatcherQueue.CreateTimer();
+            var timer = _replayTimer = M.DispatcherQueue.CreateTimer();
             timer.Interval = TimeSpan.FromMilliseconds(160);
             timer.IsRepeating = false;
             timer.Tick += (_, _) =>
             {
-                if (M._updatesClosed) return;
+                if (!ReferenceEquals(_replayTimer, timer) || !Active || M._session.Closed) return;
+                _replayTimer = null;
                 between();
                 _postedKey = "";
                 if (Active && _open) PopIn();
@@ -701,14 +671,14 @@ public sealed partial class MainWindow
 
     private sealed class TrayScene : ModuleScene
     {
-        private const double Cell = 40, IconSize = 20, Air = (Cell - IconSize) / 2, Split = 14, FooterH = 24;
+        private const double Cell = 40, MarkSize = 20, Air = (Cell - MarkSize) / 2, Split = Design.SpaceM, FooterH = Design.ControlButtonHeightSmall;
         private const int Count = 13, ColsN = 5, RowsN = 3; // TrayPanel::Cols: 13 icons in rows of 5, 5 and 3
-        private static readonly string[] Glyphs = ["\uE753", "\uE702", "\uEA18", "\uE88E", "\uE8BD", "\uE7F4"];
+        private static readonly Icon[] TrayIcons = [Icon.Cloud, Icon.Bluetooth, Icon.Shield, Icon.Usb, Icon.Message, Icon.DeviceDesktop];
         private readonly PanelInk _ink = new();
         private readonly FrameworkElement?[] _items = new FrameworkElement?[Count];
         private readonly Rectangle _divider = new() { IsHitTestVisible = false };
-        private readonly TextBlock _count, _system;
-        private readonly Border _button;
+        private readonly TextBlock _count;
+        private readonly FrameworkElement _button;
         private double _opened = double.MaxValue;
 
         private sealed record Frame(double Left, double Top);
@@ -716,12 +686,13 @@ public sealed partial class MainWindow
         public TrayScene(MainWindow m) : base(m, m.TrayStage, m.TrayCanvas)
         {
             _divider.Fill = _ink.Divider;
-            _count = Words(12, _ink.Sub);
+            _count = Words(Design.TypeFootnote, _ink.Sub);
             _count.Text = Loc.F("{0} icons", Count);
-            _button = Plate(_ink.Wash45, 12);
-            _system = Words(11.5, _ink.Text, false, TextAlignment.Center);
-            _system.Text = Loc.T("System tray");
-            foreach (var e in new UIElement[] { _divider, _count, _button, _system }) Marks.Children.Add(e);
+            _button = SceneKit.Button(_ink, Loc.T("System tray"), style: KitStyle.Tinted, compact: true);
+            foreach (var e in new UIElement[] { _divider, _count, _button })
+            {
+                Marks.Children.Add(e);
+            }
         }
 
         private double Margin => Math.Clamp(Radius * 0.65, 14, 22);
@@ -754,7 +725,9 @@ public sealed partial class MainWindow
                 if (_items[i] == null || (_items[i] is Image) != app)
                 {
                     if (_items[i] != null) Marks.Children.Remove(_items[i]);
-                    _items[i] = app ? new Image { Stretch = Stretch.Uniform, IsHitTestVisible = false } : Symbol(Glyphs[i / 2 % Glyphs.Length], 16, _ink.Text);
+                    _items[i] = app
+                        ? new Image { Stretch = Stretch.Uniform, IsHitTestVisible = false }
+                        : Symbol(TrayIcons[i / 2 % TrayIcons.Length], IconSize.Sm, _ink.Text);
                     Marks.Children.Add(_items[i]);
                 }
                 var item = _items[i]!;
@@ -764,17 +737,15 @@ public sealed partial class MainWindow
                 double e = Motion.EaseOut((Now - _opened - 14 * Math.Min(i, 18)) / 240);
                 if (e < 1) moving = true;
                 cy += 6 * (1 - e);
-                if (item is TextBlock t) Box(t, cx - IconSize / 2, cy - IconSize / 2, IconSize, IconSize);
-                else Put(item, cx - IconSize / 2, cy - IconSize / 2, IconSize, IconSize);
+                Put(item, cx - MarkSize / 2, cy - MarkSize / 2, MarkSize, MarkSize);
                 item.Opacity = e;
             }
             // Below them: the count, and the system's own tray.
             double footTop = h - m - FooterH, divider = footTop - Split;
             Put(_divider, m, divider, w - 2 * m, 1);
-            double bw = TextWidth(Loc.T("System tray"), 11.5) + 20;
+            double bw = SceneKit.ButtonWidth(Loc.T("System tray"), compact: true, style: KitStyle.Tinted);
             Box(_count, m, footTop, w - m - bw - 10 - m, FooterH);
             Put(_button, w - m - bw, footTop, bw, FooterH);
-            Box(_system, w - m - bw, footTop, bw, FooterH);
             return moving;
         }
     }

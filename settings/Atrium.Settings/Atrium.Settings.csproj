@@ -19,14 +19,15 @@
     <!-- CsWinRT generates the marshalling for collections bound to XAML (CsWinRT1030). -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
+    <AtriumDevelopment Condition="'$(AtriumDevelopment)' == '' and '$(Configuration)' == 'Release'">false</AtriumDevelopment>
     <AtriumDevelopment Condition="'$(AtriumDevelopment)' == ''">true</AtriumDevelopment>
     <DefineConstants Condition="'$(AtriumDevelopment)' == 'true'">$(DefineConstants);ATRIUM_DEVELOPMENT</DefineConstants>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>..\..\assets\atrium.ico</ApplicationIcon>
-    <Version>3.1.1</Version>
+    <Version>3.3.0</Version>
     <Product>Atrium Plus</Product>
     <Copyright>MIT License</Copyright>
-    <SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
+    <SatelliteResourceLanguages>zh-Hans;en;ru;tr</SatelliteResourceLanguages>
   </PropertyGroup>
 
   <ItemGroup>
@@ -39,8 +40,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Content Include="..\..\assets\atrium.ico" Link="Assets\atrium.ico" CopyToOutputDirectory="PreserveNewest" />
     <EmbeddedResource Include="..\..\assets\finder\foreground.png" LogicalName="Finder.foreground.png" />
+    <Content Include="..\..\assets\atrium.ico" Link="Assets\atrium.ico" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\assets\atrium-256.png" Link="Assets\atrium-256.png" CopyToOutputDirectory="PreserveNewest" />
     <!-- The Stage Manager page's windows and icons (drawn by the export-stage-art option of a development build). -->
     <!-- The icons of the apps the notification sources and the players lists name (assets/apps/README.md). -->

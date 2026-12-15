@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -34,6 +36,26 @@ Require(parsed.NearEnter == 40 && parsed.NearLeave == 4,
 Require(BarSettings.FromJson(JsonNode.Parse("""{"nearLeave":4}""")!.AsObject(), new()).NearLeave == 4,
     "A partial four-DIP leave update must not be replaced with the default forty-eight.");
 Require(BarSettings.FromJson([], new()).SameAs(new()), "Old files must receive display defaults.");
+var legacySpotlight = BarSettings.FromJson(new JsonObject { ["spotlight"] = false }, new());
+Require(!legacySpotlight.Spotlight && legacySpotlight.ShowSpotlight && !legacySpotlight.SpotlightOnTaskbar,
+    "Upgrades must keep disabled Spotlight shortcuts off.");
+foreach (string shortcut in new[] { "alt+space", "ctrl+space", "off" })
+{
+    var search = new BarSettings { Spotlight = true, ShowSpotlight = false, SpotlightShortcut = shortcut };
+    var restored = BarSettings.FromJson(search.ToJson(), new());
+    Require(restored.Spotlight && !restored.SpotlightOnTaskbar && restored.SpotlightShortcut == shortcut,
+        "Hiding the Spotlight taskbar icon must preserve the shortcut.");
+}
+var disabledLaunchpad = BarSettings.FromJson(new JsonObject { ["launchpad"] = false }, new());
+Require(!disabledLaunchpad.Launchpad && disabledLaunchpad.ShowLaunchpad && !disabledLaunchpad.LaunchpadOnTaskbar,
+    "Disabling Launchpad must hide its taskbar entry while preserving the taskbar preference.");
+foreach (string shortcut in new[] { "alt+backquote", "alt+l", "off" })
+{
+    var lp = new BarSettings { Launchpad = true, ShowLaunchpad = false, LaunchpadShortcut = shortcut };
+    var restored = BarSettings.FromJson(lp.ToJson(), new());
+    Require(restored.Launchpad && !restored.LaunchpadOnTaskbar && restored.LaunchpadShortcut == shortcut,
+        "Hiding the Launchpad taskbar icon must preserve the shortcut.");
+}
 Require(new BarSettings().ImeStatus, "The input method status is on by default.");
 var imeOff = BarSettings.FromJson(JsonNode.Parse("""{"imeStatus":false}""")!.AsObject(), new());
 Require(!imeOff.ImeStatus && !new BarSettings().SameAs(imeOff) && !BarSettings.FromJson(imeOff.ToJson(), new()).ImeStatus,
@@ -51,6 +73,13 @@ parsed = BarSettings.FromJson(JsonNode.Parse("""{"hoverRise":true}""")!.AsObject
 Require(parsed.HoverRise && parsed.Magnify == settings.Magnify, "Hover rise must toggle without changing icon magnification.");
 Require(BarSettings.FromJson([], new()).StartStatus && BarSettings.FromJson([], new()).StartTray,
     "Old files must keep the start menu's status and tray buttons.");
+Require(new BarSettings().ShowStart && !new BarSettings().StartHideLabels && !new BarSettings().LaunchpadHideLabels,
+    "Start button is on by default and label hiding is off by default.");
+parsed = BarSettings.FromJson(
+    JsonNode.Parse("""{"showStart":false,"startHideLabels":true,"launchpadHideLabels":true}""")!.AsObject(), new());
+Require(!parsed.ShowStart && parsed.StartHideLabels && parsed.LaunchpadHideLabels &&
+        BarSettings.FromJson(parsed.ToJson(), new()).SameAs(parsed) && !new BarSettings().SameAs(parsed),
+    "Start visibility and label hiding options must survive a round trip and mark the settings dirty.");
 parsed = BarSettings.FromJson(JsonNode.Parse("""{"startStatus":false}""")!.AsObject(), new());
 Require(!parsed.StartStatus && parsed.StartTray && BarSettings.FromJson(parsed.ToJson(), new()).SameAs(parsed),
     "The start menu's status buttons must turn off on their own and survive a round trip.");
@@ -64,7 +93,22 @@ var visibleOff = BarSettings.FromJson(JsonNode.Parse("""{"barReserve":false,"bar
 Require(new BarSettings().BarReserve && new BarSettings().BarFullscreenHide && !visibleOff.BarReserve && !visibleOff.BarFullscreenHide &&
         BarSettings.FromJson(visibleOff.ToJson(), new()) is { BarReserve: false, BarFullscreenHide: false } && !new BarSettings().SameAs(visibleOff),
     "The always-shown bar keeps room and hides for full-screen apps by default; both off survive a round trip and mark the settings dirty.");
+var dodgeOn = BarSettings.FromJson(JsonNode.Parse("""{"barDodge":true}""")!.AsObject(), new());
+Require(!new BarSettings().BarDodge && dodgeOn.BarDodge &&
+        BarSettings.FromJson(dodgeOn.ToJson(), new()).BarDodge && !new BarSettings().SameAs(dodgeOn) &&
+        BarSettings.FromJson(JsonNode.Parse("""{"autoHide":"dodge"}""")!.AsObject(), new()) is { AutoHide: "fullscreen", BarDodge: true } &&
+        BarSettings.FromJson(JsonNode.Parse("""{"autoHide":"__invalid__"}""")!.AsObject(), new()) is { AutoHide: "fullscreen", BarDodge: false },
+    "BarDodge defaults off, survives a round trip, marks settings dirty, and migrates legacy autoHide dodge.");
 var peekOff = BarSettings.FromJson(JsonNode.Parse("""{"windowPeek":false}""")!.AsObject(), new());
+Require(new BarSettings().TaskbarAppVolumeStep == 2 && BarSettings.FromJson([], new()).TaskbarAppVolumeStep == 2,
+    "Taskbar app volume uses a two-point step for new and existing settings.");
+var appVolumeStep = BarSettings.FromJson(JsonNode.Parse("""{"taskbarAppVolumeStep":7}""")!.AsObject(), new());
+Require(appVolumeStep.TaskbarAppVolumeStep == 7 && BarSettings.FromJson(appVolumeStep.ToJson(), new()).TaskbarAppVolumeStep == 7 &&
+    !new BarSettings().SameAs(appVolumeStep), "Custom app-volume steps survive round trips and mark settings dirty.");
+Require(BarSettings.FromJson(JsonNode.Parse("""{"taskbarAppVolumeStep":2.5}""")!.AsObject(), new()).TaskbarAppVolumeStep == 3 &&
+    BarSettings.FromJson(JsonNode.Parse("""{"taskbarAppVolumeStep":0}""")!.AsObject(), new()).TaskbarAppVolumeStep == 1 &&
+    BarSettings.FromJson(JsonNode.Parse("""{"taskbarAppVolumeStep":30}""")!.AsObject(), new()).TaskbarAppVolumeStep == 20,
+    "App-volume steps round consistently and stay in the supported range.");
 Require(new BarSettings().WindowPeek && !peekOff.WindowPeek && !BarSettings.FromJson(peekOff.ToJson(), new()).WindowPeek && !new BarSettings().SameAs(peekOff),
     "Peeking at windows is on by default, and off survives a round trip and marks the settings dirty.");
 parsed = BarSettings.FromJson(JsonNode.Parse("""{"stageMinimize":true}""")!.AsObject(), new());
@@ -80,12 +124,40 @@ var closeOff = BarSettings.FromJson(JsonNode.Parse("""{"stageCloseButton":false}
 Require(new BarSettings().StageCloseButton && !closeOff.StageCloseButton && !BarSettings.FromJson(closeOff.ToJson(), new()).StageCloseButton &&
         !new BarSettings().SameAs(closeOff),
     "The Stage Manager cards' close button is on by default, and off survives a round trip.");
+var scrollWrapOff = BarSettings.FromJson(JsonNode.Parse("""{"stageScrollWrap":false}""")!.AsObject(), new());
+Require(new BarSettings().StageScrollWrap && BarSettings.FromJson([], new()).StageScrollWrap &&
+        !scrollWrapOff.StageScrollWrap && !BarSettings.FromJson(scrollWrapOff.ToJson(), new()).StageScrollWrap &&
+        !BarSettings.FromJson([], scrollWrapOff).StageScrollWrap &&
+        !BarSettings.FromJson(JsonNode.Parse("""{"stageScrollWrap":"bad"}""")!.AsObject(), scrollWrapOff).StageScrollWrap &&
+        !new BarSettings().SameAs(scrollWrapOff),
+    "Stage Manager strip scroll wrap is on by default, and off survives round trips, partial updates, and malformed values.");
+var notFullscreenOff = BarSettings.FromJson(JsonNode.Parse("""{"stageNotFullscreen":false}""")!.AsObject(), new());
+Require(new BarSettings().StageNotFullscreen && BarSettings.FromJson([], new()).StageNotFullscreen &&
+        !notFullscreenOff.StageNotFullscreen && !BarSettings.FromJson(notFullscreenOff.ToJson(), new()).StageNotFullscreen &&
+        !BarSettings.FromJson([], notFullscreenOff).StageNotFullscreen &&
+        !BarSettings.FromJson(JsonNode.Parse("""{"stageNotFullscreen":"bad"}""")!.AsObject(), notFullscreenOff).StageNotFullscreen &&
+        !new BarSettings().SameAs(notFullscreenOff),
+    "Stage Manager's flight layer stays clear of full-screen detection by default, and off survives round trips, partial updates, and malformed values.");
 var dragMergeOff = BarSettings.FromJson(JsonNode.Parse("""{"stageDragMerge":false}""")!.AsObject(), new());
 Require(!dragMergeOff.StageDragMerge && !BarSettings.FromJson(dragMergeOff.ToJson(), new()).StageDragMerge &&
         !BarSettings.FromJson([], dragMergeOff).StageDragMerge &&
         !BarSettings.FromJson(JsonNode.Parse("""{"stageDragMerge":"bad"}""")!.AsObject(), dragMergeOff).StageDragMerge &&
         !new BarSettings().SameAs(dragMergeOff),
-    "Turning Stage Manager drag merge off must survive round trips, partial updates, malformed values and mark settings dirty.");
+    "Stage Manager drag-to-group off survives round trips, partial updates, and malformed values.");
+var pauseDuringGamesOn = BarSettings.FromJson(JsonNode.Parse("""{"pauseDuringGames":true}""")!.AsObject(), new());
+Require(!new BarSettings().PauseDuringGames && !BarSettings.FromJson([], new()).PauseDuringGames &&
+        pauseDuringGamesOn.PauseDuringGames &&
+        BarSettings.FromJson(pauseDuringGamesOn.ToJson(), new()).PauseDuringGames &&
+        BarSettings.FromJson([], pauseDuringGamesOn).PauseDuringGames &&
+        BarSettings.FromJson(JsonNode.Parse("""{"pauseDuringGames":"bad"}""")!.AsObject(), pauseDuringGamesOn).PauseDuringGames &&
+        !new BarSettings().SameAs(pauseDuringGamesOn),
+    "PauseDuringGames defaults off and survives round trips, partial updates, malformed values, and dirty comparison.");
+var wechatDbOn = BarSettings.FromJson(JsonNode.Parse("""{"wechatReadDb":true}""")!.AsObject(), new());
+Require(!new BarSettings().WeChatReadDb && !BarSettings.FromJson([], new()).WeChatReadDb && wechatDbOn.WeChatReadDb &&
+        BarSettings.FromJson(wechatDbOn.ToJson(), new()).WeChatReadDb && !new BarSettings().SameAs(wechatDbOn) &&
+        BarSettings.FromJson([], wechatDbOn).WeChatReadDb &&
+        BarSettings.FromJson(JsonNode.Parse("""{"wechatReadDb":"bad"}""")!.AsObject(), wechatDbOn).WeChatReadDb,
+    "WeChatReadDb defaults off, survives round trips, partial updates, malformed values, and marks settings dirty.");
 var excludedDefault = new BarSettings();
 Require(excludedDefault.StageExcluded.SequenceEqual(BarSettings.StageExcludedDefaults) &&
         excludedDefault.StageExcluded.Contains("snippingtool.exe") && excludedDefault.StageExcluded.Contains("microsoft.screensketch_") &&
@@ -109,6 +181,19 @@ Require(!new BarSettings().ShowDesktop && BarSettings.FromJson(JsonNode.Parse(""
     "The Show Desktop slot is off by default and turning it on is saved.");
 Require(new BarSettings().TrayHost && BarSettings.FromJson([], new()).TrayHost, "Atrium hosts the tray icons unless turned off.");
 {
+    const string ManualLocJson = """
+        {"widgetLocationMode":"manual","widgetLocationCountry":"Japan","widgetLocationRegion":"Tokyo","widgetLocationCity":"Tokyo",
+        "widgetLocationCoords":"35.6762,139.6503","widgetLocationTimezone":"Tokyo Standard Time"}
+        """;
+    var locManual = BarSettings.FromJson(JsonNode.Parse(ManualLocJson)!.AsObject(), new());
+    Require(new BarSettings().WidgetLocationMode == "auto" && locManual.WidgetLocationMode == "manual" &&
+            locManual.WidgetLocationCity == "Tokyo" && locManual.WidgetLocationCoords == "35.6762,139.6503" &&
+            locManual.WidgetLocationTimezone == "Tokyo Standard Time" &&
+            BarSettings.FromJson(locManual.ToJson(), new()).SameAs(locManual) && !new BarSettings().SameAs(locManual) &&
+            BarSettings.FromJson(JsonNode.Parse("""{"widgetLocationMode":"__bad__"}""")!.AsObject(), locManual).WidgetLocationMode == "auto",
+        "Widget location settings default to auto, survive round trips, mark settings dirty, and clamp invalid modes.");
+}
+{
     var old = BarSettings.FromJson([], new());
     var chosen = BarSettings.FromJson(
         JsonNode.Parse("""{"attentionLight":false,"attentionBounce":true,"barBadges":false,"startCentered":true,"startWithBar":true}""")!.AsObject(), new());
@@ -124,6 +209,24 @@ Require(!parsed.TrayHost && !BarSettings.FromJson(parsed.ToJson(), new()).TrayHo
 parsed = BarSettings.FromJson(JsonNode.Parse("""{"remoteVisible":true}""")!.AsObject(), new());
 Require(parsed.RemoteVisible && BarSettings.FromJson(parsed.ToJson(), new()).RemoteVisible && !new BarSettings().SameAs(parsed),
     "Remote-control mode must survive a round trip and mark the settings dirty.");
+Require(BarSettings.FromJson([], new()).MenuBarMonochrome, "Existing settings keep monochrome app icons.");
+var originalColors = new BarSettings { MenuBarMonochrome = false };
+Require(!originalColors.SameAs(new BarSettings()) && BarSettings.FromJson(originalColors.ToJson(), new()).SameAs(originalColors),
+    "Original menu bar icon colors mark the settings dirty and survive saving.");
+Require(!BarSettings.FromJson([], originalColors).MenuBarMonochrome, "Partial updates retain the menu bar icon choice.");
+Require(new BarSettings() is { RemoteAuto: true, RemoteVisible: false }, "Default to automatic remote compatibility.");
+foreach (string legacy in new[] { """{"rustDeskAuto":true}""", """{"uuAuto":true}""" })
+    Require(BarSettings.FromJson(JsonNode.Parse(legacy)!.AsObject(), new() { RemoteAuto = false }).RemoteAuto, "Migrate both detectors.");
+parsed = BarSettings.FromJson(JsonNode.Parse("""{"rustDeskAuto":false,"uuAuto":false}""")!.AsObject(), new());
+Require(!parsed.RemoteAuto && !parsed.RemoteVisible, "Preserve explicit off.");
+for (int bits = 0; bits < 4; bits++)
+{
+    var choice = new BarSettings { RemoteVisible = (bits & 1) != 0, RemoteAuto = (bits & 2) != 0 };
+    Require(BarSettings.FromJson(choice.ToJson(), new()).SameAs(choice), "Remote preferences round trip.");
+    var changed = BarSettings.FromJson(choice.ToJson(), new());
+    changed.RemoteAuto = !choice.RemoteAuto;
+    Require(!choice.SameAs(changed), "Track remote auto changes.");
+}
 parsed = BarSettings.FromJson(JsonNode.Parse("""{"showClockSeconds":true}""")!.AsObject(), new());
 Require(parsed.ShowClockSeconds && parsed.ShowClock &&
         BarSettings.FromJson(parsed.ToJson(), new()).SameAs(parsed) && !new BarSettings().SameAs(parsed),
@@ -151,8 +254,10 @@ Require(BarSettings.FromJson(JsonNode.Parse("""{"notifyPlacement":"bad"}""")!.As
 Require(BarSettings.FromJson(JsonNode.Parse("""{"notifyPlacement":false}""")!.AsObject(), settings).NotifyPlacement == "topRight",
     "Malformed notification placement must retain the current value.");
 parsed = BarSettings.FromJson(JsonNode.Parse("""{"dockDisplayMode":"bad","taskbarApps":"bad","dockDisplayDelay":99999}""")!.AsObject(), new());
-Require(parsed.DockDisplayMode == "primary" && parsed.TaskbarApps == "all" && parsed.DockDisplayDelay == 2000,
+Require(parsed.DockDisplayMode == "follow" && parsed.TaskbarApps == "all" && parsed.DockDisplayDelay == 2000,
     "Invalid values must normalize like the native core.");
+Require(new BarSettings().DockDisplayMode == "follow" && BarSettings.FromJson([], new()).DockDisplayMode == "follow",
+    "DockDisplayMode must default to follow.");
 parsed = BarSettings.FromJson(JsonNode.Parse("""{"dockDisplayDelay":-1}""")!.AsObject(), new());
 Require(parsed.DockDisplayDelay == 100, "Delay must have a lower bound.");
 parsed = BarSettings.FromJson(JsonNode.Parse("""{"dockDisplayDelay":"bad","desktopDisplay":false}""")!.AsObject(), settings);
@@ -165,12 +270,15 @@ Require(settings.DockDisplayMode == original.DockDisplayMode && settings.DockDis
     settings.TaskbarApps == original.TaskbarApps && settings.TaskbarRightPrimaryOnly == original.TaskbarRightPrimaryOnly &&
     settings.NotifyPlacement == original.NotifyPlacement && settings.NotifyFullscreen == original.NotifyFullscreen &&
     settings.HoverRise == original.HoverRise &&
-    settings.WindowsContextMenu == original.WindowsContextMenu,
+    settings.WindowsContextMenu == original.WindowsContextMenu &&
+    settings.StageDisplayMode == original.StageDisplayMode && settings.StageOuterEdge == original.StageOuterEdge,
     "Material presets must preserve monitor, notification and hover-rise choices.");
 foreach (var edit in new Action<BarSettings>[]
 {
     s => s.DockDisplayMode = "fixed", s => s.DockDisplayDelay += 50, s => s.DockDisplay += "other",
-    s => s.DesktopDisplay += "other", s => s.TaskbarApps = "all", s => s.NotifyPlacement = "dock",
+    s => s.DesktopDisplay += "other", s => s.StageDisplayMode = "all", s => s.StageOuterEdge = true,
+    s => s.ShowSpotlight = !s.ShowSpotlight,
+    s => s.TaskbarApps = "all", s => s.NotifyPlacement = "dock",
     s => s.NotifyFullscreen = true, s => s.NotifyAlways = true, s => s.NotifyTimeout = 15, s => s.TaskbarRightPrimaryOnly = false,
     s => s.HoverRise = true, s => s.NearEnter += 2, s => s.NearLeave += 2,
 })
@@ -179,12 +287,34 @@ foreach (var edit in new Action<BarSettings>[]
     edit(changed);
     Require(!settings.SameAs(changed), "Every display preference must participate in the Save/Revert dirty state.");
 }
+var autoUpdateOff = BarSettings.FromJson(JsonNode.Parse("""{"autoUpdate":false}""")!.AsObject(), new());
+Require(new BarSettings().AutoUpdate && BarSettings.FromJson([], new()).AutoUpdate &&
+        !autoUpdateOff.AutoUpdate && !BarSettings.FromJson(autoUpdateOff.ToJson(), new()).AutoUpdate &&
+        !BarSettings.FromJson([], autoUpdateOff).AutoUpdate &&
+        !BarSettings.FromJson(JsonNode.Parse("""{"autoUpdate":"bad"}""")!.AsObject(), autoUpdateOff).AutoUpdate &&
+        !new BarSettings().SameAs(autoUpdateOff),
+    "AutoUpdate must default true and survive round trips, partial updates, malformed values, and dirty tracking.");
+var startupTask = BarSettings.FromJson(JsonNode.Parse("""{"startupMode":"task"}""")!.AsObject(), new());
+Require(new BarSettings().StartupMode == "run" && BarSettings.FromJson([], new()).StartupMode == "run" &&
+        startupTask.StartupMode == "task" && BarSettings.FromJson(startupTask.ToJson(), new()).StartupMode == "task" &&
+        BarSettings.FromJson([], startupTask).StartupMode == "task" &&
+        BarSettings.FromJson(JsonNode.Parse("""{"startupMode":123}""")!.AsObject(), startupTask).StartupMode == "task" &&
+        BarSettings.FromJson(JsonNode.Parse("""{"startupMode":"bad"}""")!.AsObject(), startupTask).StartupMode == "run" &&
+        !new BarSettings().SameAs(startupTask),
+    "StartupMode must default to run, survive round trips and malformed values, clamp unknown strings to run, and mark settings dirty.");
 var menuOff = BarSettings.FromJson(JsonNode.Parse("""{"windowsContextMenu":false}""")!.AsObject(), new());
 Require(!menuOff.WindowsContextMenu && BarSettings.FromJson(menuOff.ToJson(), new()).SameAs(menuOff),
     "The Windows-style context menu must turn off and survive a round trip.");
 Require(new BarSettings().WindowsContextMenu && BarSettings.FromJson([], new()).WindowsContextMenu,
     "The Windows-style context menu is on by default, also for files written before it existed.");
 Require(!new BarSettings().SameAs(menuOff), "The Windows-style context menu must participate in the Save/Revert dirty state.");
+var pickerOn = BarSettings.FromJson(JsonNode.Parse("""{"clickWindowPicker":true}""")!.AsObject(), new());
+Require(!new BarSettings().ClickWindowPicker && !BarSettings.FromJson([], new()).ClickWindowPicker &&
+        pickerOn.ClickWindowPicker && BarSettings.FromJson(pickerOn.ToJson(), new()).SameAs(pickerOn) &&
+        BarSettings.FromJson([], pickerOn).ClickWindowPicker &&
+        BarSettings.FromJson(JsonNode.Parse("""{"clickWindowPicker":"bad"}""")!.AsObject(), pickerOn).ClickWindowPicker &&
+        !new BarSettings().SameAs(pickerOn),
+    "ClickWindowPicker must default false and survive round trips, partial updates, malformed input, and dirty tracking.");
 Require(!new BarSettings().NotifyFullscreen && !BarSettings.FromJson([], new()).NotifyFullscreen,
     "Fullscreen notification popups are off by default.");
 parsed = BarSettings.FromJson(JsonNode.Parse("""{"notifyFullscreen":true}""")!.AsObject(), new());
@@ -202,6 +332,27 @@ Require(parsed.NotifyAlways && parsed.NotifyTimeout == 15 && BarSettings.FromJso
 var displays = DesktopDisplay.Read();
 Require(displays.Count > 0 && displays.Any(d => d.Primary), "Connected displays and system primary must be discoverable.");
 Require(displays.All(d => d.Id.Length > 0 && d.Scale > 0 && d.Width > 0 && d.WorkWidth > 0), "Display IDs, geometry and scale must be valid.");
+{
+    DesktopDisplay fhd = new("d1", "FHD", "", true, 0, 0, 1920, 1080, 1920, 1040, 1.0);
+    DesktopDisplay qhd125 = new("d2", "QHD", "", false, 1920, 0, 2560, 1440, 2560, 1400, 1.25);
+    DesktopDisplay uw5k = new("d3", "UW", "", false, 0, 0, 5120, 1440, 5120, 1400, 1.0);
+    DesktopDisplay huge = new("d4", "Huge", "", false, 0, 0, 9000, 2000, 9000, 1960, 1.0);
+    Require(DesktopDisplay.ComputeDisplayWidthLimit([fhd], "follow", "", "bottom") == 1920,
+        "1080p @ 100% horizontal display width limit must be 1920.");
+    Require(DesktopDisplay.ComputeDisplayWidthLimit([qhd125], "follow", "", "bottom") == 2040,
+        "2560px @ 125% (2048 DIP) must step down to 2040.");
+    Require(DesktopDisplay.ComputeDisplayWidthLimit([fhd], "follow", "", "left") == 1040,
+        "Vertical dock must use work height (1040) on 1080p @ 100%.");
+    Require(DesktopDisplay.ComputeDisplayWidthLimit([fhd, qhd125], "primary", "d2", "bottom") == 1920 &&
+            DesktopDisplay.ComputeDisplayWidthLimit([fhd, qhd125], "fixed", "d2", "bottom") == 2040 &&
+            DesktopDisplay.ComputeDisplayWidthLimit([fhd, qhd125], "fixed", "missing", "bottom") == 1920 &&
+            DesktopDisplay.ComputeDisplayWidthLimit([fhd, uw5k], "all", "", "bottom") == 5120 &&
+            DesktopDisplay.ComputeDisplayWidthLimit([fhd, qhd125], "follow", "", "bottom") == 2040,
+        "Display width limit must respect fixed, primary, all, and follow display modes.");
+    Require(DesktopDisplay.ComputeDisplayWidthLimit([], "follow", "", "bottom") == 4000 &&
+            DesktopDisplay.ComputeDisplayWidthLimit([huge], "follow", "", "bottom") == 8000,
+        "Empty display list falls back to 4000 and extreme spans clamp to 8000.");
+}
 var shortcutPin = new PinnedApp("Browser", @"C:\Links\Browser.lnk", "", "");
 Require(!shortcutPin.AllowsMultipleWindows() && shortcutPin.AllowsMultipleWindows(@"C:\Program Files\chrome.exe"),
     "PinnedApp multiple-window default must use the resolved target path without shell I/O.");
@@ -214,21 +365,33 @@ Require(new PinnedApp("Explorer", "", "", "Microsoft.Windows.Explorer").AllowsMu
     "The Explorer AUMID must default to allowing multiple windows.");
 {
     var modulesDefault = new BarSettings();
-    Require(modulesDefault.ControlModules.SequenceEqual(["stage"]), "Control centre modules must default to Stage Manager.");
-    var modules = BarSettings.FromJson(JsonNode.Parse("""{"controlModules":[" darkmode ","wifi","stage","darkmode","","hotspot"]}""")!.AsObject(), new());
-    Require(modules.ControlModules.SequenceEqual(["darkmode", "stage", "hotspot"]) && BarSettings.FromJson(modules.ToJson(), new()).SameAs(modules) &&
-            !modules.SameAs(modulesDefault),
-        "Control centre modules must keep known ids once, in order, and survive a round trip.");
-    var nightLight = BarSettings.FromJson(JsonNode.Parse("""{"controlModules":["nightlight","stage","darkmode"]}""")!.AsObject(), new());
-    Require(nightLight.ControlModules.SequenceEqual(["darkmode", "stage"]),
-        "The night light module must become dark mode.");
+    Require(modulesDefault.ControlRows.SequenceEqual(["wide:stage"]), "Control centre rows must default to Stage Manager across a row.");
+    var modules = BarSettings.FromJson(
+        JsonNode.Parse("""
+            {"controlRows":[" left : darkmode , wifi ,stage","bogus:dnd","four:dnd,darkmode,nightlight","pair","right:airplane,hotspot,x,extra"]}
+            """)!.AsObject(),
+        new());
+    Require(modules.ControlRows.SequenceEqual(["left:darkmode,,stage", "four:dnd,,,", "pair:,", "right:airplane,hotspot,"]) &&
+            BarSettings.FromJson(modules.ToJson(), new()).SameAs(modules) && !modules.SameAs(modulesDefault),
+        "Control centre rows must keep known layouts with their places, known modules once, and survive a round trip.");
+    var oldModules = BarSettings.FromJson(JsonNode.Parse("""{"controlModules":["nightlight","stage","dnd","wifi","airplane","stage"]}""")!.AsObject(), new());
+    Require(oldModules.ControlRows.SequenceEqual(["pair:darkmode,stage", "pair:dnd,airplane"]) &&
+            BarSettings.FromJson(JsonNode.Parse("""{"controlModules":["stage","dnd","airplane"]}""")!.AsObject(), new()).ControlRows
+                .SequenceEqual(["pair:stage,dnd", "wide:airplane"]),
+        "The list of modules before rows must become rows of two tiles, one left alone wide.");
+    var placed = ControlRows.Place(["left:stage,darkmode,airplane", "four:,,,", "four:dnd,,hotspot,", "pair:,settings"], out int rowsDrawn);
+    Require(rowsDrawn == 3 && placed.Count == 6 && placed[2] == new ControlPlace("airplane", ModuleForm.Circle, 0, 3, 1) &&
+            placed[3] == new ControlPlace("dnd", ModuleForm.Tile, 1, 0, 2) && placed[5] == new ControlPlace("settings", ModuleForm.Wide, 2, 0, 4),
+        "Rows with places left empty must close up, and empty rows must not be drawn (as PlaceControlRows).");
     var stackFiles = BarSettings.FromJson(
         JsonNode.Parse("""{"folderStackFiles":[" C:\\Docs\\Plan.pdf ","c:/docs/plan.pdf","","D:\\Notes.txt"]}""")!.AsObject(), new());
     Require(stackFiles.FolderStackFiles.SequenceEqual([@"C:\Docs\Plan.pdf", @"D:\Notes.txt"]),
         "Folder stack files must deduplicate paths case-insensitively.");
     var extrasDefault = new BarSettings();
-    Require(extrasDefault.ShowLaunchpad && extrasDefault.LaunchpadMaterial == "bar" &&
-            extrasDefault.LaunchpadLayout == "window" && extrasDefault.ShowNowPlaying && extrasDefault.NowPlayingShowPaused &&
+    Require(extrasDefault.Launchpad && extrasDefault.ShowLaunchpad && extrasDefault.LaunchpadOnTaskbar &&
+            extrasDefault.LaunchpadMaterial == "bar" &&
+            extrasDefault.LaunchpadLayout == "window" && !extrasDefault.LaunchpadHideLabels &&
+            extrasDefault.ShowNowPlaying && extrasDefault.NowPlayingShowPaused &&
             extrasDefault.NowPlayingMotion == "normal" && extrasDefault.NowPlayingRhythm == "live" && extrasDefault.NowPlayingAppMode == "all" &&
             extrasDefault.NowPlayingApps.Count == 0 &&
             !extrasDefault.ShowFolderStacks && extrasDefault.FolderStackLayout == "fan" &&
@@ -236,9 +399,11 @@ Require(new PinnedApp("Explorer", "", "", "Microsoft.Windows.Explorer").AllowsMu
         "Extras settings must have expected defaults.");
     var extrasCustom = new BarSettings
     {
+        Launchpad = false,
         ShowLaunchpad = false,
         LaunchpadMaterial = "tint",
         LaunchpadLayout = "fullscreen",
+        LaunchpadHideLabels = true,
         ShowNowPlaying = false,
         NowPlayingShowPaused = false,
         NowPlayingMotion = "vivid",
@@ -253,9 +418,20 @@ Require(new PinnedApp("Explorer", "", "", "Microsoft.Windows.Explorer").AllowsMu
     };
     Require(BarSettings.FromJson(extrasCustom.ToJson(), new()).SameAs(extrasCustom),
         "Extras settings must survive a round trip.");
+    var ownMaterial = new BarSettings();
+    ownMaterial.Materials[(int)MaterialSurface.Start] = BarSettings.Frosted().GlobalMaterial;
+    Require(BarSettings.FromJson(ownMaterial.ToJson(), new()).SameAs(ownMaterial) && !ownMaterial.SameAs(new BarSettings()),
+        "A surface's own material must survive a round trip and count as an edit.");
+    Require(ownMaterial.ForSurface(MaterialSurface.Start).Blur == 1 && ownMaterial.ForSurface(MaterialSurface.Taskbar).Blur == 0.5 &&
+            ownMaterial.ForSurface(MaterialSurface.Start).Width == ownMaterial.Width,
+        "A surface's settings must carry its own material, or the global one, and nothing else of it.");
+    Require(BarSettings.FromJson(JsonNode.Parse("""{"materialStart":null}""")!.AsObject(), ownMaterial).Materials[(int)MaterialSurface.Start] == null &&
+            BarSettings.FromJson(JsonNode.Parse("""{"blur":0.1}""")!.AsObject(), ownMaterial).Materials[(int)MaterialSurface.Start] is { Blur: 1 },
+        "null must return a surface to the global material; a patch without its key must keep it.");
     foreach (var edit in new Action<BarSettings>[]
     {
-        s => s.ShowLaunchpad = false, s => s.LaunchpadMaterial = "tint", s => s.LaunchpadLayout = "fullscreen",
+        s => s.Launchpad = false, s => s.ShowLaunchpad = false, s => s.LaunchpadMaterial = "tint", s => s.LaunchpadLayout = "fullscreen",
+        s => s.LaunchpadHideLabels = true,
         s => s.ShowNowPlaying = false, s => s.NowPlayingShowPaused = false,
         s => s.NowPlayingMotion = "subtle", s => s.NowPlayingRhythm = "loop", s => s.NowPlayingAppMode = "allow",
         s => s.NowPlayingApps = ["a.exe"],
@@ -310,6 +486,9 @@ foreach (var (k, node) in schemaKeys)
         "language" => "en",
         "stringArray" => new JsonArray("a.exe"),
         "pins" => new JsonArray(new JsonObject { ["name"] = "App", ["path"] = @"C:\app.exe", ["args"] = "--x", ["aumid"] = "", ["multipleWindows"] = true }),
+        "material" => JsonNode.Parse("""
+            {"preset":"frosted","transparency":0.8,"blur":1,"refraction":6,"edge":10,"dispersion":0.04,"highlight":0.45,"shadow":0.3,"tint":"#F5F5FA"}
+            """),
         _ => throw new InvalidOperationException($"Unknown schema type for {k}")
     };
 }
@@ -360,12 +539,23 @@ foreach (var (k, node) in schemaKeys)
                 new JsonObject { ["name"] = "B", ["path"] = @"C:\b.exe", ["multipleWindows"] = false },
                 new JsonObject { ["name"] = "C", ["path"] = @"C:\c.exe" }));
             Add("bad", "bad"); break;
+        case "material":
+            Add("null", null); Add("bad", "bad"); Add("arr", new JsonArray());
+            Add("full", JsonNode.Parse("""
+                {"preset":"liquid","transparency":0.5,"blur":0.25,"refraction":12,"edge":40,"dispersion":0.1,"highlight":0.6,"shadow":0.7,"tint":"#2E3138"}
+                """));
+            Add("partial", JsonNode.Parse("""{"blur":0.2,"tint":"#ffe6c8"}"""));
+            Add("over", JsonNode.Parse("""
+                {"preset":"glass","transparency":5,"blur":-1,"refraction":99,"edge":0,"dispersion":2,"highlight":-3,"shadow":9,"tint":"#12"}
+                """));
+            Add("wrongTypes", JsonNode.Parse("""{"preset":3,"transparency":"0.5","tint":false}"""));
+            Add("empty", new JsonObject()); break;
     }
 }
 
 var psi = new ProcessStartInfo(normalizerPath, "--normalize");
 psi.RedirectStandardInput = psi.RedirectStandardOutput = true;
-psi.StandardInputEncoding = psi.StandardOutputEncoding = new System.Text.UTF8Encoding(false);
+psi.StandardInputEncoding = psi.StandardOutputEncoding = new UTF8Encoding(false);
 using var proc = Process.Start(psi)!;
 var readTask = Task.Run(() =>
 {
@@ -407,10 +597,10 @@ static bool JsonEqual(JsonNode? a, JsonNode? b)
     {
         if (av.TryGetValue(out bool ab) && bv.TryGetValue(out bool bb)) return ab == bb;
         if (av.TryGetValue(out string? astr) && bv.TryGetValue(out string? bstr)) return astr == bstr;
-        if (av.GetValueKind() == System.Text.Json.JsonValueKind.Number && bv.GetValueKind() == System.Text.Json.JsonValueKind.Number)
+        if (av.GetValueKind() == JsonValueKind.Number && bv.GetValueKind() == JsonValueKind.Number)
         {
-            double ad = double.Parse(av.ToJsonString(), System.Globalization.CultureInfo.InvariantCulture);
-            double bd = double.Parse(bv.ToJsonString(), System.Globalization.CultureInfo.InvariantCulture);
+            double ad = double.Parse(av.ToJsonString(), CultureInfo.InvariantCulture);
+            double bd = double.Parse(bv.ToJsonString(), CultureInfo.InvariantCulture);
             return Math.Abs(ad - bd) <= 1e-9;
         }
     }
@@ -448,10 +638,26 @@ static void AssertSchemaCompliance(string label, JsonObject cs, JsonObject schem
             "pins" => (!hasKey || val is null)
                 ? s["optional"]?.GetValue<bool>() == true
                 : val is JsonArray pa && pa.Count <= (s["maxCount"]?.GetValue<int>() ?? 64),
+            "material" => hasKey && (val is null || val is JsonObject mo && MaterialCompliant(mo, schemaKeys)),
             _ => throw new InvalidOperationException($"Unknown schema type {type} for {k}")
         };
         Require(ok, $"Schema violation [{label}] for {k} ({type}): {val?.ToJsonString() ?? "<omitted>"}");
     }
+}
+
+// A surface's own material: the global material's keys, each within the global key's schema.
+static bool MaterialCompliant(JsonObject m, JsonObject schemaKeys)
+{
+    string[] keys = ["preset", "transparency", "blur", "refraction", "edge", "dispersion", "highlight", "shadow", "tint"];
+    return m.Count == keys.Length && keys.All(k => m.TryGetPropertyValue(k, out var v) && v is JsonValue jv && schemaKeys[k]!["type"]!.GetValue<string>() switch
+    {
+        "number" => jv.GetValueKind() == JsonValueKind.Number &&
+            double.Parse(jv.ToJsonString(), CultureInfo.InvariantCulture) is double d &&
+            d >= schemaKeys[k]!["min"]!.GetValue<double>() && d <= schemaKeys[k]!["max"]!.GetValue<double>(),
+        "enum" => jv.TryGetValue(out string? es) && schemaKeys[k]!["values"]!.AsArray().Any(x => x!.GetValue<string>() == es),
+        "tint" => jv.TryGetValue(out string? ts) && TintRegex().IsMatch(ts),
+        _ => false,
+    });
 }
 
 for (int i = 0; i < cases.Count; i++)
@@ -488,8 +694,8 @@ var schemaSliders = schemaKeys.Where(kv => kv.Value!["sliderProp"] != null)
 Require(sliderMatches.Count == schemaSliders.Count, $"Expected {schemaSliders.Count} sliders in MainWindow.xaml.cs, found {sliderMatches.Count}.");
 foreach (Match m in sliderMatches)
 {
-    double uiMin = double.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
-    double uiMax = double.Parse(m.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture);
+    double uiMin = double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+    double uiMax = double.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
     string prop = m.Groups[3].Value;
     Require(schemaSliders.TryGetValue(prop, out var entry), $"Slider property {prop} missing from schema.");
     var sp = entry.Spec;
@@ -564,6 +770,9 @@ try
     }
     string goodDigest = "sha256:" + Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(goodZip)));
     ReleaseValidation.VerifyZipDigest(goodZip, goodDigest);
+    ExpectThrows<IOException>(() => ReleaseValidation.VerifyZipDigest(goodZip, null), "Null digest must throw.");
+    ExpectThrows<IOException>(() => ReleaseValidation.VerifyZipDigest(goodZip, ""), "Empty digest must throw.");
+    ExpectThrows<IOException>(() => ReleaseValidation.VerifyZipDigest(goodZip, "   "), "Whitespace digest must throw.");
     ExpectThrows<IOException>(() => ReleaseValidation.VerifyZipDigest(goodZip, "sha256:0000"), "Digest mismatch must throw.");
     string extractDir = Path.Combine(temp, "out");
     ReleaseValidation.ExtractZipSafely(goodZip, extractDir);
@@ -572,16 +781,36 @@ try
     using (var z = ZipFile.Open(slipZip, ZipArchiveMode.Create))
         z.CreateEntry("../escape.txt");
     ExpectThrows<InvalidDataException>(() => ReleaseValidation.ExtractZipSafely(slipZip, extractDir), "ZipSlip must be rejected.");
+    string manyEntriesZip = Path.Combine(temp, "many.zip");
+    using (var z = ZipFile.Open(manyEntriesZip, ZipArchiveMode.Create))
+        for (int i = 0; i < 5; i++) z.CreateEntry($"f{i}.txt");
+    ExpectThrows<InvalidDataException>(
+        () => ReleaseValidation.ExtractZipSafely(manyEntriesZip, Path.Combine(temp, "out-many"), maxEntries: 4),
+        "Zip exceeding entry cap must be rejected.");
+    string bigZip = Path.Combine(temp, "big.zip");
+    using (var z = ZipFile.Open(bigZip, ZipArchiveMode.Create))
+    {
+        var e = z.CreateEntry("payload.bin");
+        using var s = e.Open();
+        s.Write(new byte[256]);
+    }
+    ExpectThrows<InvalidDataException>(
+        () => ReleaseValidation.ExtractZipSafely(bigZip, Path.Combine(temp, "out-big"), maxTotalUncompressedBytes: 128),
+        "Zip exceeding uncompressed byte cap must be rejected.");
 
     string pkg = Path.Combine(temp, "pkg");
     string coreExe = Path.Combine(pkg, "Atrium.exe");
+    string indexerExe = Path.Combine(pkg, "AtriumIndexer.exe");
     string settingsExe = Path.Combine(pkg, "Settings", "Atrium.Settings.exe");
     string settingsDll = Path.Combine(pkg, "Settings", "Atrium.Settings.dll");
     Directory.CreateDirectory(Path.GetDirectoryName(settingsExe)!);
-    File.WriteAllText(coreExe, ""); File.WriteAllText(settingsExe, ""); File.WriteAllText(settingsDll, "");
+    File.WriteAllText(coreExe, ""); File.WriteAllText(indexerExe, ""); File.WriteAllText(settingsExe, ""); File.WriteAllText(settingsDll, "");
     Version v27 = new(2, 7, 0, 0), v26 = new(2, 6, 0, 0);
     ReleaseValidation.ValidatePackage(pkg, v27, _ => v27);
     ExpectThrows<IOException>(() => ReleaseValidation.ValidatePackage(pkg, v27, _ => v26), "Version mismatch must throw.");
+    File.Delete(indexerExe);
+    ExpectThrows<IOException>(() => ReleaseValidation.ValidatePackage(pkg, v27, _ => v27), "Missing AtriumIndexer.exe must throw.");
+    File.WriteAllText(indexerExe, "");
     File.Delete(settingsDll);
     ExpectThrows<IOException>(() => ReleaseValidation.ValidatePackage(pkg, v27, _ => v27), "Missing Atrium.Settings.dll must throw.");
     File.Delete(coreExe);
@@ -657,7 +886,8 @@ finally
     string cppFacesH = File.ReadAllText(Path.Combine(repoRoot!, "native", "core", "ui", "widget_faces.h"));
     string cppFaces = File.ReadAllText(Path.Combine(repoRoot!, "native", "core", "ui", "widget_faces.cpp"));
     string csFaces = File.ReadAllText(Path.Combine(repoRoot!, "settings", "Atrium.Settings", "WidgetFaces.cs"));
-    string cppWidgets = File.ReadAllText(Path.Combine(repoRoot!, "native", "core", "ui", "desktop_widgets.cpp"));
+    string cppWidgets = File.ReadAllText(Path.Combine(repoRoot!, "native", "core", "ui", "desktop_widgets.cpp")) + "\n" +
+                        File.ReadAllText(Path.Combine(repoRoot!, "native", "core", "ui", "widget_storage.cpp"));
     var zhHans = JsonNode.Parse(File.ReadAllText(Path.Combine(repoRoot!, "locales", "zh-Hans.json")))!["strings"]!.AsObject();
     static string Slice(string src, string marker)
     {
@@ -722,7 +952,19 @@ finally
         Require(concurrentLoaded.Height is >= 40 and <= 47 && !Directory.EnumerateFiles(persistTemp, "*.tmp").Any(),
             "Concurrent WriteSettings must serialize cleanly without .tmp leftovers.");
 
-        byte[] corruptBytes = System.Text.Encoding.UTF8.GetBytes("{broken-cs");
+        string startupPath = Path.Combine(persistTemp, "startup-settings.json");
+        Require(!SettingsPersistence.WriteSettings(startupPath, new BarSettings { StartOnLogin = true, StartupMode = "run" }),
+            "Writing default startup settings must report startupChanged=false.");
+        Require(SettingsPersistence.WriteSettings(startupPath, new BarSettings { StartOnLogin = true, StartupMode = "task" }),
+            "Switching StartupMode while StartOnLogin is true must report startupChanged=true.");
+        Require(!SettingsPersistence.WriteSettings(startupPath, new BarSettings { StartOnLogin = true, StartupMode = "task" }),
+            "Unchanged StartupMode=task must report startupChanged=false.");
+        Require(SettingsPersistence.WriteSettings(startupPath, new BarSettings { StartOnLogin = false, StartupMode = "task" }),
+            "Disabling StartOnLogin must report startupChanged=true.");
+        Require(!SettingsPersistence.WriteSettings(startupPath, new BarSettings { StartOnLogin = false, StartupMode = "run" }),
+            "Changing StartupMode while StartOnLogin is false must report startupChanged=false.");
+
+        byte[] corruptBytes = Encoding.UTF8.GetBytes("{broken-cs");
         File.WriteAllBytes(settingsPath, corruptBytes);
         var fallback = SettingsPersistence.ReadSettings(settingsPath);
         Require(fallback.Height == new BarSettings().Height && File.ReadAllBytes(settingsPath).SequenceEqual(corruptBytes),
@@ -736,14 +978,14 @@ finally
 
         for (int i = 0; i < 4; i++)
         {
-            File.WriteAllText(settingsPath, $"{{broken-round-{i}", new System.Text.UTF8Encoding(false));
+            File.WriteAllText(settingsPath, $"{{broken-round-{i}", new UTF8Encoding(false));
             SettingsPersistence.WriteSettings(settingsPath, new BarSettings { Height = 64 });
         }
         Require(Directory.GetFiles(persistTemp, "settings.corrupt.*.json").Length == 3 &&
                 SettingsPersistence.ReadSettings(settingsPath).Height == 64,
             "WriteSettings must cap corrupt backups at 3 and persist valid settings.");
 
-        byte[] lockedCorrupt = System.Text.Encoding.UTF8.GetBytes("{broken-no-backup");
+        byte[] lockedCorrupt = Encoding.UTF8.GetBytes("{broken-no-backup");
         File.WriteAllBytes(settingsPath, lockedCorrupt);
         bool localizedCalled = false;
         ExpectThrows<IOException>(
@@ -753,7 +995,7 @@ finally
         Require(localizedCalled && File.ReadAllBytes(settingsPath).SequenceEqual(lockedCorrupt),
             "Failed corrupt backup must preserve original bytes and invoke localize callback.");
 
-        byte[] futureBytes = System.Text.Encoding.UTF8.GetBytes("""{"version":99,"height":80,"futureNested":{"k":"v"}}""");
+        byte[] futureBytes = Encoding.UTF8.GetBytes("""{"version":99,"height":80,"futureNested":{"k":"v"}}""");
         File.WriteAllBytes(settingsPath, futureBytes);
         var futureRead = SettingsPersistence.ReadSettings(settingsPath);
         Require(futureRead.Height == 80, "ReadSettings must parse compatible fields from future version read-only.");
@@ -1306,38 +1548,43 @@ finally
             Require(fsfCap.Draft.FolderStackFiles.Count == 32, "FolderStackFiles 3-way merge must cap at 32 items.");
         }
 
-        // ControlModules 3-way merge (dedupe, max 4, filtered by ControlModuleIds)
+        // ControlRows 3-way merge: the rows are one value, the local edit wins over an older one
         {
-            var cm = new SettingsSession();
-            cm.ApplyInitialState(
-                new BarSettings { Height = 60, ControlModules = ["stage"] },
-                new BarSettings { Height = 60, ControlModules = ["stage"] },
+            var cr = new SettingsSession();
+            cr.ApplyInitialState(
+                new BarSettings { Height = 60, ControlRows = ["wide:stage"] },
+                new BarSettings { Height = 60, ControlRows = ["wide:stage"] },
                 "i1", 1);
-            cm.Draft.ControlModules = ["darkmode", "wifi", "stage", "darkmode"];
-            cm.ApplyConflict(new BarSettings { Height = 72, ControlModules = ["stage", "hotspot"] }, 2, "i1");
-            Require(cm.Draft.Height == 72 && cm.Draft.ControlModules.SequenceEqual(["darkmode", "stage", "hotspot"]),
-                "ControlModules 3-way merge must filter unknown ids, dedupe, and merge local + remote additions.");
+            cr.Draft.ControlRows = ["left:stage,darkmode,airplane"];
+            cr.ApplyConflict(new BarSettings { Height = 72, ControlRows = ["pair:stage,dnd"] }, 2, "i1");
+            Require(cr.Draft.Height == 72 && cr.Draft.ControlRows.SequenceEqual(["left:stage,darkmode,airplane"]),
+                "ControlRows 3-way merge must keep the local rows and take the other changes.");
+            var crRemote = new SettingsSession();
+            crRemote.ApplyInitialState(new BarSettings(), new BarSettings(), "i1", 1);
+            crRemote.ApplyExternalChange(new BarSettings { ControlRows = ["four:dnd,darkmode,,"] }, 2);
+            Require(crRemote.Draft.ControlRows.SequenceEqual(["four:dnd,darkmode,,"]),
+                "ControlRows 3-way merge must take the other side's rows when not edited here.");
+        }
 
-            var cmDrop = new SettingsSession();
-            cmDrop.ApplyInitialState(
-                new BarSettings { ControlModules = ["stage", "darkmode"] },
-                new BarSettings { ControlModules = ["stage", "darkmode"] },
-                "i1", 1);
-            cmDrop.Draft.ControlModules = ["darkmode"];
-            cmDrop.ApplyExternalChange(new BarSettings { ControlModules = ["stage", "nightlight", "energysaver"] }, 2);
-            Require(cmDrop.Draft.ControlModules.SequenceEqual(["darkmode", "energysaver"]),
-                "ControlModules 3-way merge must drop locally removed module and normalize nightlight.");
+        // 7c. SettingsSession.Initialized & early-edit before ConnectAsync/GetAsync completes
+        {
+            var early = new SettingsSession();
+            Require(!early.Initialized, "Fresh SettingsSession must start with Initialized == false.");
+            long draftBefore = early.DraftVersion;
+            early.Draft.Height = 84;
+            early.MarkEdited();
+            var srvSaved = new BarSettings { Height = 60, ShowClock = false, Transparency = 0.5 };
+            bool keep = early.ApplyReconnectSnapshot(srvSaved, srvSaved.Clone(), "i1", 1, draftBefore);
+            Require(early.Initialized && keep && early.HasUnsavedChanges &&
+                    Math.Abs(early.Draft.Height - 84) < 1e-6 && !early.Draft.ShowClock &&
+                    Math.Abs(early.Draft.Transparency - 0.5) < 1e-6,
+                "Early edit before baseline load must merge with server baseline instead of being overwritten.");
 
-            var cmAll = new SettingsSession();
-            cmAll.ApplyInitialState(
-                new BarSettings { ControlModules = ["stage", "darkmode"] },
-                new BarSettings { ControlModules = ["stage", "darkmode"] },
-                "i1", 1);
-            cmAll.Draft.ControlModules = ["darkmode", "stage", "energysaver"];
-            cmAll.ApplyConflict(new BarSettings { ControlModules = ["stage", "darkmode", "hotspot"] }, 2, "i1");
-            Require(cmAll.Draft.ControlModules.Count <= 4 &&
-                    cmAll.Draft.ControlModules.SequenceEqual(["darkmode", "stage", "energysaver", "hotspot"]),
-                "ControlModules 3-way merge must preserve reorder and cap at 4 known modules.");
+            var init = new SettingsSession();
+            Require(!init.Initialized, "Fresh SettingsSession before ApplyInitialState must have Initialized == false.");
+            bool dirty = init.ApplyInitialState(srvSaved, srvSaved.Clone(), "i1", 1);
+            Require(init.Initialized && !dirty && !init.HasUnsavedChanges,
+                "ApplyInitialState without pending edits must set Initialized == true and clean state.");
         }
 
         // 8. ReleaseInstaller.ReadPreparedRecovering: corrupt ready.json, missing files, and escaping path auto-clean and return null
@@ -1372,12 +1619,17 @@ finally
 
         Directory.CreateDirectory(Path.Combine(stagedPkg, "Settings"));
         File.WriteAllText(Path.Combine(stagedPkg, "Atrium.exe"), "");
+        File.WriteAllText(Path.Combine(stagedPkg, "AtriumIndexer.exe"), "");
         File.WriteAllText(Path.Combine(stagedPkg, "Settings", "Atrium.Settings.exe"), "");
         File.WriteAllText(Path.Combine(stagedPkg, "Settings", "Atrium.Settings.dll"), "");
         ReleaseValidation.SaveJsonAtomic(updState, new ReleaseInstaller.Prepared("v2.8.0", "2.8.0.0", stagedPkg));
         var validPrepared = ReleaseInstaller.ReadPreparedRecovering(curVer, updCache, updState, updWork, null, _ => nextVer);
         Require(validPrepared != null && validPrepared.Version == "2.8.0.0" && File.Exists(updState),
             "ReadPreparedRecovering must return valid prepared package untouched.");
+        string expectedMutex = @"Local\Atrium.Update.Result." +
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(updCache.ToUpperInvariant())))[..16];
+        Require(ReleaseInstaller.CacheResultMutexName(updCache + Path.DirectorySeparatorChar) == expectedMutex,
+            "CacheResultMutexName must match Update.ps1 SHA-256 prefix over uppercase cache path.");
     }
     finally
     {
@@ -1409,6 +1661,319 @@ finally
         Require(!devRoot.UseShellExecute &&
                 devRoot.ArgumentList.SequenceEqual(["--development", "--data-dir", @"D:\"]),
             "Dev mode CoreStartInfo must preserve root drive trailing backslash in ArgumentList.");
+
+        var adminStart = CoreClient.CoreStartInfo(exe, ["Atrium.Settings.exe"], development: false, runAsAdmin: true, replace: true);
+        Require(adminStart.UseShellExecute && adminStart.Verb == "runas" && adminStart.Arguments.Contains("--replace"),
+            "Elevated CoreStartInfo must set UseShellExecute, Verb=runas, and --replace in Arguments.");
+    }
+
+    // 10. NativeFileDialog: FOS preset flags, filters, and cancel HRESULT handling
+    {
+        var programFlags = NativeFileDialog.OptionsFor(NativeFileDialogPreset.Program);
+        const NativeFileDialogOptions ExpectedProgram =
+            NativeFileDialogOptions.ForceFileSystem | NativeFileDialogOptions.FileMustExist |
+            NativeFileDialogOptions.NoDereferenceLinks | NativeFileDialogOptions.NoChangeDir;
+        Require(programFlags == ExpectedProgram && (uint)programFlags == (0x40u | 0x1000u | 0x100000u | 0x8u) &&
+                programFlags.HasFlag(NativeFileDialogOptions.NoDereferenceLinks) &&
+                !programFlags.HasFlag(NativeFileDialogOptions.PickFolders) &&
+                !programFlags.HasFlag(NativeFileDialogOptions.AllowMultiselect),
+            "Program preset must require existing filesystem files, keep .lnk paths, and avoid chdir.");
+        var programFilters = NativeFileDialog.FiltersFor(NativeFileDialogPreset.Program);
+        Require(programFilters.Length == 1 && programFilters[0].Spec == "*.exe;*.lnk",
+            "Program preset must filter to *.exe;*.lnk.");
+
+        var filesFlags = NativeFileDialog.OptionsFor(NativeFileDialogPreset.Files);
+        const NativeFileDialogOptions ExpectedFiles =
+            NativeFileDialogOptions.ForceFileSystem | NativeFileDialogOptions.FileMustExist |
+            NativeFileDialogOptions.AllowMultiselect | NativeFileDialogOptions.NoChangeDir;
+        Require(filesFlags == ExpectedFiles && (uint)filesFlags == (0x40u | 0x1000u | 0x200u | 0x8u) &&
+                filesFlags.HasFlag(NativeFileDialogOptions.AllowMultiselect) &&
+                !filesFlags.HasFlag(NativeFileDialogOptions.NoDereferenceLinks) &&
+                !filesFlags.HasFlag(NativeFileDialogOptions.PickFolders),
+            "Files preset must allow multiselect of existing filesystem files without FOS_NODEREFERENCELINKS.");
+        var filesFilters = NativeFileDialog.FiltersFor(NativeFileDialogPreset.Files);
+        Require(filesFilters.Length == 1 && filesFilters[0].Spec == "*.*",
+            "Files preset must filter to *.*.");
+
+        var folderFlags = NativeFileDialog.OptionsFor(NativeFileDialogPreset.Folder);
+        const NativeFileDialogOptions ExpectedFolder =
+            NativeFileDialogOptions.PickFolders | NativeFileDialogOptions.ForceFileSystem |
+            NativeFileDialogOptions.PathMustExist | NativeFileDialogOptions.NoChangeDir;
+        Require(folderFlags == ExpectedFolder && (uint)folderFlags == (0x20u | 0x40u | 0x800u | 0x8u) &&
+                folderFlags.HasFlag(NativeFileDialogOptions.PickFolders | NativeFileDialogOptions.PathMustExist) &&
+                !folderFlags.HasFlag(NativeFileDialogOptions.NoDereferenceLinks) &&
+                !folderFlags.HasFlag(NativeFileDialogOptions.AllowMultiselect),
+            "Folder preset must pick existing filesystem folders without FOS_NODEREFERENCELINKS.");
+        Require(NativeFileDialog.FiltersFor(NativeFileDialogPreset.Folder).Length == 0,
+            "Folder preset must not specify file extension filters.");
+
+        Require(NativeFileDialog.IsCancelledHResult(unchecked((int)0x800704C7)),
+            "ERROR_CANCELLED HRESULT (0x800704C7) must be recognized as cancellation.");
+        Require(!NativeFileDialog.IsCancelledHResult(0) &&
+                !NativeFileDialog.IsCancelledHResult(1) &&
+                !NativeFileDialog.IsCancelledHResult(unchecked((int)0x80004005)),
+            "S_OK, S_FALSE, and E_FAIL must not be treated as cancellation.");
+    }
+
+    // 11. Privilege parsing, Admin card state decisions, and cross-UIPI process path/handle helpers
+    {
+        var std = CoreClient.ParsePrivilegeInfo(JsonNode.Parse("""{"elevated":false,"privilegeMode":"standard","canDeElevate":false}""")!.AsObject());
+        Require(std is { Elevated: false, Mode: CorePrivilegeMode.Standard, CanDeElevate: false },
+            "Standard privilege JSON must map to Standard without de-elevation.");
+
+        var split = CoreClient.ParsePrivilegeInfo(JsonNode.Parse("""{"elevated":true,"privilegeMode":"elevated_split","canDeElevate":true}""")!.AsObject());
+        Require(split is { Elevated: true, Mode: CorePrivilegeMode.ElevatedSplit, CanDeElevate: true },
+            "Elevated split privilege JSON must map to ElevatedSplit with CanDeElevate=true.");
+
+        var unified = CoreClient.ParsePrivilegeInfo(
+            JsonNode.Parse("""{"elevated":true,"privilegeMode":"elevated_unified","canDeElevate":false}""")!.AsObject());
+        Require(unified is { Elevated: true, Mode: CorePrivilegeMode.ElevatedUnified, CanDeElevate: false },
+            "Elevated unified privilege JSON must map to ElevatedUnified without de-elevation.");
+
+        var cross = CoreClient.ParsePrivilegeInfo(
+            JsonNode.Parse("""{"elevated":true,"privilegeMode":"cross_account_elevated","canDeElevate":false}""")!.AsObject());
+        Require(cross is { Elevated: true, Mode: CorePrivilegeMode.CrossAccountElevated, CanDeElevate: false },
+            "Cross-account elevated JSON must map to CrossAccountElevated without de-elevation.");
+
+        var unknown = CoreClient.ParsePrivilegeInfo(JsonNode.Parse("""{"elevated":true,"privilegeMode":"unknown","canDeElevate":false}""")!.AsObject());
+        Require(unknown is { Elevated: true, Mode: CorePrivilegeMode.Unknown, CanDeElevate: false },
+            "Unknown elevated JSON must preserve Elevated=true and keep CanDeElevate=false.");
+
+        var spoofed = CoreClient.ParsePrivilegeInfo(JsonNode.Parse("""{"elevated":true,"privilegeMode":"elevated_unified","canDeElevate":true}""")!.AsObject());
+        Require(!spoofed.CanDeElevate, "CanDeElevate must only be true for elevated_split.");
+
+        var legacyElev = CoreClient.ParsePrivilegeInfo(JsonNode.Parse("""{"elevated":true}""")!.AsObject());
+        Require(legacyElev is { Elevated: true, Mode: CorePrivilegeMode.Unknown, CanDeElevate: false },
+            "Legacy elevated JSON without privilegeMode must fall back to Unknown and disable de-elevation.");
+
+        var legacyStd = CoreClient.ParsePrivilegeInfo(JsonNode.Parse("""{"elevated":false}""")!.AsObject());
+        Require(legacyStd is { Elevated: false, Mode: CorePrivilegeMode.Standard, CanDeElevate: false },
+            "Legacy non-elevated JSON without privilegeMode must fall back to Standard.");
+
+        var offline = CoreClient.GetAdminCardState(false, std, hasCoreExe: true, coreChanging: false);
+        Require(offline is { Action: AdminCardAction.StartAsAdmin, ButtonVisible: true, ButtonEnabled: true, ButtonText: "Start as administrator" },
+            "Disconnected Admin card must offer Start as administrator.");
+
+        var stdCard = CoreClient.GetAdminCardState(true, std, hasCoreExe: true, coreChanging: false);
+        Require(stdCard is { Action: AdminCardAction.RestartAsAdmin, ButtonVisible: true, ButtonEnabled: true, ButtonText: "Restart as administrator" },
+            "Standard Admin card must offer Restart as administrator.");
+
+        var splitCard = CoreClient.GetAdminCardState(true, split, hasCoreExe: true, coreChanging: false);
+        Require(splitCard is { Action: AdminCardAction.RestartAsStandard, ButtonVisible: true, ButtonEnabled: true, ButtonText: "Restart as standard user" },
+            "ElevatedSplit Admin card must offer Restart as standard user.");
+
+        var splitBusy = CoreClient.GetAdminCardState(true, split, hasCoreExe: true, coreChanging: true);
+        Require(splitBusy is { Action: AdminCardAction.RestartAsStandard, ButtonVisible: true, ButtonEnabled: false },
+            "ElevatedSplit Admin card must disable the action button while a core change is in flight.");
+
+        foreach (var nonDeElevatable in new[] { unified, cross, legacyElev })
+        {
+            var card = CoreClient.GetAdminCardState(true, nonDeElevatable, hasCoreExe: true, coreChanging: false);
+            Require(card is { Action: AdminCardAction.None, ButtonVisible: false, ButtonEnabled: false, ButtonText: null } &&
+                    card.Note.Contains("elevated by default", StringComparison.OrdinalIgnoreCase),
+                "Non-de-elevatable Admin card must hide the action button and explain the policy.");
+        }
+
+        string? selfPath = CoreClient.TryGetProcessPath(Environment.ProcessId);
+        Require(!string.IsNullOrEmpty(selfPath) &&
+                string.Equals(selfPath, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase),
+            "TryGetProcessPath(Environment.ProcessId) must resolve the current executable path.");
+        Require(CoreClient.TryGetProcessPath(0) == null && CoreClient.TryGetProcessPath(-1) == null,
+            "TryGetProcessPath must return null for non-positive PIDs.");
+
+        using var selfHandle = CoreClient.TryOpenProcessHandle(Environment.ProcessId, out bool denied);
+        Require(!denied && selfHandle != null && CoreClient.IsProcessRunning(selfHandle),
+            "TryOpenProcessHandle must open a SYNCHRONIZE handle for the running process.");
+    }
+
+    // 12. C# NamedPipeClientStream(PipeDirection.InOut) against tightened Win32 pipe SDDL (0x0012019B + S:(ML;;NW;;;ME))
+    if (OperatingSystem.IsWindows())
+    {
+        const uint PipeAccessMask = 0x0012019Bu;
+        const uint GenericAll = 0x10000000u;
+        const uint FileCreatePipeInstance = 0x00000004u;
+        Require((PipeAccessMask & GenericAll) == 0 && (PipeAccessMask & FileCreatePipeInstance) == 0,
+            "Tightened pipe access mask 0x0012019B must exclude GENERIC_ALL and FILE_CREATE_PIPE_INSTANCE.");
+
+        string userSid = GetCurrentUserSidString();
+        string sddl = $"D:P(A;;0x0012019B;;;{userSid})S:(ML;;NW;;;ME)";
+        Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1u, out IntPtr sd, out _),
+            $"ConvertStringSecurityDescriptorToSecurityDescriptorW failed ({Marshal.GetLastWin32Error()}).");
+        try
+        {
+            var sa = new SecurityAttributes
+            {
+                NLength = Marshal.SizeOf<SecurityAttributes>(),
+                LpSecurityDescriptor = sd,
+                BInheritHandle = false,
+            };
+            string pipeName = "Atrium.Test.TightenedSddl." + Guid.NewGuid().ToString("N");
+            string fullPipePath = $@"\\.\pipe\{pipeName}";
+            const uint PipeAccessDuplex = 0x00000003u;
+            const uint FileFlagOverlapped = 0x40000000u;
+            const uint FileFlagFirstPipeInstance = 0x00080000u;
+            const uint PipeTypeMessage = 0x00000004u;
+            const uint PipeReadmodeMessage = 0x00000002u;
+            const uint PipeWait = 0x00000000u;
+            const uint PipeRejectRemoteClients = 0x00000008u;
+
+            IntPtr rawPipe = CreateNamedPipeW(
+                fullPipePath,
+                PipeAccessDuplex | FileFlagOverlapped | FileFlagFirstPipeInstance,
+                PipeTypeMessage | PipeReadmodeMessage | PipeWait | PipeRejectRemoteClients,
+                1,
+                16384,
+                16384,
+                0,
+                ref sa);
+            Require(rawPipe != IntPtr.Zero && rawPipe != new IntPtr(-1),
+                $"CreateNamedPipeW with tightened SDDL failed ({Marshal.GetLastWin32Error()}).");
+
+            try
+            {
+                string negPipePath = $@"\\.\pipe\{pipeName}.NegMulti";
+                const uint MultiOpenMode = PipeAccessDuplex | FileFlagOverlapped;
+                const uint MultiPipeMode = PipeTypeMessage | PipeReadmodeMessage | PipeWait | PipeRejectRemoteClients;
+                IntPtr negFirst = CreateNamedPipeW(negPipePath, MultiOpenMode, MultiPipeMode, 2, 16384, 16384, 0, ref sa);
+                Require(negFirst != IntPtr.Zero && negFirst != new IntPtr(-1),
+                    $"First multi-instance CreateNamedPipeW with tightened SDDL failed ({Marshal.GetLastWin32Error()}).");
+                try
+                {
+                    IntPtr negSecond = CreateNamedPipeW(negPipePath, MultiOpenMode, MultiPipeMode, 2, 16384, 16384, 0, ref sa);
+                    int secondErr = Marshal.GetLastWin32Error();
+                    if (negSecond != IntPtr.Zero && negSecond != new IntPtr(-1)) CloseHandle(negSecond);
+                    Require(negSecond == new IntPtr(-1) && secondErr == 5 /* ERROR_ACCESS_DENIED */,
+                        $"Second identical pipe instance (nMaxInstances=2) without FILE_CREATE_PIPE_INSTANCE must be denied (err={secondErr}).");
+                }
+                finally { CloseHandle(negFirst); }
+
+                string posSddl = $"D:P(A;;0x0012019F;;;{userSid})S:(ML;;NW;;;ME)";
+                Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(posSddl, 1u, out IntPtr posSd, out _),
+                    $"ConvertStringSecurityDescriptorToSecurityDescriptorW(0x0012019F) failed ({Marshal.GetLastWin32Error()}).");
+                try
+                {
+                    var posSa = new SecurityAttributes
+                    {
+                        NLength = Marshal.SizeOf<SecurityAttributes>(),
+                        LpSecurityDescriptor = posSd,
+                        BInheritHandle = false,
+                    };
+                    string posPipePath = $@"\\.\pipe\{pipeName}.PosMulti";
+                    IntPtr posFirst = CreateNamedPipeW(posPipePath, MultiOpenMode, MultiPipeMode, 2, 16384, 16384, 0, ref posSa);
+                    Require(posFirst != IntPtr.Zero && posFirst != new IntPtr(-1),
+                        $"First multi-instance pipe with FILE_CREATE_PIPE_INSTANCE failed ({Marshal.GetLastWin32Error()}).");
+                    try
+                    {
+                        IntPtr posSecond = CreateNamedPipeW(posPipePath, MultiOpenMode, MultiPipeMode, 2, 16384, 16384, 0, ref posSa);
+                        int posErr = Marshal.GetLastWin32Error();
+                        Require(posSecond != IntPtr.Zero && posSecond != new IntPtr(-1),
+                            $"Second pipe (nMaxInstances=2) with FILE_CREATE_PIPE_INSTANCE must succeed (err={posErr}).");
+                        CloseHandle(posSecond);
+                    }
+                    finally { CloseHandle(posFirst); }
+                }
+                finally { LocalFree(posSd); }
+
+                var serverTask = Task.Run(() =>
+                {
+                    if (OperatingSystem.IsWindows())
+                        ServeSingleOverlappedMessage(rawPipe, """{"cmd":"ping"}""", """{"ok":true,"pong":true}""");
+                });
+
+                using var clientPipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                await clientPipe.ConnectAsync(3000);
+                clientPipe.ReadMode = PipeTransmissionMode.Message;
+                byte[] reqBytes = Encoding.UTF8.GetBytes("""{"cmd":"ping"}""");
+                await clientPipe.WriteAsync(reqBytes);
+                await clientPipe.FlushAsync();
+
+                byte[] replyBuf = new byte[4096];
+                using var replyMs = new MemoryStream();
+                using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                do
+                {
+                    int n = await clientPipe.ReadAsync(replyBuf, readCts.Token);
+                    if (n == 0) throw new EndOfStreamException();
+                    replyMs.Write(replyBuf, 0, n);
+                } while (!clientPipe.IsMessageComplete);
+                string reply = Encoding.UTF8.GetString(replyMs.ToArray());
+                Require(reply == """{"ok":true,"pong":true}""", $"Unexpected pipe reply: {reply}");
+                await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                CloseHandle(rawPipe);
+            }
+
+            // Verify ReleaseInstaller.TryNotifyReadyViaPipe sends notify-update-ready to matching server and rejects mismatch before write.
+            string notifyPipeName = "Atrium.Test.NotifyReady." + Guid.NewGuid().ToString("N");
+            string notifyPipePath = $@"\\.\pipe\{notifyPipeName}";
+            IntPtr notifyPipe = CreateNamedPipeW(
+                notifyPipePath,
+                PipeAccessDuplex | FileFlagOverlapped | FileFlagFirstPipeInstance,
+                PipeTypeMessage | PipeReadmodeMessage | PipeWait | PipeRejectRemoteClients,
+                1, 16384, 16384, 0, ref sa);
+            Require(notifyPipe != IntPtr.Zero && notifyPipe != new IntPtr(-1), "NotifyReady test pipe creation failed.");
+            try
+            {
+                var notifyTask = Task.Run(() =>
+                {
+                    if (OperatingSystem.IsWindows())
+                        ServeSingleOverlappedMessage(notifyPipe, """{"cmd":"notify-update-ready"}""", """{"ok":true,"status":"accepted"}""");
+                });
+                bool notified = ReleaseInstaller.TryNotifyReadyViaPipe(notifyPipeName, Environment.ProcessPath!, 3000);
+                Require(notified, "ReleaseInstaller.TryNotifyReadyViaPipe must succeed against matching server executable.");
+                await notifyTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+                var unknownCmdTask = Task.Run(() =>
+                {
+                    if (OperatingSystem.IsWindows())
+                        ServeSingleOverlappedMessage(notifyPipe, """{"cmd":"notify-update-ready"}""", """{"ok":false,"error":"unknown_command"}""");
+                });
+                bool unknownCmdAccepted = ReleaseInstaller.TryNotifyReadyViaPipe(notifyPipeName, Environment.ProcessPath!, 3000);
+                await unknownCmdTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Require(!unknownCmdAccepted,
+                    "ReleaseInstaller.TryNotifyReadyViaPipe must return false when server replies unknown_command.");
+
+                var malformedTask = Task.Run(() =>
+                {
+                    if (OperatingSystem.IsWindows())
+                        ServeSingleOverlappedMessage(notifyPipe, """{"cmd":"notify-update-ready"}""", "{malformed");
+                });
+                bool malformedAccepted = ReleaseInstaller.TryNotifyReadyViaPipe(notifyPipeName, Environment.ProcessPath!, 3000);
+                await malformedTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Require(!malformedAccepted,
+                    "ReleaseInstaller.TryNotifyReadyViaPipe must return false on malformed JSON reply.");
+
+                bool sawAnyBytesOnReject = false;
+                var rejectTask = Task.Run(() =>
+                {
+                    if (!OperatingSystem.IsWindows()) return;
+                    using var ev = new ManualResetEvent(false);
+                    var ov = new NativeOverlapped { EventHandle = ev.SafeWaitHandle.DangerousGetHandle() };
+                    try
+                    {
+                        FinishOverlapped(notifyPipe, ev, ref ov, ConnectNamedPipe(notifyPipe, ref ov), "ConnectNamedPipe");
+                        ev.Reset();
+                        byte[] buf = GC.AllocateArray<byte>(64, pinned: true);
+                        if (ReadFile(notifyPipe, buf, (uint)buf.Length, out uint immRead, ref ov))
+                            sawAnyBytesOnReject = immRead > 0;
+                        else if (Marshal.GetLastWin32Error() == 997 /* ERROR_IO_PENDING */ && ev.WaitOne(5000))
+                            sawAnyBytesOnReject = GetOverlappedResult(notifyPipe, ref ov, out uint asyncRead, false) && asyncRead > 0;
+                    }
+                    finally { DisconnectNamedPipe(notifyPipe); }
+                });
+                bool rejected = !ReleaseInstaller.TryNotifyReadyViaPipe(notifyPipeName, @"C:\invalid\WrongAtrium.exe", 3000);
+                await rejectTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Require(rejected && !sawAnyBytesOnReject,
+                    "ReleaseInstaller.TryNotifyReadyViaPipe must reject mismatched server executable before writing any bytes.");
+            }
+            finally { CloseHandle(notifyPipe); }
+        }
+        finally
+        {
+            LocalFree(sd);
+        }
     }
 }
 Console.WriteLine("Hardening regression checks passed.");
@@ -1430,4 +1995,146 @@ internal partial class Program
     private static partial Regex CppLegacyRegex();
     [GeneratedRegex(@"\(""([^""]+)"",\s*""([^""]+)"",\s*""([^""]+)""\)")]
     private static partial Regex CsCityRegex();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        public int NLength;
+        public IntPtr LpSecurityDescriptor;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool BInheritHandle;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenInformation(
+        IntPtr tokenHandle, int tokenInformationClass, byte[]? tokenInformation, int tokenInformationLength, out int returnLength);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr stringSid);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string stringSecurityDescriptor, uint stringRevision, out IntPtr securityDescriptor, out uint securityDescriptorSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateNamedPipeW(
+        string lpName, uint dwOpenMode, uint dwPipeMode, uint nMaxInstances,
+        uint nOutBufferSize, uint nInBufferSize, uint nDefaultTimeOut, ref SecurityAttributes lpSecurityAttributes);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ConnectNamedPipe(IntPtr hNamedPipe, ref NativeOverlapped lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ReadFile(
+        IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, ref NativeOverlapped lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool WriteFile(
+        IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite, out uint lpNumberOfBytesWritten, ref NativeOverlapped lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetOverlappedResult(
+        IntPtr hFile, ref NativeOverlapped lpOverlapped, out uint lpNumberOfBytesTransferred, [MarshalAs(UnmanagedType.Bool)] bool bWait);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FlushFileBuffers(IntPtr hFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DisconnectNamedPipe(IntPtr hNamedPipe);
+
+    [SupportedOSPlatform("windows")]
+    private static uint FinishOverlapped(IntPtr pipe, ManualResetEvent ev, ref NativeOverlapped ov, bool immediateOk, string op)
+    {
+        if (!immediateOk)
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (err == 997 /* ERROR_IO_PENDING */)
+            {
+                if (!ev.WaitOne(5000)) throw new TimeoutException($"{op} timed out waiting for overlapped I/O.");
+            }
+            else if (op == "ConnectNamedPipe" && err == 535 /* ERROR_PIPE_CONNECTED */)
+            {
+                return 0;
+            }
+            else
+            {
+                throw new IOException($"{op} failed ({err}).");
+            }
+        }
+        if (!GetOverlappedResult(pipe, ref ov, out uint bytes, false))
+            throw new IOException($"{op} GetOverlappedResult failed ({Marshal.GetLastWin32Error()}).");
+        return bytes;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void ServeSingleOverlappedMessage(IntPtr pipe, string expectedRequest, string replyText)
+    {
+        using var ev = new ManualResetEvent(false);
+        var ov = new NativeOverlapped { EventHandle = ev.SafeWaitHandle.DangerousGetHandle() };
+        try
+        {
+            FinishOverlapped(pipe, ev, ref ov, ConnectNamedPipe(pipe, ref ov), "ConnectNamedPipe");
+            ev.Reset();
+            // Overlapped buffers must stay put until completion; P/Invoke only pins for the call.
+            byte[] buf = GC.AllocateArray<byte>(4096, pinned: true);
+            uint read = FinishOverlapped(pipe, ev, ref ov, ReadFile(pipe, buf, (uint)buf.Length, out _, ref ov), "ReadFile");
+            string actual = Encoding.UTF8.GetString(buf, 0, (int)read);
+            if (actual != expectedRequest)
+                throw new InvalidOperationException($"Unexpected pipe request: {actual}");
+
+            ev.Reset();
+            byte[] resp = GC.AllocateUninitializedArray<byte>(Encoding.UTF8.GetByteCount(replyText), pinned: true);
+            Encoding.UTF8.GetBytes(replyText, resp);
+            uint written = FinishOverlapped(pipe, ev, ref ov, WriteFile(pipe, resp, (uint)resp.Length, out _, ref ov), "WriteFile");
+            if (written != resp.Length)
+                throw new InvalidOperationException("Pipe server failed to write full response.");
+            FlushFileBuffers(pipe);
+        }
+        finally
+        {
+            DisconnectNamedPipe(pipe);
+        }
+    }
+
+    private static string GetCurrentUserSidString()
+    {
+        if (!OpenProcessToken(GetCurrentProcess(), 0x0008u /* TOKEN_QUERY */, out IntPtr token))
+            throw new InvalidOperationException($"OpenProcessToken failed ({Marshal.GetLastWin32Error()}).");
+        try
+        {
+            GetTokenInformation(token, 1 /* TokenUser */, null, 0, out int len);
+            byte[] buf = new byte[len];
+            if (!GetTokenInformation(token, 1 /* TokenUser */, buf, len, out _))
+                throw new InvalidOperationException($"GetTokenInformation(TokenUser) failed ({Marshal.GetLastWin32Error()}).");
+            IntPtr sidPtr = MemoryMarshal.Read<IntPtr>(buf);
+            if (!ConvertSidToStringSidW(sidPtr, out IntPtr strSid) || strSid == IntPtr.Zero)
+                throw new InvalidOperationException($"ConvertSidToStringSidW failed ({Marshal.GetLastWin32Error()}).");
+            try { return Marshal.PtrToStringUni(strSid) ?? throw new InvalidOperationException("Empty SID string."); }
+            finally { LocalFree(strSid); }
+        }
+        finally { CloseHandle(token); }
+    }
 }

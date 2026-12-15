@@ -1,9 +1,11 @@
 #include "ui/window_preview.h"
+#include "design_tokens.h"
 
 #include "localization.h"
 
 #include "clock.h"
 #include "log.h"
+#include "motion.h"
 #include "win32_path.h"
 
 #include <windowsx.h>
@@ -16,12 +18,11 @@ namespace atrium {
 namespace {
 
 // DIP. A card: its title row, then the window's picture; cards side by side, inset from the glass.
-constexpr float kRadius = 18, kPad = 8, kGap = 6, kCardPad = 8, kTitleH = 28, kImageH = 124, kMinImageW = 150, kMaxImageW = 228;
+constexpr float kRadius = design::kRadiusL, kPad = design::kSpaceS, kGap = design::kSpaceS, kCardPad = design::kSpaceS, kTitleH = design::kRowXs, kImageH = 120,
+                kMinImageW = 144, kMaxImageW = 224;
 constexpr float kCardR = kRadius - kPad; // concentric with the glass
 constexpr UINT_PTR kLeaveTimer = 0x5B01, kFadeTimer = 0x5B02, kPeekTimer = 0x5B03;
 constexpr UINT kLeaveMs = 320, kFadeMs = 140, kPeekMs = 300; // the pointer rests a moment before a peek
-
-D2D1_COLOR_F Alpha(D2D1_COLOR_F c, float a) { return D2D1::ColorF(c.r, c.g, c.b, c.a * a); }
 
 std::wstring TitleOf(HWND h)
 {
@@ -33,8 +34,14 @@ std::wstring TitleOf(HWND h)
 
 void LogThumbFailure(std::unordered_set<HWND>& logged, HWND window, const wchar_t* op, HRESULT hr, SIZE source)
 {
-    if (!logged.insert(window).second)
+    if (logged.contains(window))
         return;
+    if (logged.size() >= 256) {
+        std::erase_if(logged, [](HWND h) { return !IsWindow(h); });
+        if (logged.size() >= 256)
+            logged.clear();
+    }
+    logged.insert(window);
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
     const std::wstring exe = pid ? ProcessImagePath(pid) : L"";
@@ -69,8 +76,10 @@ WindowPreview::~WindowPreview()
 
 void WindowPreview::ClearFading()
 {
-    for (auto& group : fading_)
+    for (auto& group : fading_) {
+        surface_.ForgetImage(group.key);
         DropThumbs(group.cards);
+    }
     fading_.clear();
 }
 
@@ -162,21 +171,27 @@ void WindowPreview::Show(const std::wstring& key, const std::vector<HWND>& windo
     const bool visible = surface_.Visible();
     const bool same = visible && key == key_;
     if (visible && !same) {
-        std::erase_if(fading_, [](auto& group) {
+        std::erase_if(fading_, [this](auto& group) {
             if (group.opacity >= 0.5f / 255)
                 return false;
+            surface_.ForgetImage(group.key);
             DropThumbs(group.cards);
             return true;
         });
         blendFrames_ = 0;
         for (auto& group : fading_)
             group.from = group.opacity;
-        fading_.push_back({std::move(cards_), std::move(icon_), key_, size_, thumbAlpha_, thumbAlpha_});
+        fading_.push_back({std::move(cards_), std::move(icon_), std::move(iconKey_), size_, thumbAlpha_, thumbAlpha_});
         cards_.clear();
         KillTimer(surface_.Hwnd(), kPeekTimer);
     } else if (!visible) {
         ClearFading();
         moveStart_ = 0;
+    }
+    if (!same || icon_.pixels != icon.pixels) {
+        if (!iconKey_.empty())
+            surface_.ForgetImage(iconKey_);
+        iconKey_ = L"preview|" + key + L"|" + std::to_wstring(++iconVersion_);
     }
     key_ = key;
     anchor_ = anchor;
@@ -186,6 +201,7 @@ void WindowPreview::Show(const std::wstring& key, const std::vector<HWND>& windo
     if (cards_.empty())
         return;
     if (!same) {
+        states_.Clear();
         hover_ = pressed_ = -1;
         thumbAlpha_ = 0;
         KillTimer(surface_.Hwnd(), kFadeTimer);
@@ -312,6 +328,7 @@ void WindowPreview::Close()
     KillTimer(surface_.Hwnd(), kPeekTimer);
     peek_.Hide();
     key_.clear();
+    states_.Clear();
     hover_ = pressed_ = -1;
     overClose_ = false;
     inside_ = false;
@@ -379,7 +396,7 @@ void WindowPreview::Paint(Canvas& c)
         c.Fill(D2D1::RectF(0, 0, w, h), kRadius, t.panel);
     for (auto& group : fading_)
         PaintCards(c, group.cards, group.icon, group.key, group.size, group.opacity, false);
-    PaintCards(c, cards_, icon_, key_, size_, thumbAlpha_, true);
+    PaintCards(c, cards_, icon_, iconKey_, size_, thumbAlpha_, true);
     UpdateThumbs();
 }
 
@@ -394,34 +411,37 @@ void WindowPreview::PaintCards(Canvas& c, std::vector<Card>& cards, const IconIm
         Card& card = cards[i];
         const auto rect = FitRect(card.rect, size), close = FitRect(card.close, size), image = FitRect(card.image, size);
         const bool over = active && int(i) == hover_;
-        float hv = active ? card.hover.Step(over, c.now) : card.hover.value;
-        if (active && card.hover.moving)
-            c.Continue();
-        if (hv > 0.001f)
-            c.Fill(rect, kCardR, Alpha(t.hover, hv));
-        if (active && int(i) == pressed_)
-            c.Fill(rect, kCardR, t.press);
+        const bool pressed = active && int(i) == pressed_;
+        const kit::State cs = active ? states_.Of(c, L"card:" + std::to_wstring(i), over, pressed && !overClose_) : kit::State{};
+        const float hv = cs.hover;
+        if (hv > 0.001f || cs.press > 0.001f)
+            c.Fill(rect, kCardR, kit::Plate(t, cs));
         // The title row: the app's icon, the window's title, the close button with the pointer on the card.
         float ty = rect.top + kCardPad, cy = ty + kTitleH / 2 - 2;
         float textLeft = rect.left + kCardPad + 2;
         if (!icon.Empty()) {
-            c.Image(L"preview|" + key, icon, D2D1::RectF(textLeft, cy - 8, textLeft + 16, cy + 8));
+            c.Image(key, icon, D2D1::RectF(textLeft, cy - 8, textLeft + 16, cy + 8));
             textLeft += 22;
         }
         float textRight = rect.right - kCardPad - (hv > 0.01f ? 28 : 2);
-        c.Text(card.title.empty() ? Tr(L"Windows") : card.title, D2D1::RectF(textLeft, ty - 2, textRight, ty + kTitleH - 2), 12.5f, t.text,
+        c.Text(card.title.empty() ? Tr(L"Windows") : card.title, D2D1::RectF(textLeft, ty - 2, textRight, ty + kTitleH - 2), design::kTypeBody, t.text,
                DWRITE_FONT_WEIGHT_MEDIUM);
         if (hv > 0.01f) {
-            D2D1_COLOR_F plate = over && overClose_ ? D2D1::ColorF(0.91f, 0.27f, 0.23f, 0.95f * hv) : Alpha(t.hover, hv);
-            c.Fill(close, 12, plate);
-            c.Glyph(L"", close, 10, over && overClose_ ? D2D1::ColorF(1, 1, 1, hv) : Alpha(t.text, hv));
+            const D2D1_POINT_2F closeAt{(close.left + close.right) / 2, (close.top + close.bottom) / 2};
+            const kit::State xs = states_.Of(c, L"close:" + std::to_wstring(i), over && overClose_, pressed && overClose_);
+            c.BeginGroup(hv, 1, closeAt.x, closeAt.y);
+            kit::IconButton(c, t, closeAt, design::kControlIconButtonSmall, Icon::X, kit::Style::Plain, xs);
+            c.EndGroup();
         }
         // Use the app's icon only when DWM could not provide a thumbnail.
         if (!card.thumb) {
-            c.Fill(image, kCardR - 4, t.card);
+            kit::Card(c, t, image, kCardR - 4);
             float ic = std::min(48.f, (image.bottom - image.top) * 0.5f), mx = (image.left + image.right) / 2, my = (image.top + image.bottom) / 2;
+            const D2D1_RECT_F ir = D2D1::RectF(mx - ic / 2, my - ic / 2, mx + ic / 2, my + ic / 2);
             if (!icon.Empty())
-                c.Image(L"preview|" + key, icon, D2D1::RectF(mx - ic / 2, my - ic / 2, mx + ic / 2, my + ic / 2), 0.9f);
+                c.Image(key, icon, ir);
+            else
+                kit::IconPlaceholder(c, t, ir, Icon::AppWindow);
         }
     }
     c.EndGroup();

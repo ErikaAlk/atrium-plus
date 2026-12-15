@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace atrium {
@@ -33,7 +34,19 @@ inline bool IsGamePidCacheValid(ULONGLONG nowMs, ULONGLONG expiresAtMs, uint64_t
 // The stageExcluded entries that are paths (folders end in a backslash): games the user marked.
 void SetUserGames(const std::vector<std::wstring>& entries);
 bool IsGameWindow(HWND window);
+// `window`'s game as an entry of the stageExcluded list, as the settings app's "find games" writes it:
+// its store library folder (...\steamapps\common\<game>\ with the slash), else its program's path. Empty when
+// it is not a game, or the user's list has it already.
+std::wstring GameListEntry(HWND window);
+// Pure store-path helpers: true when `path` belongs to an excluded helper/launcher under a store
+// folder, or belongs to a recognized game under a store library folder.
+bool IsExcludedStoreAppPath(std::wstring_view path);
+bool IsStoreGamePath(std::wstring_view path);
 // The window in front on `monitor` is a game filling it (or the screen is held exclusively).
 bool GameInFront(HMONITOR monitor);
+// Returns the PID of the foreground exclusive/game window or any open game window among `windows`.
+std::uint32_t FindRunningGamePid(const std::vector<HWND>& windows);
+// True while `pid` is still running (`processHandle` avoids reopening when already watched).
+bool IsProcessAlive(std::uint32_t pid, HANDLE processHandle = nullptr);
 
 } // namespace atrium

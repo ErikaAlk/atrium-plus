@@ -58,4 +58,33 @@ internal sealed record DesktopDisplay(string Id, string Name, string Details, bo
         }, IntPtr.Zero);
         return [.. displays.OrderByDescending(d => d.Primary).ThenBy(d => d.Left).ThenBy(d => d.Top)];
     }
+
+    internal static double ComputeDisplayWidthLimit(
+        IReadOnlyList<DesktopDisplay> displays, string dockDisplayMode, string dockDisplayId, string barEdge)
+    {
+        const double MinWidth = 300, FallbackMax = 4000, HardMax = 8000, Step = 10;
+        if (displays.Count == 0) return FallbackMax;
+        bool vertical = barEdge is "left" or "right";
+        double Span(DesktopDisplay d)
+        {
+            double scale = d.Scale > 0 ? d.Scale : 1;
+            int px = vertical ? (d.WorkHeight > 0 ? d.WorkHeight : d.Height) : (d.WorkWidth > 0 ? d.WorkWidth : d.Width);
+            return px > 0 ? px / scale : FallbackMax;
+        }
+        DesktopDisplay? fixedMatch = null;
+        DesktopDisplay? primary = null;
+        foreach (var d in displays)
+        {
+            if (fixedMatch is null && d.Id == dockDisplayId) fixedMatch = d;
+            if (primary is null && d.Primary) primary = d;
+        }
+        double dipSpan = dockDisplayMode switch
+        {
+            "fixed" => Span(fixedMatch ?? primary ?? displays[0]),
+            "primary" => Span(primary ?? displays[0]),
+            _ => displays.Max(Span),
+        };
+        double stepped = Math.Floor(dipSpan / Step) * Step;
+        return Math.Clamp(stepped, MinWidth, HardMax);
+    }
 }

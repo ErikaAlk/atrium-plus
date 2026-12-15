@@ -1,6 +1,7 @@
 // Stable popup viewport: arrivals move cards instead of resizing their glass window.
 #pragma once
 
+#include "bar_edge.h"
 #include "notice.h"
 
 #include <shellapi.h>
@@ -37,15 +38,51 @@ inline PopupLayout TopRightLayout(const RECT& work, float scale, float width, fl
     return CornerLayout(work, scale, width, card, gap, edge, count, controls, false, false);
 }
 
+// Centre a popup on the clicked bell along the bar, retaining PopupRect's monitor margins.
+inline RECT AtBell(RECT button, RECT bell, RECT work, BarEdge edge, LONG margin)
+{
+    const LONG w = button.right - button.left, h = button.bottom - button.top;
+    if (w <= 0 || h <= 0 || work.right - work.left < w + 2 * margin || work.bottom - work.top < h + 2 * margin)
+        return {};
+    if (Vertical(edge)) {
+        const LONG y = std::clamp(bell.top + (bell.bottom - bell.top - h) / 2, work.top + margin, work.bottom - margin - h);
+        button.top = y;
+        button.bottom = y + h;
+    } else {
+        const LONG x = std::clamp(bell.left + (bell.right - bell.left - w) / 2, work.left + margin, work.right - margin - w);
+        button.left = x;
+        button.right = x + w;
+    }
+    return button;
+}
+
+// A corner centre uses a full-height scrolling window. Keep its far end clear of the button,
+// even when a long list is open. If its own controls are here already, use those instead.
+inline bool ReserveQuickClear(RECT& work, RECT column, RECT button, bool bottom, LONG minimumHeight, LONG gap)
+{
+    if (button.right + gap <= column.left || button.left - gap >= column.right || button.bottom + gap <= column.top || button.top - gap >= column.bottom)
+        return true;
+    if (bottom) {
+        if (column.bottom - button.bottom < minimumHeight + gap)
+            return false;
+        work.top = button.bottom;
+    } else {
+        if (button.top - column.top < minimumHeight + gap)
+            return false;
+        work.bottom = button.top;
+    }
+    return true;
+}
+
 inline float CardTop(size_t index, float card, float gap, float scroll) { return float(index) * (card + gap) - scroll; }
 
 inline bool AcceptsNotificationPopup(QUERY_USER_NOTIFICATION_STATE state, bool quietIsOurs, bool fullScreenInFront, bool notifyFullscreen, bool gameInFront)
 {
     switch (state) {
     case QUNS_ACCEPTS_NOTIFICATIONS:
-    case QUNS_APP: return true;
-    case QUNS_QUIET_TIME: return quietIsOurs;
+    case QUNS_APP:
     case QUNS_BUSY: return !fullScreenInFront || (notifyFullscreen && !gameInFront);
+    case QUNS_QUIET_TIME: return quietIsOurs && (!fullScreenInFront || (notifyFullscreen && !gameInFront));
     case QUNS_RUNNING_D3D_FULL_SCREEN:
     case QUNS_PRESENTATION_MODE:
     case QUNS_NOT_PRESENT:

@@ -3,18 +3,11 @@
 #include "render/bar_painter.h"
 #include "render/hover_wave.h"
 
-#include <cmath>
-#include <iostream>
-#include <stdexcept>
+#include <gtest/gtest.h>
 
 using namespace atrium;
 
 namespace {
-void Require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::runtime_error(message);
-}
 
 BarScene Scene(float scale = 1)
 {
@@ -38,7 +31,7 @@ void Settle(HoverWave& wave, const BarScene& scene)
 
 void Move(BarScene& scene, NearHover& control, float distance) { control.Sample(scene, {scene.pointerX, scene.bar.top - distance * scene.scale}, 40, 4, true); }
 
-void CheckSmallLeave()
+TEST(HoverWaveTest, SmallLeave)
 {
     for (float scale : {1.f, 1.5f}) {
         BarScene scene = Scene(scale);
@@ -46,25 +39,27 @@ void CheckSmallLeave()
         NearHover control;
         Move(scene, control, -20);
         Settle(wave, scene);
-        Require(wave.Height(scene.magnifyLift) == 20 * scale && wave.Scale(scene.pointerX, 40 * scale) > 1.6f,
-                "ordinary hover establishes real glass rise and icon magnification before departure");
+        EXPECT_EQ(wave.Height(scene.magnifyLift), 20 * scale) << "ordinary hover establishes real glass rise before departure";
+        EXPECT_GT(wave.Scale(scene.pointerX, 40 * scale), 1.6f) << "ordinary hover establishes icon magnification before departure";
         Move(scene, control, 4);
         Settle(wave, scene);
-        Require(wave.Height(scene.magnifyLift) == 20 * scale, "the geometry remains raised through the four-DIP leave boundary");
+        EXPECT_EQ(wave.Height(scene.magnifyLift), 20 * scale) << "the geometry remains raised through the four-DIP leave boundary";
         Move(scene, control, 5);
-        Require(scene.pointerX >= 0 && !scene.nearRise && !scene.nearMagnify,
-                "departure clears the early response while the expanded input region still has the pointer");
+        EXPECT_GE(scene.pointerX, 0) << "expanded input region still has the pointer";
+        EXPECT_FALSE(scene.nearRise) << "departure clears nearRise while the expanded input region still has the pointer";
+        EXPECT_FALSE(scene.nearMagnify) << "departure clears nearMagnify while the expanded input region still has the pointer";
         wave.Update(scene, 16);
-        Require(wave.Height(scene.magnifyLift) < 20 * scale && wave.Scale(scene.pointerX, 40 * scale) < 1.6f,
-                "leave four must start collapsing real geometry at five DIP despite ordinary hover input");
+        EXPECT_LT(wave.Height(scene.magnifyLift), 20 * scale) << "leave four must start collapsing rise at five DIP despite ordinary hover input";
+        EXPECT_LT(wave.Scale(scene.pointerX, 40 * scale), 1.6f) << "leave four must start collapsing magnification at five DIP despite ordinary hover input";
         Settle(wave, scene);
-        Require(wave.Height(scene.magnifyLift) == 0 && wave.Scale(scene.pointerX, 40 * scale) == 1 && wave.MapX(20 * scale) == 20 * scale &&
-                    wave.MapX(420 * scale) == 420 * scale,
-                "released glass and icons return to baseline without waiting for the expanded input region to end");
+        EXPECT_EQ(wave.Height(scene.magnifyLift), 0) << "released glass returns to baseline without waiting for expanded input region to end";
+        EXPECT_EQ(wave.Scale(scene.pointerX, 40 * scale), 1) << "released icons return to baseline without waiting for expanded input region to end";
+        EXPECT_EQ(wave.MapX(20 * scale), 20 * scale) << "released left glass edge returns to baseline";
+        EXPECT_EQ(wave.MapX(420 * scale), 420 * scale) << "released right glass edge returns to baseline";
     }
 }
 
-void CheckMoveBeforeTick()
+TEST(HoverWaveTest, MoveBeforeTick)
 {
     BarScene scene = Scene();
     HoverWave wave;
@@ -73,13 +68,14 @@ void CheckMoveBeforeTick()
     Settle(wave, scene);
     control.Sample(scene, {120, 196}, 40, 4, true);
     wave.Update(scene, 16); // render the move before the next timer tick
-    Require(wave.Height(20) == 20 && wave.Scale(120, 40) > 1.6f, "a move still within leave four must publish near flags with its new Y before rendering");
+    EXPECT_EQ(wave.Height(20), 20) << "a move still within leave four must publish near flags with its new Y before rendering";
+    EXPECT_GT(wave.Scale(120, 40), 1.6f) << "a move still within leave four must keep icon magnification";
     control.Sample(scene, {120, 195}, 40, 4, true);
     wave.Update(scene, 16);
-    Require(wave.Height(20) < 20, "the same coherent move sampling must release immediately beyond leave four");
+    EXPECT_LT(wave.Height(20), 20) << "the same coherent move sampling must release immediately beyond leave four";
 }
 
-void CheckIndependentChannels()
+TEST(HoverWaveTest, IndependentChannels)
 {
     for (bool releaseRise : {false, true}) {
         BarScene scene = Scene();
@@ -91,28 +87,32 @@ void CheckIndependentChannels()
         Settle(wave, scene);
         Move(scene, control, 5);
         Settle(wave, scene);
-        Require(wave.Height(20) == (releaseRise ? 0.f : 20.f), "the rise channel uses its own early-response switch rather than the icon switch");
-        Require(releaseRise ? wave.Scale(120, 40) > 1.6f : wave.Scale(120, 40) == 1,
-                "the magnification channel releases independently while ordinary hover still drives the other channel");
+        EXPECT_EQ(wave.Height(20), releaseRise ? 0.f : 20.f) << "the rise channel uses its own early-response switch rather than the icon switch";
+        if (releaseRise)
+            EXPECT_GT(wave.Scale(120, 40), 1.6f) << "the magnification channel remains raised while rise releases";
+        else
+            EXPECT_EQ(wave.Scale(120, 40), 1) << "the magnification channel releases independently while ordinary hover still drives rise";
     }
 }
 
-void CheckOrdinaryHover()
+TEST(HoverWaveTest, OrdinaryHover)
 {
     BarScene scene = Scene();
     scene.earlyRise = scene.earlyMagnify = false;
     scene.pointerY = 195;
     HoverWave wave;
     Settle(wave, scene);
-    Require(wave.Height(20) == 20 && wave.Scale(120, 40) > 1.6f, "with early response disabled the expanded region keeps ordinary hover working");
-    Require(std::fabs(wave.MapX(20) + 8) < 0.001f && std::fabs(wave.MapX(420) - 448) < 0.001f,
-            "the shared production wave still maps the glass edges to the expected stretched positions");
+    EXPECT_EQ(wave.Height(20), 20) << "with early response disabled the expanded region keeps ordinary hover working";
+    EXPECT_GT(wave.Scale(120, 40), 1.6f) << "with early response disabled the expanded region keeps icon magnification working";
+    EXPECT_NEAR(wave.MapX(20), -8.f, 0.001f) << "the shared production wave still maps the left glass edge to the expected stretched position";
+    EXPECT_NEAR(wave.MapX(420), 448.f, 0.001f) << "the shared production wave still maps the right glass edge to the expected stretched position";
     scene.pointerX = -1;
     Settle(wave, scene);
-    Require(wave.Height(20) == 0 && wave.Scale(120, 40) == 1, "ordinary hover collapses when the input pointer leaves");
+    EXPECT_EQ(wave.Height(20), 0) << "ordinary hover rise collapses when the input pointer leaves";
+    EXPECT_EQ(wave.Scale(120, 40), 1) << "ordinary hover magnification collapses when the input pointer leaves";
 }
 
-void CheckEarlyOnly()
+TEST(HoverWaveTest, EarlyOnly)
 {
     BarScene scene = Scene();
     scene.pointerX = -1;
@@ -120,64 +120,59 @@ void CheckEarlyOnly()
     scene.nearRise = scene.nearMagnify = true;
     HoverWave wave;
     Settle(wave, scene);
-    Require(wave.Height(20) == 20 && wave.Scale(120, 40) > 1.6f, "early response still animates before the pointer belongs to the input window");
+    EXPECT_EQ(wave.Height(20), 20) << "early response still animates rise before the pointer belongs to the input window";
+    EXPECT_GT(wave.Scale(120, 40), 1.6f) << "early response still animates magnification before the pointer belongs to the input window";
     scene.nearRise = scene.nearMagnify = false;
     scene.nearX = -1;
     Settle(wave, scene);
-    Require(wave.Height(20) == 0 && wave.Scale(120, 40) == 1, "early-only geometry collapses after release too");
+    EXPECT_EQ(wave.Height(20), 0) << "early-only rise geometry collapses after release too";
+    EXPECT_EQ(wave.Scale(120, 40), 1) << "early-only magnification collapses after release too";
 }
 
-void CheckDragging()
+TEST(HoverWaveTest, Dragging)
 {
     BarScene scene = Scene();
     HoverWave wave;
     Settle(wave, scene);
     scene.dragKey = L"app";
     Settle(wave, scene);
-    Require(wave.Height(20) == 0 && wave.Scale(120, 40) == 1, "dragging does not become ordinary hover in the shared wave consumer");
+    EXPECT_EQ(wave.Height(20), 0) << "dragging does not become ordinary hover rise in the shared wave consumer";
+    EXPECT_EQ(wave.Scale(120, 40), 1) << "dragging does not become ordinary hover magnification in the shared wave consumer";
 }
 
-void CheckRetarget()
+TEST(HoverWaveTest, Retarget)
 {
     BarScene scene = Scene();
     HoverWave wave;
     Settle(wave, scene);
     const float start = wave.Centre();
     scene.pointerX += 100;
-    Require(wave.Update(scene, 16) && wave.Centre() > start && wave.Centre() < scene.pointerX, "wave follows the next icon across multiple frames");
+    ASSERT_TRUE(wave.Update(scene, 16));
+    EXPECT_GT(wave.Centre(), start);
+    EXPECT_LT(wave.Centre(), scene.pointerX);
     const float intermediate = wave.Centre();
     scene.pointerX = start;
-    Require(wave.Update(scene, 16) && wave.Centre() < intermediate && wave.Centre() > start, "reversal continues from the displayed position");
+    ASSERT_TRUE(wave.Update(scene, 16));
+    EXPECT_LT(wave.Centre(), intermediate);
+    EXPECT_GT(wave.Centre(), start);
     Settle(wave, scene);
-    Require(wave.Centre() == start && !wave.Update(scene, 16), "wave settles and stops requesting frames");
+    EXPECT_EQ(wave.Centre(), start);
+    EXPECT_FALSE(wave.Update(scene, 16));
 }
 
-void CheckIdleHover()
+TEST(HoverWaveTest, IdleHover)
 {
     motion::Follow hover;
     hover.Step(false, 100);
-    Require(hover.Step(true, 5000) == 0 && hover.moving, "idle time must not advance a new hover");
+    EXPECT_EQ(hover.Step(true, 5000), 0);
+    EXPECT_TRUE(hover.moving);
     const float entered = hover.Step(true, 5050);
-    Require(std::fabs(entered - (1 - std::exp(-1.f))) < 0.001f, "entry uses the design hover rate");
-    Require(hover.Step(false, 5055) == entered, "leave starts from the displayed opacity");
+    EXPECT_NEAR(entered, 1 - std::exp(-1.f), 0.001f);
+    EXPECT_EQ(hover.Step(false, 5055), entered);
     const float leaving = hover.Step(false, 5105);
-    Require(std::fabs(leaving - entered * std::exp(-0.55f)) < 0.001f, "leave uses the design exit rate");
-    Require(hover.Step(true, 5110) == leaving && hover.Step(true, 5160) > leaving, "re-entry reverses a partially faded hover");
+    EXPECT_NEAR(leaving, entered * std::exp(-0.55f), 0.001f);
+    EXPECT_EQ(hover.Step(true, 5110), leaving);
+    EXPECT_GT(hover.Step(true, 5160), leaving);
 }
-} // namespace
 
-int main()
-{
-    bool passed = true;
-    for (auto check : {CheckSmallLeave, CheckMoveBeforeTick, CheckIndependentChannels, CheckOrdinaryHover, CheckEarlyOnly, CheckDragging, CheckRetarget, CheckIdleHover}) {
-        try {
-            check();
-        } catch (const std::exception& error) {
-            std::cerr << error.what() << '\n';
-            passed = false;
-        }
-    }
-    if (!passed)
-        return 1;
-    std::cout << "Four-DIP departure, real wave geometry, independent channels and ordinary hover checks passed.\n";
-}
+} // namespace

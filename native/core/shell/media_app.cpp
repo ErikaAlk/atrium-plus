@@ -1,11 +1,11 @@
 // The media session's player as an app: its window brought forward, its name as the shell shows it.
 #include "shell/media_app.h"
 
+#include "shell/shell_launch.h"
 #include "shell/task_rules.h"
 #include "win32_path.h"
 
 #include <dwmapi.h>
-#include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
@@ -77,6 +77,7 @@ HWND FindHiddenAppWindow(const std::wstring& targetFolded, const std::wstring& t
     EnumWindows(
         [](HWND h, LPARAM l) -> BOOL {
             auto& k = *reinterpret_cast<Look*>(l);
+            const DWORD style = static_cast<DWORD>(GetWindowLongW(h, GWL_STYLE));
             const DWORD ex = static_cast<DWORD>(GetWindowLongW(h, GWL_EXSTYLE));
             const bool owned = GetWindow(h, GW_OWNER) != nullptr, vis = IsWindowVisible(h) != FALSE, en = IsWindowEnabled(h) != FALSE;
             DWORD cloaked = 0;
@@ -84,7 +85,7 @@ HWND FindHiddenAppWindow(const std::wstring& targetFolded, const std::wstring& t
             wchar_t cls[128] = {}, title[512] = {};
             GetClassNameW(h, cls, ARRAYSIZE(cls));
             InternalGetWindowText(h, title, ARRAYSIZE(title));
-            if (!IsHiddenMainWindowCandidate(vis, owned, ex, en, cloaked != 0, title, cls))
+            if (!IsHiddenMainWindowCandidate(vis, owned, style, ex, en, cloaked != 0, title, cls))
                 return TRUE;
             DWORD pid = 0;
             GetWindowThreadProcessId(h, &pid);
@@ -92,8 +93,7 @@ HWND FindHiddenAppWindow(const std::wstring& targetFolded, const std::wstring& t
             if (!pid || !ProcessMatchesAppId(pid, *k.folded, *k.stem) || !GetWindowRect(h, &r))
                 return TRUE;
             k.hwnds.push_back(h);
-            k.cands.push_back(
-                {r, static_cast<DWORD>(GetWindowLongW(h, GWL_STYLE)), ex, owned, en, cloaked != 0, title[0] != L'\0', IsSystemHelperWindowClass(cls)});
+            k.cands.push_back({r, style, ex, owned, en, cloaked != 0, title[0] != L'\0', IsSystemHelperWindowClass(cls)});
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&look));
@@ -129,31 +129,28 @@ void ActivatePlayerApp(const std::wstring& appId)
             SwitchToThisWindow(hwnd, TRUE);
         return;
     }
-    if (hasBang) {
-        winrt::com_ptr<IApplicationActivationManager> aam;
-        DWORD pid = 0;
-        if (SUCCEEDED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(aam.put()))) && aam &&
-            SUCCEEDED(aam->ActivateApplication(appId.c_str(), nullptr, AO_NONE, &pid)))
-            return;
-    }
     std::wstring target = isPackaged ? std::wstring{} : FindRunningProcessImage(ctx.targetFolded, ctx.targetStem);
     if (FoldCase(target).find(L"\\windowsapps\\") != std::wstring::npos)
         target.clear();
+    LaunchRequest req;
     if (target.empty()) {
-        if (hasBang)
-            target = L"shell:AppsFolder\\" + appId;
-        else if (isPackaged)
+        if (hasBang) {
+            req.target = appId;
+            req.kind = LaunchTargetKind::AppUserModelId;
+        } else if (isPackaged) {
             return;
-        else
-            target = appId;
+        } else {
+            req.target = appId;
+            req.kind = LaunchTargetKind::Executable;
+        }
+    } else {
+        req.target = target;
+        req.kind = LaunchTargetKind::Executable;
     }
-    SHELLEXECUTEINFOW sei{};
-    sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
-    sei.lpVerb = L"open";
-    sei.lpFile = target.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    ShellExecuteExW(&sei);
+    req.verb = L"open";
+    req.privilege = LaunchPrivilege::ShellDefault;
+    req.noAsync = true;
+    ShellLaunch(req);
 }
 
 std::wstring ResolveAppName(const std::wstring& appId, std::unordered_map<std::wstring, std::wstring>& cache)
@@ -180,6 +177,9 @@ std::wstring ResolveAppName(const std::wstring& appId, std::unordered_map<std::w
         if (!name.empty() && std::iswlower(static_cast<wint_t>(name.front())))
             name.front() = static_cast<wchar_t>(std::towupper(static_cast<wint_t>(name.front())));
     }
+    constexpr size_t kMaxAppNameCache = 256;
+    if (cache.size() >= kMaxAppNameCache)
+        cache.clear();
     cache[appId] = name;
     return name;
 }

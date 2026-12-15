@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
 
@@ -25,6 +26,7 @@ internal static class Loc
     // the fallback for a language whose dates are not translated yet.
     public static bool English => !Chinese;
     public static bool Chinese => Tag.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+    public static CultureInfo DateCulture => CultureInfo.GetCultureInfo(Chinese ? "zh-CN" : "en-US");
 
     // The picker: manifest order, with the source language first.
     public static List<(string Tag, string Name)> Languages =>
@@ -249,13 +251,138 @@ internal static class Loc
         return languages;
     }
 
+    // Tag for a element whose text is a name, not a phrase (a type style, a token): Localize leaves it as it is.
+    public static readonly object Verbatim = new();
+
     public static void Localize(DependencyObject root)
     {
-        if (Tag == "en") return;
+        if (Tag == "en" || root is FrameworkElement { Tag: var tag } && ReferenceEquals(tag, Verbatim)) return;
         ApplyTo(root);
+        if (root is Button { Flyout: { } buttonFlyout })
+            LocalizeFlyout(buttonFlyout);
+        if (root is FrameworkElement { ContextFlyout: { } contextFlyout })
+            LocalizeFlyout(contextFlyout);
         int children = VisualTreeHelper.GetChildrenCount(root);
-        for (int i = 0; i < children; i++)
-            Localize(VisualTreeHelper.GetChild(root, i));
+        if (children > 0)
+        {
+            for (int i = 0; i < children; i++)
+                Localize(VisualTreeHelper.GetChild(root, i));
+            return;
+        }
+        // Collapsed pages and panels have no visual tree before Loaded: walk logical children.
+        switch (root)
+        {
+            case UserControl uc when uc is not ToggleTile && uc.Content is DependencyObject ucChild:
+                Localize(ucChild);
+                break;
+            case Border border when border.Child is DependencyObject borderChild:
+                Localize(borderChild);
+                break;
+            case Panel panel:
+                foreach (var child in panel.Children)
+                    Localize(child);
+                break;
+            case ContentPresenter presenter when presenter.Content is DependencyObject presenterChild:
+                Localize(presenterChild);
+                break;
+        }
+    }
+
+    public static void LocalizeTemplateControls(DependencyObject root)
+    {
+        if (Tag == "en") return;
+        int children = VisualTreeHelper.GetChildrenCount(root);
+        if (children > 0)
+        {
+            for (int i = 0; i < children; i++)
+                LocalizeTemplateChild(VisualTreeHelper.GetChild(root, i));
+            return;
+        }
+        switch (root)
+        {
+            case Border border when border.Child is DependencyObject borderChild:
+                LocalizeTemplateChild(borderChild);
+                break;
+            case Panel panel:
+                foreach (var child in panel.Children)
+                    LocalizeTemplateChild(child);
+                break;
+        }
+    }
+
+    private static void LocalizeTemplateChild(DependencyObject child)
+    {
+        switch (child)
+        {
+            case ComboBox combo:
+                LocalizeComboBox(combo);
+                ApplyMetadata(combo);
+                break;
+            case ContentControl control:
+                ApplyMetadata(control);
+                if (control is Button { Flyout: { } buttonFlyout })
+                    LocalizeFlyout(buttonFlyout);
+                break;
+            default:
+                LocalizeTemplateControls(child);
+                break;
+        }
+    }
+
+    private static void LocalizeFlyout(FlyoutBase flyout)
+    {
+        switch (flyout)
+        {
+            case Flyout { Content: DependencyObject content }:
+                Localize(content);
+                break;
+            case MenuFlyout menu:
+                LocalizeMenuItems(menu.Items);
+                break;
+        }
+    }
+
+    private static void LocalizeMenuItems(IList<MenuFlyoutItemBase> items)
+    {
+        foreach (var item in items)
+        {
+            ApplyTo(item);
+            if (item is MenuFlyoutSubItem sub)
+                LocalizeMenuItems(sub.Items);
+        }
+    }
+
+    private static void LocalizeComboBox(ComboBox combo)
+    {
+        if (combo.Header is string comboHeader) combo.Header = T(comboHeader);
+        if (!string.IsNullOrEmpty(combo.PlaceholderText)) combo.PlaceholderText = T(combo.PlaceholderText);
+        for (int i = 0; i < combo.Items.Count; i++)
+        {
+            if (combo.Items[i] is not ComboBoxItem item) continue;
+            if (item.Content is string itemText && !string.IsNullOrEmpty(itemText))
+                item.Content = T(itemText);
+            ApplyMetadata(item);
+        }
+        if (combo.SelectedIndex >= 0 && combo.SelectedIndex < combo.Items.Count &&
+            combo.Items[combo.SelectedIndex] is ComboBoxItem { Content: string selectedText } &&
+            FindVisualChild<ContentPresenter>(combo, "ContentPresenter") is { } presenter &&
+            !Equals(presenter.Content, selectedText))
+        {
+            presenter.Content = selectedText;
+        }
+    }
+
+    private static T? FindVisualChild<T>(DependencyObject parent, string? name = null) where T : FrameworkElement
+    {
+        for (int i = 0, n = VisualTreeHelper.GetChildrenCount(parent); i < n; i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is T match && (name == null || string.Equals(match.Name, name, StringComparison.Ordinal)))
+                return match;
+            if (FindVisualChild<T>(child, name) is { } nested)
+                return nested;
+        }
+        return null;
     }
 
     private static void TranslateInlines(InlineCollection inlines)
@@ -290,13 +417,7 @@ internal static class Loc
                 if (toggle.OffContent is string off) toggle.OffContent = T(off);
                 break;
             case ComboBox combo:
-                if (combo.Header is string comboHeader) combo.Header = T(comboHeader);
-                if (!string.IsNullOrEmpty(combo.PlaceholderText)) combo.PlaceholderText = T(combo.PlaceholderText);
-                for (int i = 0; i < combo.Items.Count; i++)
-                {
-                    if (combo.Items[i] is ComboBoxItem item && item.Content is string itemText && !string.IsNullOrEmpty(itemText))
-                        item.Content = T(itemText);
-                }
+                LocalizeComboBox(combo);
                 break;
             case TextBox box:
                 if (box.Header is string boxHeader) box.Header = T(boxHeader);
@@ -304,7 +425,7 @@ internal static class Loc
                 break;
             case ToggleTile tile:
                 tile.Title = T(tile.Title);
-                tile.Note = T(tile.Note);
+                if (!string.IsNullOrWhiteSpace(tile.Note)) tile.Note = T(tile.Note);
                 tile.SwitchName = T(tile.SwitchName);
                 break;
             case NavLabel nav:
@@ -325,8 +446,16 @@ internal static class Loc
                 sub.Text = T(sub.Text);
                 break;
         }
+        ApplyMetadata(d);
+    }
+
+    private static void ApplyMetadata(DependencyObject d)
+    {
         if (ToolTipService.GetToolTip(d) is string tip)
-            ToolTipService.SetToolTip(d, T(tip));
+        {
+            string? resolved = string.IsNullOrWhiteSpace(tip) ? null : T(tip);
+            ToolTipService.SetToolTip(d, string.IsNullOrWhiteSpace(resolved) ? null! : resolved);
+        }
         string name = AutomationProperties.GetName(d);
         if (!string.IsNullOrEmpty(name))
             AutomationProperties.SetName(d, T(name));

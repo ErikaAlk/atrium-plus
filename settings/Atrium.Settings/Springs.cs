@@ -15,6 +15,10 @@ public sealed partial class KnobFace : Grid
 {
     private ToggleSwitch? _owner;
     private Visual? _visual;
+    private TranslateTransform? _knob;
+    private UIElement? _trackOn;
+    private VisualStateGroup? _toggles;
+    private long _knobWatch;
     private bool _pressed;
     private readonly PointerEventHandler _down, _up;
 
@@ -38,7 +42,34 @@ public sealed partial class KnobFace : Grid
         owner.AddHandler(PointerCanceledEvent, _up, true);
         owner.AddHandler(PointerCaptureLostEvent, _up, true);
         owner.Toggled += OnToggled;
+        // A drag (or a hold that drifts) puts the switch in Dragging, which drops On's accent track:
+        // the track follows the knob instead, so a switch that is on does not blink grey.
+        if (Parent is FrameworkElement { RenderTransform: TranslateTransform knob, Parent: Panel root })
+        {
+            _knob = knob;
+            _trackOn = root.Children.OfType<FrameworkElement>().FirstOrDefault(x => x.Name == "TrackOn");
+            _knobWatch = knob.RegisterPropertyChangedCallback(TranslateTransform.XProperty, (_, _) => FollowKnob());
+            FollowKnob();
+            // Dragging has no knob offset of its own: until the drag moves it, the knob would fall back
+            // to its local X (0, the off side). It starts where it rests.
+            _toggles = VisualStateManager.GetVisualStateGroups(root).FirstOrDefault(g => g.Name == "ToggleStates");
+            _toggles?.CurrentStateChanging += OnToggleState;
+        }
     }
+
+    private void OnToggleState(object sender, VisualStateChangedEventArgs e)
+    {
+        if (e.NewState?.Name == "Dragging" && _knob != null && _owner != null)
+            _knob.X = _owner.IsOn ? KnobTravel : 0;
+    }
+
+    private void FollowKnob()
+    {
+        if (_knob == null || _trackOn == null) return;
+        _trackOn.Opacity = Math.Clamp(_knob.X / KnobTravel, 0, 1);
+    }
+
+    private const double KnobTravel = 20; // SwitchStyle: the On state's knob offset (44 - 2 x 2 inset - 20 knob)
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
@@ -49,6 +80,11 @@ public sealed partial class KnobFace : Grid
         _owner.RemoveHandler(PointerCaptureLostEvent, _up);
         _owner.Toggled -= OnToggled;
         _owner = null;
+        _knob?.UnregisterPropertyChangedCallback(TranslateTransform.XProperty, _knobWatch);
+        _knob = null;
+        _trackOn = null;
+        _toggles?.CurrentStateChanging -= OnToggleState;
+        _toggles = null;
     }
 
     // Anchored on the side it rests on, it grows towards the other side.
@@ -93,7 +129,7 @@ public sealed partial class SegmentTrack : Grid
 {
     private readonly Border _pill = new()
     {
-        CornerRadius = new CornerRadius(13),
+        CornerRadius = new CornerRadius(14), // a capsule 28 tall, 2 inside the track (concentric)
         BorderThickness = new Thickness(1),
         HorizontalAlignment = HorizontalAlignment.Left,
         IsHitTestVisible = false,
@@ -106,7 +142,7 @@ public sealed partial class SegmentTrack : Grid
     public SegmentTrack()
     {
         Background = Tokens.Brush("FillBrush");
-        CornerRadius = new CornerRadius(15);
+        CornerRadius = new CornerRadius(16);
         Padding = new Thickness(2);
         VerticalAlignment = VerticalAlignment.Center;
         HorizontalAlignment = HorizontalAlignment.Left;
@@ -115,6 +151,12 @@ public sealed partial class SegmentTrack : Grid
         _pill.RenderTransform = _move;
         Children.Add(_pill); // before the XAML children: it sits behind them
         Loaded += (_, _) => Setup();
+        Unloaded += (_, _) =>
+        {
+            if (!_ticking) return;
+            CompositionTarget.Rendering -= Tick;
+            _ticking = false;
+        };
         // A choice made while the track was hidden (not laid out) could not be measured: the outline
         // goes to it once the track is laid out or comes into view.
         SizeChanged += (_, _) => Sync();

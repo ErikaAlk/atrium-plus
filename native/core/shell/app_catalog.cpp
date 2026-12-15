@@ -1,10 +1,12 @@
 #include "shell/app_catalog.h"
 
 #include "log.h"
+#include "shell/app_catalog_rules.h"
 #include "shell/shell_icon.h"
+#include "shell/shell_launch.h"
 #include "shell/start_layout.h"
+#include "shell/system_search.h"
 
-#include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <knownfolders.h>
@@ -12,25 +14,19 @@
 #include <propkey.h>
 
 #include <winrt/base.h>
-#include <winrt/Windows.ApplicationModel.h>
-#include <winrt/Windows.Foundation.Collections.h>
-#include <winrt/Windows.Management.Deployment.h>
 
 #include <algorithm>
 #include <cwctype>
 #include <string_view>
+#include <utility>
 
 namespace atrium {
 
 namespace {
 
-std::wstring Fold(const std::wstring& s)
-{
-    std::wstring out(s);
-    if (!out.empty())
-        LCMapStringEx(LOCALE_NAME_USER_DEFAULT, LCMAP_LOWERCASE, s.c_str(), int(s.size()), out.data(), int(out.size()), nullptr, nullptr, 0);
-    return out;
-}
+std::wstring Fold(const std::wstring& s) { return FoldCatalogText(s); }
+
+bool IsPath(const std::wstring& id) { return IsCatalogFilesystemPath(id); }
 
 std::wstring PropString(IShellItem2* item, const PROPERTYKEY& key)
 {
@@ -69,197 +65,68 @@ std::vector<CatalogApp> Enumerate()
             app.target = PropString(item2.get(), PKEY_Link_TargetParsingPath);
             app.args = PropString(item2.get(), PKEY_Link_Arguments);
         }
-        if (!app.name.empty() && !app.id.empty())
+        if (!app.name.empty() && !app.id.empty() && !IsCatalogTargetMissing(app.target) && !IsCatalogTargetMissing(app.id))
             apps.push_back(std::move(app));
     }
+    SortCatalogApps(apps);
+    return apps;
+}
+
+std::wstring ShellTarget(const std::wstring& id) { return IsPath(id) ? id : (id.starts_with(L"::{") ? L"shell:" : L"shell:AppsFolder\\") + id; }
+
+struct CatalogIconEntry {
+    std::wstring shellTarget;
+    std::wstring foldedAumid;
+    std::wstring foldedTarget;
+    std::wstring foldedId;
+};
+
+struct SharedCatalogIndex {
+    std::mutex mutex;
+    int activeInstances = 0;
+    bool hasLoadedOnce = false;
+    std::vector<CatalogIconEntry> entries;
+};
+
+SharedCatalogIndex& SharedCatalog()
+{
+    static SharedCatalogIndex index;
+    return index;
+}
+
+std::vector<CatalogIconEntry> BuildCatalogIconEntries(const std::vector<CatalogApp>& apps, const std::vector<CatalogApp>& pins)
+{
+    std::vector<CatalogIconEntry> entries;
+    entries.reserve(apps.size() + pins.size());
+    auto append = [&](const CatalogApp& app) {
+        if (app.id.empty())
+            return;
+        entries.push_back({ShellTarget(app.id), Fold(app.aumid), Fold(app.target), Fold(app.id)});
+    };
+    for (const CatalogApp& app : apps)
+        append(app);
+    for (const CatalogApp& pin : pins)
+        append(pin);
+    return entries;
+}
+
+} // namespace
+
+void SortCatalogApps(std::vector<CatalogApp>& apps)
+{
     std::ranges::sort(apps, [](const CatalogApp& a, const CatalogApp& b) {
         return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | SORT_DIGITSASNUMBERS, a.name.c_str(), int(a.name.size()), b.name.c_str(),
                                int(b.name.size()), nullptr, nullptr, 0) == CSTR_LESS_THAN;
     });
-    return apps;
 }
 
-bool IsPath(const std::wstring& id) { return id.size() > 2 && id[1] == L':' && (id[2] == L'\\' || id[2] == L'/'); }
-
-std::wstring ShellTarget(const std::wstring& id) { return IsPath(id) ? id : (id.starts_with(L"::{") ? L"shell:" : L"shell:AppsFolder\\") + id; }
-
-constexpr const wchar_t* kMakers[] = {
-    L"nvidia",  L"intel", L"realtek", L"dolby",      L"lenovo",    L"dell",        L"hp inc",
-    L"hewlett", L"asus",  L"acer",    L"micro-star", L"synaptics", L"waves audio", L"elan",
-};
-constexpr const wchar_t* kHelperPackages[] = {
-    L"microsoft.windowsfeedbackhub_",
-    L"microsoft.gethelp_",
-    L"microsoft.getstarted_",
-    L"microsoft.windows.devhome_",
-    L"microsoftcorporationii.quickassist_",
-    L"microsoftcorporationii.microsoftfamily_",
-    L"microsoft.powerautomatedesktop_",
-    L"microsoft.xboxgamingoverlay_",
-    L"microsoftwindows.client.",
-};
-
-bool ByMaker(const std::wstring& folded)
+bool IsCatalogTargetMissing(const std::wstring& path)
 {
-    return std::ranges::any_of(kMakers, [&](const wchar_t* m) { return folded.find(m) != std::wstring::npos; });
-}
-
-// The packages registered for this user: a key for each (its full name), so installing, updating or
-// removing one adds or removes a key here.
-constexpr wchar_t kPackagesKey[] = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
-
-void ArmPackagesWatch(HKEY key, HANDLE change)
-{
-    winrt::check_win32(RegNotifyChangeKeyValue(key, TRUE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC, change, TRUE));
-}
-
-int64_t Ticks(const FILETIME& t) { return int64_t((uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime); }
-
-int64_t Created(const std::wstring& path)
-{
-    WIN32_FILE_ATTRIBUTE_DATA fa{};
-    return !path.empty() && GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) ? Ticks(fa.ftCreationTime) : 0;
-}
-
-struct PackageInfo {
-    int64_t installed = 0;
-    bool system = false;
-};
-
-std::map<std::wstring, PackageInfo> CollectInstalledPackages()
-{
-    std::map<std::wstring, PackageInfo> packages;
-    try {
-        namespace Wam = winrt::Windows::ApplicationModel;
-        winrt::Windows::Management::Deployment::PackageManager manager;
-        for (const auto& package : manager.FindPackagesForUser(L"")) {
-            const auto id = package.Id();
-            const std::wstring publisher = Fold(std::wstring(id.Publisher()));
-            const std::wstring family = Fold(std::wstring(id.FamilyName()));
-            const bool system = package.SignatureKind() == Wam::PackageSignatureKind::System || ByMaker(publisher) ||
-                                std::ranges::any_of(kHelperPackages, [&](const wchar_t* p) { return family.starts_with(p); });
-            packages[family] = {package.InstalledDate().time_since_epoch().count(), system};
-        }
-    } catch (const winrt::hresult_error&) {
-        Log(L"catalog: packages' install dates unavailable");
-    }
-    return packages;
-}
-
-struct ShortcutIndex {
-    std::map<std::wstring, int64_t> byTarget;
-    std::map<std::wstring, int64_t> byName;
-    std::set<std::wstring> systemTargets;
-    std::set<std::wstring> systemNames;
-};
-
-void RecordEarliest(std::map<std::wstring, int64_t>& m, const std::wstring& key, int64_t t)
-{
-    if (key.empty() || t == 0)
-        return;
-    auto [it, added] = m.try_emplace(key, t);
-    if (!added)
-        it->second = std::min(it->second, t);
-}
-
-bool IsSystemShortcutRelativePath(const std::wstring& within)
-{
-    const size_t slash = within.find(L'\\');
-    if (slash == std::wstring::npos)
+    if (!IsPath(path) || GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
         return false;
-    const std::wstring top = within.substr(0, slash);
-    return IsSystemStartFolder(top) || IsToolStartFolder(top);
+    const DWORD err = GetLastError();
+    return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
 }
-
-void IndexProgramsFolderLinks(const KNOWNFOLDERID& id, ShortcutIndex& index)
-{
-    PWSTR root = nullptr;
-    if (FAILED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &root)) || !root) {
-        CoTaskMemFree(root);
-        return;
-    }
-    std::vector<std::pair<std::wstring, std::wstring>> links;
-    const std::wstring programs = root;
-    CollectStartLinks(programs, links);
-    CoTaskMemFree(root);
-    for (const auto& [_, link] : links) {
-        const int64_t t = Created(link);
-        const std::wstring file = link.substr(link.find_last_of(L'\\') + 1);
-        const std::wstring name = Fold(file.substr(0, file.size() - 4));
-        const std::wstring within = Fold(link.substr(std::min(link.size(), programs.size() + 1)));
-        const bool inSystem = IsSystemShortcutRelativePath(within);
-        RecordEarliest(index.byName, name, t);
-        if (inSystem)
-            index.systemNames.insert(name);
-        winrt::com_ptr<IShellLinkW> shell;
-        wchar_t target[MAX_PATH] = {};
-        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(shell.put()))) &&
-            SUCCEEDED(shell.as<IPersistFile>()->Load(link.c_str(), STGM_READ)) && SUCCEEDED(shell->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH))) {
-            const std::wstring folded = Fold(ExpandKnownEnvFolders(target));
-            RecordEarliest(index.byTarget, folded, t);
-            if (inSystem)
-                index.systemTargets.insert(folded);
-        }
-    }
-}
-
-std::wstring ProgramFilesVendor(const std::wstring& target)
-{
-    const size_t pf = target.find(L"\\program files");
-    if (pf == std::wstring::npos)
-        return {};
-    const size_t afterRoot = target.find(L'\\', pf + 1);
-    if (afterRoot == std::wstring::npos)
-        return {};
-    const size_t nextSlash = target.find(L'\\', afterRoot + 1);
-    return target.substr(afterRoot, nextSlash - afterRoot);
-}
-
-void StampApp(CatalogApp& app, const std::map<std::wstring, PackageInfo>& packages, const ShortcutIndex& index, const std::wstring& windowsDir)
-{
-    const std::wstring& aumid = app.aumid.empty() ? app.id : app.aumid;
-    if (const size_t bang = aumid.find(L'!'); bang != std::wstring::npos) {
-        if (auto it = packages.find(Fold(aumid.substr(0, bang))); it != packages.end()) {
-            app.installed = it->second.installed;
-            app.system = it->second.system;
-            return;
-        }
-    }
-    const std::wstring target = Fold(app.target);
-    const std::wstring id = Fold(app.id);
-    const std::wstring exe = target.substr(target.find_last_of(L'\\') + 1);
-    // File Explorer is Windows' own and everyday, as the Finder.
-    app.system = (target.starts_with(windowsDir) && exe != L"explorer.exe") || index.systemTargets.contains(target) ||
-                 index.systemNames.contains(Fold(app.name)) || (id.starts_with(L"microsoft.windows.") && id != L"microsoft.windows.explorer") ||
-                 id.starts_with(L"::{") || ByMaker(ProgramFilesVendor(target));
-    if (IsPath(app.id) && Fold(app.id).ends_with(L".lnk")) {
-        app.installed = Created(app.id);
-        return;
-    }
-    if (auto it = index.byTarget.find(target); !app.target.empty() && it != index.byTarget.end())
-        app.installed = it->second;
-    else if (auto named = index.byName.find(Fold(app.name)); named != index.byName.end())
-        app.installed = named->second;
-    else
-        app.installed = Created(app.target);
-}
-
-// When each app came, for Launchpad's order: a packaged app's package install date; a desktop app's start
-// menu shortcut's creation (the installer made it), else its program's; 0 when unknown (Windows' own).
-void StampInstalled(std::vector<CatalogApp>& apps)
-{
-    const std::map<std::wstring, PackageInfo> packages = CollectInstalledPackages();
-    wchar_t windows[MAX_PATH] = {};
-    GetWindowsDirectoryW(windows, MAX_PATH);
-    const std::wstring windowsDir = Fold(std::wstring(windows) + L"\\");
-    ShortcutIndex index;
-    IndexProgramsFolderLinks(FOLDERID_CommonPrograms, index);
-    IndexProgramsFolderLinks(FOLDERID_Programs, index);
-    for (CatalogApp& app : apps)
-        StampApp(app, packages, index, windowsDir);
-}
-
-} // namespace
 
 bool AppCatalog::IsLaunchable(const CatalogApp& app)
 {
@@ -269,10 +136,8 @@ bool AppCatalog::IsLaunchable(const CatalogApp& app)
     for (const wchar_t* ext : {L".url", L".txt", L".pdf", L".chm", L".htm", L".html", L".md", L".rtf", L".doc", L".docx", L".website"})
         if (id.ends_with(ext))
             return false;
-    for (const wchar_t* word :
-         {L"readme", L"read me", L"help", L"帮助", L"manual", L"手册", L"license", L"许可", L"website", L"官网", L"官方网站", L"release notes"})
-        if (name.find(word) != std::wstring::npos)
-            return false;
+    if (CatalogNameExcluded(name))
+        return false;
     return !NotAnAppShortcut(app);
 }
 
@@ -280,6 +145,10 @@ AppCatalog::AppCatalog(HWND notify, UINT readyMsg) : notify_(notify), msg_(ready
 {
     if (!stopEvent_)
         winrt::throw_last_error();
+    {
+        std::lock_guard g(SharedCatalog().mutex);
+        ++SharedCatalog().activeInstances;
+    }
     thread_ = std::thread([this] { Worker(); });
 }
 
@@ -295,16 +164,36 @@ AppCatalog::~AppCatalog()
     thread_.join();
     if (stopEvent_)
         CloseHandle(stopEvent_);
+    {
+        std::lock_guard g(SharedCatalog().mutex);
+        if (--SharedCatalog().activeInstances <= 0) {
+            SharedCatalog().activeInstances = 0;
+            SharedCatalog().hasLoadedOnce = false;
+            SharedCatalog().entries.clear();
+        }
+    }
 }
 
-void AppCatalog::Refresh(bool forceLayout)
+uint64_t AppCatalog::Refresh(bool forceLayout)
 {
+    uint64_t target = 0;
     {
         std::lock_guard g(mutex_);
         refresh_ = true;
-        forceLayout_ |= forceLayout;
+        if (forceLayout) {
+            forceLayout_ = true;
+            ++layoutRefreshRequestedSeq_;
+        }
+        target = layoutRefreshRequestedSeq_;
     }
     cv_.notify_all();
+    return target;
+}
+
+AppCatalog::StartLayoutRefreshStatus AppCatalog::StartLayoutStatus() const
+{
+    std::lock_guard g(mutex_);
+    return {layoutRefreshCompletedSeq_, layoutRefreshSucceededSeq_};
 }
 
 bool AppCatalog::Loaded() const
@@ -317,6 +206,12 @@ std::vector<CatalogApp> AppCatalog::Apps() const
 {
     std::lock_guard g(mutex_);
     return apps_;
+}
+
+std::vector<CatalogApp> AppCatalog::StartApps() const
+{
+    std::lock_guard g(mutex_);
+    return startApps_;
 }
 
 std::vector<CatalogApp> AppCatalog::StartPins() const
@@ -340,29 +235,30 @@ std::vector<CatalogFolder> AppCatalog::StartFolders() const
 void AppCatalog::PrefetchStartIcons(int px)
 {
     std::lock_guard g(mutex_);
-    prefetchPx_ = std::clamp(px, 8, 512);
+    cache_.prefetchPx = std::clamp(px, 8, 512);
     QueuePrefetch();
 }
 
 void AppCatalog::SetStartIds(std::vector<std::wstring> ids)
 {
     std::lock_guard g(mutex_);
-    startIds_ = std::set<std::wstring>(ids.begin(), ids.end());
+    cache_.startIds = std::set<std::wstring>(ids.begin(), ids.end());
     QueuePrefetch();
 }
 
 void AppCatalog::QueuePrefetch()
 {
-    if (prefetchPx_ <= 0)
+    if (cache_.prefetchPx <= 0)
         return;
+    const ULONGLONG now = GetTickCount64();
     auto queue = [&](const std::wstring& id) {
-        auto key = std::make_pair(id, prefetchPx_);
-        if (!icons_.contains(key))
-            QueueIcon(key, true);
+        IconKey key{id, cache_.prefetchPx};
+        if (!cache_.icons.contains(key))
+            cache_.QueueIcon(key, IconJobTier::Prefetch, now);
     };
     for (const CatalogApp& app : startPins_)
         queue(app.id);
-    for (const std::wstring& id : startIds_)
+    for (const std::wstring& id : cache_.startIds)
         queue(id);
     cv_.notify_all();
 }
@@ -371,57 +267,53 @@ IconImage AppCatalog::Icon(const std::wstring& id, int px)
 {
     px = std::clamp(px, 8, 512);
     std::lock_guard g(mutex_);
-    auto key = std::make_pair(id, px);
-    if (auto it = icons_.find(key); it != icons_.end()) {
-        it->second.used = ++iconUse_;
+    IconKey key{id, px};
+    if (auto it = cache_.icons.find(key); it != cache_.icons.end()) {
+        it->second.used = ++cache_.iconUse;
         return it->second.image;
     }
-    if (QueueIcon(key, false))
+    if (cache_.QueueIcon(key, IconJobTier::Visible, GetTickCount64()))
         cv_.notify_one();
     return {};
 }
 
-bool AppCatalog::QueueIcon(const std::pair<std::wstring, int>& key, bool prefetch)
+void AppCatalog::SetAheadIcons(const std::vector<std::wstring>& ids, int px)
 {
-    if (requested_.contains(key))
-        return false;
-    if (auto it = failed_.find(key); it != failed_.end() && (it->second.attempts >= 3 || GetTickCount64() - it->second.time < 2000))
-        return false;
-    requested_.insert(key);
-    if (prefetch)
-        iconJobs_.push_front(key);
-    else
-        iconJobs_.push_back(key);
-    return true;
+    px = std::clamp(px, 8, 512);
+    std::lock_guard g(mutex_);
+    if (cache_.SetAhead(ids, px, GetTickCount64()))
+        cv_.notify_all();
 }
 
 void AppCatalog::PrefetchIcons(const std::vector<std::wstring>& ids, int px)
 {
     px = std::clamp(px, 8, 512);
     std::lock_guard g(mutex_);
-    aheadIcons_.clear();
+    const ULONGLONG now = GetTickCount64();
+    bool queued = false;
     for (const std::wstring& id : ids) {
-        auto key = std::make_pair(id, px);
-        aheadIcons_.insert(key);
-        if (!icons_.contains(key))
-            QueueIcon(key, false); // behind what is on screen, in the list's order
+        IconKey key{id, px};
+        if (!cache_.icons.contains(key))
+            queued |= cache_.QueueIcon(key, IconJobTier::Prefetch, now);
     }
-    cv_.notify_all();
+    if (queued)
+        cv_.notify_all();
 }
 
 bool AppCatalog::IconsReady(const std::vector<std::wstring>& ids, int px)
 {
     px = std::clamp(px, 8, 512);
     std::lock_guard g(mutex_);
+    const ULONGLONG now = GetTickCount64();
     bool ready = true, asked = false;
     for (const std::wstring& id : ids) {
-        auto key = std::make_pair(id, px);
-        if (icons_.contains(key))
+        IconKey key{id, px};
+        if (cache_.icons.contains(key))
             continue;
-        if (auto it = failed_.find(key); it != failed_.end() && !requested_.contains(key) && it->second.attempts >= 1)
+        if (auto it = cache_.failed.find(key); it != cache_.failed.end() && !cache_.IsRequested(key) && it->second.attempts >= 1)
             continue; // no icon to wait for: its quiet square
         ready = false;
-        asked |= QueueIcon(key, false);
+        asked |= cache_.QueueIcon(key, IconJobTier::Visible, now);
     }
     if (asked)
         cv_.notify_all();
@@ -431,41 +323,19 @@ bool AppCatalog::IconsReady(const std::vector<std::wstring>& ids, int px)
 void AppCatalog::SetVisibleIcons(VisibleIconsOwner owner, const std::vector<std::pair<std::wstring, int>>& icons)
 {
     std::lock_guard g(mutex_);
-    auto& slot = visibleIcons_[size_t(owner)];
-    slot.clear();
-    slot.insert(icons.begin(), icons.end());
+    if (!cache_.SetVisible(size_t(owner), icons))
+        return;
     PruneIcons();
 }
 
-void AppCatalog::PruneIcons()
+void AppCatalog::PruneIcons(bool sweepStale)
 {
-    auto protectedIcon = [&](const auto& key) {
-        return visibleIcons_[0].contains(key) || visibleIcons_[1].contains(key) || requested_.contains(key) || aheadIcons_.contains(key) ||
-               (key.second == prefetchPx_ &&
-                (startIds_.contains(key.first) || std::any_of(startPins_.begin(), startPins_.end(), [&](const auto& app) { return app.id == key.first; })));
-    };
-    auto staleIcon = [&](const auto& entry) {
-        return loaded_ && !liveIds_.contains(entry.first.first) && !startIds_.contains(entry.first.first) && !protectedIcon(entry.first);
-    };
-    std::erase_if(icons_, staleIcon);
-    std::erase_if(failed_, staleIcon);
-    size_t bytes = 0;
-    for (const auto& [key, icon] : icons_)
-        bytes += icon.image.bgra.size();
-    while (bytes > 16 * 1024 * 1024 || icons_.size() > 512) {
-        auto victim = icons_.end();
-        for (auto it = icons_.begin(); it != icons_.end(); ++it)
-            if (!protectedIcon(it->first) && (victim == icons_.end() || it->second.used < victim->second.used))
-                victim = it;
-        if (victim == icons_.end())
-            break;
-        bytes -= victim->second.image.bgra.size();
-        icons_.erase(victim);
-    }
-    while (failed_.size() > 512) {
-        auto victim = std::ranges::min_element(failed_, [](const auto& a, const auto& b) { return a.second.time < b.second.time; });
-        failed_.erase(victim);
-    }
+    cache_.Prune(loaded_, sweepStale, [&](const std::wstring& id) { return std::ranges::any_of(startPins_, [&](const auto& app) { return app.id == id; }); });
+}
+
+static void ArmPackagesWatch(HKEY key, HANDLE change)
+{
+    winrt::check_win32(RegNotifyChangeKeyValue(key, TRUE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC, change, TRUE));
 }
 
 void AppCatalog::WatchApps()
@@ -482,6 +352,7 @@ void AppCatalog::WatchApps()
             winrt::throw_last_error();
         programsChanges_.push_back(change);
     }
+    constexpr wchar_t kPackagesKey[] = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
     winrt::check_win32(RegOpenKeyExW(HKEY_CURRENT_USER, kPackagesKey, 0, KEY_NOTIFY, &packagesKey_));
     packagesChange_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!packagesChange_)
@@ -494,24 +365,22 @@ void AppCatalog::UnwatchApps()
     for (HANDLE change : programsChanges_)
         FindCloseChangeNotification(change);
     programsChanges_.clear();
-    if (packagesKey_)
-        RegCloseKey(packagesKey_);
-    if (packagesChange_)
-        CloseHandle(packagesChange_);
+    RegCloseKey(packagesKey_);
     packagesKey_ = nullptr;
+    CloseHandle(packagesChange_);
     packagesChange_ = nullptr;
 }
 
 bool AppCatalog::TakeAppsChanged()
 {
-    // Armed again before the enumeration: what changes while it runs marks the next refresh.
     bool changed = std::exchange(appsDirty_, false);
-    for (HANDLE change : programsChanges_)
+    for (HANDLE change : programsChanges_) {
         if (WaitForSingleObject(change, 0) == WAIT_OBJECT_0) {
             changed = true;
             if (!FindNextChangeNotification(change))
                 winrt::throw_last_error();
         }
+    }
     if (WaitForSingleObject(packagesChange_, 0) == WAIT_OBJECT_0) {
         changed = true;
         ArmPackagesWatch(packagesKey_, packagesChange_);
@@ -519,65 +388,86 @@ bool AppCatalog::TakeAppsChanged()
     return changed;
 }
 
-void AppCatalog::RunRefresh(bool forceLayout)
+void AppCatalog::RunRefresh(bool forceLayout, uint64_t layoutSeq)
 {
     const bool appsChanged = TakeAppsChanged();
-    const bool layoutChanged = RefreshStartLayout(forceLayout);
-    // Nothing installed, removed or pinned since the last time: the lists stand. A forced read
-    // (syncing from Windows) is answered all the same, the start menu waits for it.
+    bool layoutChanged = false;
+    const bool layoutOk = RefreshStartLayout(forceLayout, layoutChanged);
     if (!appsChanged && !layoutChanged && !forceLayout)
         return;
     std::vector<CatalogApp> apps;
     std::vector<CatalogFolder> folders;
-    if (appsChanged) {
+    if (appsChanged || forceLayout) {
         const ULONGLONG t0 = GetTickCount64();
         apps = Enumerate();
-        StampInstalled(apps);
-        Log(L"catalog: %zu apps in %llu ms", apps.size(), GetTickCount64() - t0);
+        StampInstalledApps(apps);
         folders = ReadStartMenuFolders(apps);
+        Log(L"catalog: %zu apps in %llu ms", apps.size(), GetTickCount64() - t0);
     } else {
         std::lock_guard g(mutex_);
         apps = apps_;
         folders = startFolders_;
     }
+    auto startApps = apps;
+    MergeSystemSearchApps(startApps, ReadSystemSearchApps());
     std::vector<CatalogFolder> pinGroups;
     std::vector<CatalogApp> pins = ResolveStartLayoutPins(apps, pinGroups);
+    std::vector<CatalogIconEntry> iconEntries = BuildCatalogIconEntries(apps, pins);
+    {
+        std::lock_guard g(SharedCatalog().mutex);
+        SharedCatalog().entries = std::move(iconEntries);
+        SharedCatalog().hasLoadedOnce = true;
+    }
     {
         std::lock_guard g(mutex_);
         apps_ = std::move(apps);
+        startApps_ = std::move(startApps);
         startPins_ = std::move(pins);
         startPinGroups_ = std::move(pinGroups);
         startFolders_ = std::move(folders);
-        liveIds_.clear();
+        cache_.liveIds.clear();
         for (const auto& app : apps_)
-            liveIds_.insert(app.id);
+            cache_.liveIds.insert(app.id);
+        for (const auto& app : startApps_)
+            cache_.liveIds.insert(app.id);
         for (const auto& app : startPins_)
-            liveIds_.insert(app.id);
+            cache_.liveIds.insert(app.id);
         for (const auto& folder : startFolders_) {
             for (const auto& app : folder.apps)
-                liveIds_.insert(app.id);
+                cache_.liveIds.insert(app.id);
         }
-        liveIds_.insert(startIds_.begin(), startIds_.end());
-        failed_.clear(); // catalogue changes allow another bounded attempt
+        cache_.liveIds.insert(cache_.startIds.begin(), cache_.startIds.end());
+        cache_.failed.clear(); // catalogue changes allow another bounded attempt
+        if (forceLayout && layoutSeq > layoutRefreshCompletedSeq_) {
+            layoutRefreshCompletedSeq_ = layoutSeq;
+            if (layoutOk)
+                layoutRefreshSucceededSeq_ = layoutSeq;
+        }
         loaded_ = true;
-        PruneIcons();
+        PruneIcons(true);
         QueuePrefetch();
     }
     PostMessageW(notify_, msg_, 0, 0);
 }
 
-void AppCatalog::RunIconJob(const std::pair<std::wstring, int>& job)
+void AppCatalog::RunIconJob(const IconKey& job)
 {
     IconImage img;
-    LoadShellImage(ShellTarget(job.first), job.second, img);
+    std::wstring target = ShellTarget(job.first);
     {
         std::lock_guard g(mutex_);
-        requested_.erase(job);
+        const auto app = std::ranges::find_if(startApps_, [&](const CatalogApp& a) { return a.id == job.first && a.searchOnly; });
+        if (app != startApps_.end())
+            target = SystemSearchIconTarget(*app);
+    }
+    LoadShellImage(target, job.second, img);
+    {
+        std::lock_guard g(mutex_);
+        cache_.activeJob.reset();
         if (!img.Empty()) {
-            icons_[job] = {std::move(img), ++iconUse_};
-            failed_.erase(job);
+            cache_.InsertIcon(job, std::move(img));
         } else {
-            auto& failure = failed_[job];
+            auto& failure = cache_.failed[job];
             ++failure.attempts;
             failure.time = GetTickCount64();
         }
@@ -593,26 +483,27 @@ void AppCatalog::Worker()
     WatchApps();
     for (;;) {
         bool refresh = false, forceLayout = false;
-        std::pair<std::wstring, int> job;
+        uint64_t layoutSeq = 0;
+        IconKey job;
         {
             std::unique_lock g(mutex_);
-            cv_.wait(g, [&] { return stop_ || refresh_ || !iconJobs_.empty(); });
+            cv_.wait(g, [&] { return stop_ || refresh_ || cache_.HasWork(); });
             if (stop_)
                 break;
-            if (!iconJobs_.empty()) {
-                // Icons before a refresh (it takes about a second); newest
-                // requests first: they are what is on screen now.
-                job = iconJobs_.back();
-                iconJobs_.pop_back();
-            } else {
+            if (cache_.PopNextJob(job)) {
+                // Icons before a refresh (it takes about a second).
+            } else if (refresh_) {
                 refresh = true;
                 refresh_ = false;
                 forceLayout = forceLayout_;
                 forceLayout_ = false;
+                layoutSeq = forceLayout ? layoutRefreshRequestedSeq_ : 0;
+            } else {
+                continue;
             }
         }
         if (refresh)
-            RunRefresh(forceLayout);
+            RunRefresh(forceLayout, layoutSeq);
         else
             RunIconJob(job);
     }
@@ -622,13 +513,9 @@ void AppCatalog::Worker()
 
 bool AppCatalog::Launch(const CatalogApp& app)
 {
-    std::wstring path = ShellTarget(app.id);
-    SHELLEXECUTEINFOW sei{sizeof(sei)};
-    sei.fMask = SEE_MASK_FLAG_NO_UI;
-    sei.lpFile = path.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&sei)) {
-        Log(L"catalog: launch of %s failed (%lu)", app.id.c_str(), GetLastError());
+    const LaunchResult result = ShellLaunch(CatalogLaunchRequest(app));
+    if (result.outcome != LaunchOutcome::Succeeded) {
+        Log(L"catalog: launch of %s failed (%lu)", app.id.c_str(), result.error);
         return false;
     }
     Log(L"catalog: launched %s", app.id.c_str());
@@ -646,25 +533,25 @@ std::wstring AppCatalog::FileLocation(const CatalogApp& app)
 bool AppCatalog::LaunchAsAdmin(const CatalogApp& app)
 {
     // The shortcut keeps its arguments and working folder; without one, the exe with the link's arguments.
-    const bool link = IsPath(app.id) && GetFileAttributesW(app.id.c_str()) != INVALID_FILE_ATTRIBUTES;
-    const std::wstring file = link ? app.id : app.target;
-    if (file.empty() || GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES)
+    const bool linkExists = IsPath(app.id) && Fold(app.id).ends_with(L".lnk") && GetFileAttributesW(app.id.c_str()) != INVALID_FILE_ATTRIBUTES;
+    const CatalogLaunchSpec spec = BuildCatalogAdminLaunchSpec(app, linkExists);
+    if (spec.target.empty() || GetFileAttributesW(spec.target.c_str()) == INVALID_FILE_ATTRIBUTES)
         return false;
-    const std::wstring dir = link ? std::wstring() : file.substr(0, file.find_last_of(L"\\/"));
-    SHELLEXECUTEINFOW sei{sizeof(sei)};
-    sei.fMask = SEE_MASK_FLAG_NO_UI;
-    sei.lpVerb = L"runas";
-    sei.lpFile = file.c_str();
-    sei.lpParameters = link || app.args.empty() ? nullptr : app.args.c_str();
-    sei.lpDirectory = dir.empty() ? nullptr : dir.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&sei)) {
-        const DWORD error = GetLastError();
-        if (error != ERROR_CANCELLED) // the user said no at the prompt
-            Log(L"catalog: elevated launch of %s failed (%lu)", file.c_str(), error);
+    LaunchRequest req;
+    req.target = spec.target;
+    req.parameters = spec.parameters;
+    req.workingDirectory = spec.workingDirectory;
+    req.verb = L"runas";
+    req.kind = spec.isShortcut ? LaunchTargetKind::Shortcut : LaunchTargetKind::Executable;
+    req.privilege = LaunchPrivilege::RequestElevation;
+
+    const LaunchResult result = ShellLaunch(req);
+    if (result.outcome != LaunchOutcome::Succeeded) {
+        if (result.error != ERROR_CANCELLED && result.outcome != LaunchOutcome::TimedOutOrUnknown)
+            Log(L"catalog: elevated launch of %s failed (%lu)", spec.target.c_str(), result.error);
         return false;
     }
-    Log(L"catalog: launched %s as administrator", file.c_str());
+    Log(L"catalog: launched %s as administrator", spec.target.c_str());
     return true;
 }
 
@@ -674,35 +561,96 @@ PinnedApp AppCatalog::PinFor(const CatalogApp& app)
     p.name = app.name;
     // Desktop apps pin by their exe so the pin matches their windows; the rest
     // by the AppsFolder id, which also starts them (shell:AppsFolder\<id>).
+    // Preserve `aumid` alongside `path` so hybrid/packaged apps retain their Start Menu identity.
     std::wstring lower = app.target;
     for (auto& c : lower)
         c = wchar_t(towlower(c));
     if (!app.target.empty() && lower.size() > 4 && lower.substr(lower.size() - 4) == L".exe") {
         p.path = app.target;
         p.args = app.args;
-    } else if (IsPath(app.id))
+        if (!app.aumid.empty())
+            p.aumid = app.aumid;
+        else if (!IsPath(app.id) && app.id.find(L'!') != std::wstring::npos)
+            p.aumid = app.id;
+    } else if (IsPath(app.id)) {
         p.path = app.id; // a shortcut outside the catalog
-    else
+        p.aumid = app.aumid;
+    } else {
         p.aumid = !app.aumid.empty() ? app.aumid : app.id;
+    }
     return p;
 }
 
-bool AppCatalog::Matches(const CatalogApp& app, const std::wstring& query)
+std::wstring AppCatalog::IconTargetFor(const std::wstring& aumid, const std::wstring& exePath, const std::wstring& pinPath)
 {
+    const std::wstring foldedAumid = Fold(aumid);
+    const std::wstring foldedExe = Fold(exePath);
+    const std::wstring foldedPin = Fold(pinPath);
+    if (foldedAumid.empty() && foldedExe.empty() && foldedPin.empty())
+        return {};
+    std::lock_guard g(SharedCatalog().mutex);
+    if (!foldedAumid.empty()) {
+        for (const CatalogIconEntry& entry : SharedCatalog().entries) {
+            if (entry.foldedAumid == foldedAumid || entry.foldedId == foldedAumid)
+                return entry.shellTarget;
+        }
+    }
+    if (!foldedExe.empty()) {
+        for (const CatalogIconEntry& entry : SharedCatalog().entries) {
+            if (entry.foldedTarget == foldedExe)
+                return entry.shellTarget;
+        }
+    }
+    if (!foldedPin.empty()) {
+        for (const CatalogIconEntry& entry : SharedCatalog().entries) {
+            if (entry.foldedId == foldedPin || entry.foldedTarget == foldedPin)
+                return entry.shellTarget;
+        }
+    }
+    return {};
+}
+
+bool AppCatalog::HasPendingInitialRefresh()
+{
+    std::lock_guard g(SharedCatalog().mutex);
+    return SharedCatalog().activeInstances > 0 && !SharedCatalog().hasLoadedOnce;
+}
+
+AppCatalog::PreparedQuery AppCatalog::PrepareQuery(const std::wstring& query)
+{
+    PreparedQuery out;
     if (query.empty())
+        return out;
+    out.folded = Fold(query);
+    out.asciiAlnum = !out.folded.empty() && std::ranges::all_of(out.folded, [](wchar_t c) { return c < 128 && iswalnum(c); });
+    out.pathMatch = out.folded.size() >= 3;
+    return out;
+}
+
+bool AppCatalog::MatchesPrepared(const CatalogApp& app, const PreparedQuery& query)
+{
+    if (!IsPrimarySystemSearchApp(app))
+        return false;
+    if (query.folded.empty())
         return true;
-    std::wstring q = Fold(query);
-    if (Fold(app.name).find(q) != std::wstring::npos)
+    if (Fold(app.name).find(query.folded) != std::wstring::npos)
         return true;
     // Localised names hide the English one ("计算器"); the id and the exe
     // usually carry it (Microsoft.WindowsCalculator_..., notepad.exe).
-    if (std::ranges::all_of(q, [](wchar_t c) { return c < 128 && iswalnum(c); }) && NameInitials(app.name).starts_with(q))
+    if (query.asciiAlnum && NameInitials(app.name).starts_with(query.folded))
         return true;
+    for (const std::wstring& alias : app.searchAliases)
+        if (Fold(alias).find(query.folded) != std::wstring::npos || (query.asciiAlnum && NameInitials(alias).starts_with(query.folded)))
+            return true;
     auto tail = [](const std::wstring& s) {
         size_t p = s.find_last_of(L"\\/");
         return p == std::wstring::npos ? s : s.substr(p + 1);
     };
-    return q.size() >= 3 && (Fold(tail(app.id)).find(q) != std::wstring::npos || Fold(tail(app.target)).find(q) != std::wstring::npos);
+    const bool matchId = !app.searchOnly || !app.id.starts_with(L"system-setting:");
+    return query.pathMatch &&
+           ((matchId && Fold(tail(app.id)).find(query.folded) != std::wstring::npos) || Fold(tail(app.target)).find(query.folded) != std::wstring::npos);
 }
+
+bool AppCatalog::Matches(const CatalogApp& app, const std::wstring& query) { return MatchesPrepared(app, PrepareQuery(query)); }
 
 } // namespace atrium

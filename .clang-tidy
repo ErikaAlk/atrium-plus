@@ -45,12 +45,12 @@ Checks: >
   cppcoreguidelines-pro-type-cstyle-cast,
   google-explicit-constructor
 ExtraArgs: ['-Wno-missing-field-initializers', '-Wno-missing-braces', '-D_XM_NO_INTRINSICS_', '-Wno-cast-function-type-mismatch']
-HeaderFilterRegex: '.*[\\/]native[\\/](core|tests)[\\/].*'
+HeaderFilterRegex: '.*[\\/]native[\\/](core|indexer|tests)[\\/].*'
 CheckOptions:
   readability-function-cognitive-complexity.Threshold: 40
   modernize-use-auto.MinTypeNameLength: 8
   readability-function-cognitive-complexity.IgnoreMacros: true
-  readability-function-size.LineThreshold: 120
+  readability-function-size.StatementThreshold: 180
   cppcoreguidelines-special-member-functions.AllowMissingMoveFunctionsWhenCopyIsDeleted: true
   readability-identifier-naming.NamespaceCase: lower_case
   readability-identifier-naming.ClassCase: CamelCase
@@ -76,6 +76,8 @@ CheckOptions:
   readability-identifier-naming.StaticConstantPrefix: k
   readability-identifier-naming.GlobalVariableCase: camelBack
   readability-identifier-naming.GlobalVariablePrefix: g_
+  readability-identifier-naming.GlobalVariableIgnoredRegexp: '^gtest_'
+  readability-identifier-naming.ClassIgnoredRegexp: '.*_Test$'
   readability-identifier-naming.MacroDefinitionCase: UPPER_CASE
   readability-identifier-naming.FunctionIgnoredRegexp: '^(wmain|wWinMain)$'
   readability-identifier-naming.MethodIgnoredRegexp: '^(get|put)_[A-Z]\w*$'

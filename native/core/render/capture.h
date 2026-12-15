@@ -6,7 +6,7 @@
 //  - Windows.Graphics.Capture (fallback): Atrium's windows must then be kept
 //    out of every capture (WDA_EXCLUDEFROMCAPTURE), or the glass would sample
 //    itself.
-// Frames are pulled by the render thread; arrival only signals an event.
+// The render thread polls Desktop Duplication; other sources signal frame arrival.
 #pragma once
 
 #include "gpu.h"
@@ -15,12 +15,29 @@
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
-#include <mutex>
-#include <thread>
 
 namespace atrium {
+
+struct MonitorColorInfo {
+    bool advancedColor = false;
+    bool hdr = false;
+    float sdrWhiteScale = 1.0f;
+};
+
+inline MonitorColorInfo ResolveMonitorColorInfo(bool advancedColorEnabled, bool wideColorEnforced, ULONG rawSdrWhiteLevel)
+{
+    MonitorColorInfo info;
+    info.advancedColor = advancedColorEnabled;
+    info.hdr = advancedColorEnabled && !wideColorEnforced;
+    if (info.hdr && rawSdrWhiteLevel > 0)
+        info.sdrWhiteScale = std::clamp(static_cast<float>(rawSdrWhiteLevel) / 1000.0f, 0.5f, 16.0f);
+    return info;
+}
+
+MonitorColorInfo QueryMonitorColorInfo(HMONITOR monitor);
 
 class BackdropSource {
 public:
@@ -31,13 +48,16 @@ public:
     // The newest frame since the last call, or null; valid until Release().
     virtual ID3D11Texture2D* Acquire() = 0;
     virtual void Release() = 0;
+    virtual bool RequiresPolling() const { return false; }
     // The source stopped (the display mode changed, the secure desktop came): make a new one.
     virtual bool Lost() const { return false; }
     // A source that sends a frame only when its picture changes (the wallpaper): its last frame
     // again, for a glass that missed it or lost its copy; null for sources that keep sending.
     virtual ID3D11Texture2D* Again() { return nullptr; }
+    virtual bool CanReplay() const { return false; }
     // Whether Atrium's windows may show in other captures while this one runs.
     virtual bool KeepsOwnWindowsOut() const = 0;
+    virtual float SdrWhiteScale() const { return 1.0f; }
     virtual void SetPaused(bool) {}
 };
 
@@ -52,6 +72,7 @@ public:
     void Release() override;
     bool Lost() const override { return lost_; }
     bool KeepsOwnWindowsOut() const override { return false; }
+    float SdrWhiteScale() const override { return sdrWhiteScale_; }
     void SetPaused(bool paused) override;
 
 private:
@@ -64,6 +85,10 @@ private:
     HANDLE frameEvent_ = nullptr;
     bool paused_ = false;
     bool lost_ = false;
+    bool advancedColor_ = false;
+    bool baselineAdvancedColor_ = false;
+    float sdrWhiteScale_ = 1.0f;
+    ULONGLONG colorCheckedMs_ = 0;
     std::shared_ptr<std::atomic<bool>> active_;
     winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice device_{nullptr};
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool pool_{nullptr};
@@ -84,7 +109,7 @@ public:
     // E_ACCESSDENIED while the secure desktop shows).
     // elsewhere: DXGI lists the monitor under another GPU (a hybrid laptop
     // that placed this process on the discrete one) - see PreferPowerSavingGpu.
-    static std::unique_ptr<DuplicationCapture> Create(const Gpu& gpu, HMONITOR monitor, HANDLE frameEvent, HRESULT& why, bool& elsewhere);
+    static std::unique_ptr<DuplicationCapture> Create(const Gpu& gpu, HMONITOR monitor, HRESULT& why, bool& elsewhere);
     explicit DuplicationCapture(Tag) {}
     ~DuplicationCapture() override;
     DuplicationCapture(const DuplicationCapture&) = delete;
@@ -92,26 +117,23 @@ public:
 
     ID3D11Texture2D* Acquire() override;
     void Release() override;
+    bool RequiresPolling() const override { return !paused_ && dup_ != nullptr; }
     bool Lost() const override { return lost_; }
     bool KeepsOwnWindowsOut() const override { return true; }
+    float SdrWhiteScale() const override { return sdrWhiteScale_; }
     void SetPaused(bool paused) override;
     static bool Temporary(HRESULT why);
 
 private:
-    void Pump(); // the waiting thread: holds one acquired frame until the render thread is done with it
-
-    winrt::com_ptr<ID3D11Device> device_;
-    winrt::com_ptr<ID3D11DeviceContext> context_;
     winrt::com_ptr<IDXGIOutputDuplication> dup_;
-    winrt::com_ptr<IDXGIResource> held_;     // the acquired frame (ready_ set)
-    winrt::com_ptr<ID3D11Texture2D> texture_; // the same, while the render thread reads it
-    HANDLE frameEvent_ = nullptr;
-    HANDLE released_ = nullptr; // the render thread copied and released the frame
-    HANDLE stop_ = nullptr;
-    HANDLE resume_ = nullptr;
-    std::atomic<bool> ready_{false}, lost_{false}, paused_{false};
-    std::mutex mu_;
-    std::thread thread_;
+    winrt::com_ptr<ID3D11Texture2D> texture_;
+    HMONITOR monitor_ = nullptr;
+    bool acquired_ = false;
+    bool lost_ = false;
+    bool paused_ = false;
+    bool baselineAdvancedColor_ = false;
+    float sdrWhiteScale_ = 1.0f;
+    ULONGLONG colorCheckedMs_ = 0;
 };
 
 // On a hybrid laptop DXGI lists the screens only under the GPU Windows placed

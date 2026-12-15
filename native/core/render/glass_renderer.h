@@ -62,19 +62,54 @@ struct Readback {
     float RegionLuma(float x0, float y0, float x1, float y1) const;
 };
 
+struct PresentStateTransition {
+    bool ready = false;
+    bool hasPresented = false;
+    bool lastPresentBusy = false;
+    bool commitPresentedBackdrop = false;
+};
+
+inline PresentStateTransition ResolvePresentTransition(HRESULT hr, bool hadPresented, bool hasBackdrop, bool recordPresented)
+{
+    if (SUCCEEDED(hr))
+        return {false, recordPresented ? hasBackdrop : hadPresented, false, recordPresented};
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+        return {true, hadPresented, true, false};
+    return {false, hadPresented, false, false};
+}
+
+inline bool IsPresentReadyStalled(bool ready, double nowMs, double& stalledSinceMs, double timeoutMs = 1000.0)
+{
+    if (ready) {
+        stalledSinceMs = 0;
+        return false;
+    }
+    if (stalledSinceMs <= 0 || nowMs < stalledSinceMs) {
+        stalledSinceMs = nowMs > 0 ? nowMs : 1.0;
+        return false;
+    }
+    return nowMs - stalledSinceMs >= timeoutMs;
+}
+
 class GlassRenderer {
 public:
+    void Pop(bool open, float cx, float cy);
     static constexpr int kPad = 64; // backdrop margin for refraction and blur
+    struct Offscreen {};
 
     // topmost: the composition target's layer. A popup window has two: the
     // glass below (topmost = false) and its content drawn by Surface above.
     // overlay: whether Present draws a Direct2D overlay (the popups' glass does not).
     GlassRenderer(Gpu gpu, HWND hwnd, int width, int height, bool topmost = true, bool overlay = true, bool alignedBackdrop = false);
+    GlassRenderer(Offscreen, Gpu gpu, int width, int height, bool overlay = true, bool alignedBackdrop = false);
     ~GlassRenderer();
     GlassRenderer(const GlassRenderer&) = delete;
     GlassRenderer& operator=(const GlassRenderer&) = delete;
 
+    ID3D11Texture2D* OffscreenTarget() const { return offscreenBack_.get(); }
+
     void Resize(int width, int height);
+    void Commit();
     void SetOffset(POINT offset);
     int Width() const { return w_; }
     int Height() const { return h_; }
@@ -82,7 +117,8 @@ public:
 
     // Copies the backdrop under the surface (monitor-relative px) into the ROI
     // and queues its comparison with the ROI used for the last present (D04).
-    void UpdateBackdrop(ID3D11Texture2D* monitorFrame, int x, int y);
+    // When `monitorFrame` is linear scRGB FP16, `sdrWhiteScale` normalizes it to sRGB SDR.
+    void UpdateBackdrop(ID3D11Texture2D* monitorFrame, int x, int y, float sdrWhiteScale = 1.0f);
     bool HasPresented() const { return hasPresented_; }
     bool HasBackdrop() const { return hasBackdrop_; }
     // Completed comparisons since the last call, merged (changed = any changed,
@@ -90,12 +126,14 @@ public:
     std::optional<Readback> Poll();
     bool ReadbackPending() const { return (comparisonPending_ && hasPresented_) || !inFlight_.empty(); }
 
-    // Draws the glass, then `overlay` with D2D on the same back buffer, and
-    // presents. Returns false if the device was lost.
-    bool Present(const GlassParams& params, const std::function<void(ID2D1DeviceContext2*)>& overlay, bool backdropDirty = true);
-    // Several shapes, back to front (each with its own shadow), then the overlay.
-    bool Present(const std::vector<GlassParams>& shapes, const std::function<void(ID2D1DeviceContext2*)>& overlay, bool backdropDirty = true);
+    // Draws the glass, optional mid-layer pass on the swapchain back buffer, then `overlay` with D2D, and presents.
+    bool Present(const GlassParams& params, const std::function<void(ID2D1DeviceContext2*)>& overlay, bool backdropDirty = true,
+                 const std::function<bool(ID3D11RenderTargetView*, int, int)>& midLayer = {});
+    // Several shapes, back to front (each with its own shadow), optional mid-layer, then the overlay.
+    bool Present(const std::vector<GlassParams>& shapes, const std::function<void(ID2D1DeviceContext2*)>& overlay, bool backdropDirty = true,
+                 const std::function<bool(ID3D11RenderTargetView*, int, int)>& midLayer = {});
     bool LastPresentDrewGlass() const { return lastGlassDrawn_; }
+    bool LastPresentBusy() const { return lastPresentBusy_; }
 
     // D45: the swap chain queues one frame at most, and its latency object is signalled when
     // that frame has been taken for the screen. Ready() takes the signal without waiting (once
@@ -106,15 +144,19 @@ public:
     IDWriteFactory3* DWrite() const { return dwrite_.get(); }
 
 private:
+    void InitPipeline(bool overlay);
+    void CreateOffscreenTarget();
     void CreateSizeDependent();
     void PrepareBackdrop();
     void ExtendBackdropEdges(ID3D11Texture2D* frame, const D3D11_TEXTURE2D_DESC& source, int x, int y);
+    void ConvertHdrBackdrop(ID3D11Texture2D* frame, const D3D11_TEXTURE2D_DESC& source, int x0, int y0, float sdrWhiteScale);
     void EnsureBackBufferRtv();
     void EnsureGlassCache();
     void NormalizeShapes(std::span<const GlassParams> shapes);
     void RenderGlassShapes(ID3D11RenderTargetView* target, std::span<const GlassParams> shapes);
     bool DrawOverlay(const std::function<void(ID2D1DeviceContext2*)>& overlay);
-    bool PresentSpan(std::span<const GlassParams> shapes, const std::function<void(ID2D1DeviceContext2*)>& overlay, bool backdropDirty);
+    bool PresentSpan(std::span<const GlassParams> shapes, const std::function<void(ID2D1DeviceContext2*)>& overlay, bool backdropDirty,
+                     const std::function<bool(ID3D11RenderTargetView*, int, int)>& midLayer);
 
     Gpu gpu_;
     int w_, h_;
@@ -122,6 +164,7 @@ private:
     UINT roiW_ = 0, roiH_ = 0;
     POINT roiOrigin_{kPad, kPad};
     winrt::com_ptr<IDXGISwapChain1> swap_;
+    winrt::com_ptr<ID3D11Texture2D> offscreenBack_;
     // Views of the back buffer (buffer 0 is always the one to draw in): made
     // once, dropped before the buffers are resized.
     winrt::com_ptr<ID3D11RenderTargetView> rtv_;
@@ -142,6 +185,11 @@ private:
     winrt::com_ptr<ID3D11RenderTargetView> roiRtv_;
     winrt::com_ptr<ID3D11Texture2D> edgeSource_;
     winrt::com_ptr<ID3D11ShaderResourceView> edgeSourceSrv_;
+    winrt::com_ptr<ID3D11PixelShader> hdrPs_;
+    winrt::com_ptr<ID3D11Buffer> hdrCb_;
+    winrt::com_ptr<ID3D11Texture2D> hdrSource_;
+    winrt::com_ptr<ID3D11ShaderResourceView> hdrSourceSrv_;
+    bool hdrFormatWarned_ = false;
     winrt::com_ptr<ID3D11ComputeShader> cs_;
     // Readback ring: comparison counters and a small mip (luminance grid).
     struct Slot {
@@ -172,6 +220,7 @@ private:
     std::vector<GlassParams> normParams_, cachedGlassParams_;
     bool glassCacheValid_ = false;
     bool lastGlassDrawn_ = false;
+    bool lastPresentBusy_ = false;
     bool hasPresented_ = false;
     // The bar waits for the display between frames; a popup's glass is shown
     // at once, as its content is (Surface presents without waiting), so a
