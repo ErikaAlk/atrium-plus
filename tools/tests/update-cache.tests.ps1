@@ -164,6 +164,18 @@ function Test-CacheHandles {
         [void]$files[$entry.path].Add($entry.sha256)
     }
     $digest = (Get-FileHash -LiteralPath $catalog).Hash.ToLowerInvariant()
+    $backup = Join-Path $work 'backup'
+    [void][IO.Directory]::CreateDirectory($backup)
+    $stage = [Atrium.PackageCache]::new($backup)
+    try {
+        $stage.Prepare('Settings\Atrium.Settings.exe')
+        $file = [Atrium.PackageCache]::Protect($exe, $files['Settings\Atrium.Settings.exe'])
+        try {
+            [Atrium.PackageCache]::Move($file.SafeFileHandle, (Join-Path $backup 'Settings\Atrium.Settings.exe'))
+            [Atrium.PackageCache]::Move($file.SafeFileHandle, $exe)
+        } finally { $file.Dispose() }
+    } finally { $stage.CloseStage() }
+    if (![IO.File]::Exists($exe) -or [IO.Directory]::Exists($backup)) { throw '更新备份和还原检查失败。' }
     Add-Type -Namespace AtriumChecks -Name CachePath -MemberDefinition @'
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         public static extern bool MoveFile(string source, string destination);

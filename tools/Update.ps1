@@ -379,7 +379,9 @@ namespace Atrium {
         // 从读取清单到清理结束禁止替换根目录。逐层检查目录和文件，跳过重解析点。
         static SafeFileHandle Open(string path, bool directory) {
             const uint readDelete = 0x80010000, openReparsePoint = 0x00200000, backupSemantics = 0x02000000;
-            var file = CreateFile(path, readDelete, FileShare.Read, IntPtr.Zero, FileMode.Open, openReparsePoint | backupSemantics, IntPtr.Zero);
+            // 重命名文件需要向目标目录写入条目。目录继续禁止删除，文件仍禁止写入和替换。
+            var share = directory ? FileShare.ReadWrite : FileShare.Read;
+            var file = CreateFile(path, readDelete, share, IntPtr.Zero, FileMode.Open, openReparsePoint | backupSemantics, IntPtr.Zero);
             ulong info;
             if (!file.IsInvalid && GetFileInformationByHandleEx(file, 9 /* FileAttributeTagInfo */, out info, sizeof(ulong))) {
                 var attrs = (FileAttributes)info;
