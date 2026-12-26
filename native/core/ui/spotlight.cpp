@@ -8,10 +8,10 @@
 #include "shell/keyboard_hook.h"
 #include "shell/shell_icon.h"
 #include "shell/shell_launch.h"
-#include "shell/shell_taskbar.h"
 #include "shell/system_search.h"
 
 #include <imm.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <windowsx.h>
 
@@ -207,12 +207,7 @@ void Spotlight::Open(RECT work, HWND previous)
     surface_.SetRadius(std::max(radius_, design::kRadiusXl));
     Publish();
     surface_.Show(rect, true, POINT{cx, top + std::lround(kFieldH * s / 2)});
-    // From the shortcut the keys belong to the app in front: borrow its input to take them.
-    if (const HWND fg = GetForegroundWindow(); fg != surface_.Hwnd()) {
-        ForegroundAttach attach(fg);
-        SetForegroundWindow(surface_.Hwnd());
-        SetFocus(surface_.Hwnd());
-    }
+    surface_.TakeKeyboard();
     opened_ = true;
     if (mouseWatcherToken_ <= 0)
         mouseWatcherToken_ = KeyboardHook::Instance().AddMouseDownWatcher(surface_.Hwnd(), kOutsideClickMsg);

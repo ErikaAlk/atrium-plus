@@ -5,6 +5,7 @@
 #include "render/continuous_corners.h"
 #include "log.h"
 #include "render/glass_renderer.h"
+#include "shell/shell_taskbar.h"
 
 #include <windowsx.h>
 
@@ -722,6 +723,16 @@ void Surface::Show(RECT rect, bool activate, POINT anchor, bool pop, bool raiseT
     Paint();
     if (!wasVisible && glassReady_ && onReady)
         onReady();
+}
+
+void Surface::TakeKeyboard()
+{
+    const HWND fg = GetForegroundWindow();
+    if (fg == hwnd_)
+        return;
+    ForegroundAttach attach(fg);
+    SetForegroundWindow(hwnd_);
+    SetFocus(hwnd_);
 }
 
 void Surface::Move(RECT rect, bool keepZOrder)

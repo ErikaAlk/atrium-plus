@@ -131,7 +131,7 @@ internal readonly record struct GlassLook(
         // 常规玻璃：菜单、聚焦搜索和通知共用色调与双尺度模糊。
         look = look with { Curve = true, SigmaNear = 4, SigmaWide = 18, WideMix = 0.72f, RimAmp = 0.27f, RimPower = 0.6f, RimScale = 1, Glow = 0.06f };
         look = dark
-            ? look with { Base = 0.1255f, Linear = 0.960f, Shade = 0.607f, Gain = 1.08f, GainSlope = 0.44f, RimWidth = 1.45f }
+            ? look with { Base = 0.1255f, Linear = 0.680f, Shade = 0.468f, Gain = 1.08f, GainSlope = 0.44f, RimWidth = 1.45f }
             : look with { Base = 0.533f, Linear = 0.589f, Shade = 0.126f, Gain = 1.05f, GainSlope = 0.50f };
         if (scene == GlassScene.Spotlight)
         {

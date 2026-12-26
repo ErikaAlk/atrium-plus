@@ -200,6 +200,8 @@ public:
     // Shows the content at `rect` (screen px), popping out of `anchor` (a
     // screen point); activatable surfaces take the foreground.
     void Show(RECT rect, bool activate, POINT anchor, bool pop = true, bool raiseTopmost = true, HWND behind = nullptr);
+    // 快捷键打开时键盘仍属于前台应用，借用它的输入队列把前台和焦点接过来。
+    void TakeKeyboard();
     void Move(RECT rect, bool keepZOrder = false);
     void RaiseTopmost();
     // Only `dip` (content coordinates) and the shadow margin round it are on screen and take
