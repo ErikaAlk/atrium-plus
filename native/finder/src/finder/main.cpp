@@ -84,26 +84,30 @@ namespace Lay {
 inline float SIDEBAR_W = 142;  // padrão do vídeo do Sequoia (166 px); arrastando a borda vai de 120 a 360
 const float SIDEBAR_MIN = 120, SIDEBAR_MAX = 360;
 inline float TOOLBAR_H = 53;  // Tahoe: 52 (ApplyWindowTheme; guia macOS26-Theme-Reference, seção 42)
-const float PATH_H = 26;
+inline float PATH_H = 26;  // macOS 27: 28 (ApplyWindowTheme)
 inline float TOOL_CY = 26.3f;  // centro dos botões de cima (vídeo do Sequoia: 30 px de 61 na barra de 52 pt); Leopard: 38 (ApplyWindowTheme)
 inline float STATUS_H = 26, FOOTER_H = 26;  // maiores no modo escolher (barra de Abrir/Salvar); + PATH_H com a barra de caminho
 // medidas do Finder no vídeo do Sequoia (1 pt = 1,17 px): grade de 102 × 120,5 com ícones de 64,
 // alinhada à esquerda com 15,5 dos lados; barra lateral com linhas de 28, texto em 40, ícone em 24,7
-const float GRID_PAD = 20, GRID_PAD_X = 15.5f, LABEL_H = 32;
+inline float GRID_PAD = 20, GRID_PAD_X = 15.5f;  // macOS 27: 10 e 10,5 (ApplyWindowTheme)
+const float LABEL_H = 32;
 // linhas e cabeçalhos mudam com o tema (ApplyWindowTheme): Tahoe = guia macOS26-Theme-Reference, seção 42
 // (Finder do macOS 26 medido com Acessibilidade): linhas de 32, cabeçalhos de 19 com 13 de espaço antes
 inline float SIDE_ROW_H = 28.7f, SIDE_HDR_H = 23.5f;
 inline float SIDE_TOP = 47;  // Leopard: abaixo da barra metálica (ApplyWindowTheme)
 const float SEARCH_W = 190, BTN = 28;
-const float ICON_MIN = 32, ICON_MAX = 160, SLIDER_W = 70;  // só o trilho, como no Finder
+const float ICON_MIN = 32, ICON_MAX = 160;
+inline float SLIDER_W = 70;  // só o trilho, como no Finder; macOS 27: 80 (ApplyWindowTheme)
 }
+static bool Golden();
 
 // Tamanho dos ícones (controle deslizante na barra de baixo, como no Finder).
 static float g_icon = 64;
 static float Icon() { return g_icon; }
-static float CellMinW() { return std::max(96.f, g_icon + 38); }
-static float CellH() { return g_icon + 69.f; }
-static float LabelW() { return std::max(98.f, g_icon + 34); }
+// macOS 27 实测：图标 64 时横向间距 112；纵向另加一行文件夹占用。
+static float CellMinW() { return Golden() ? std::max(96.f, g_icon + 48) : std::max(96.f, g_icon + 38); }
+static float CellH() { return g_icon + (Golden() ? 64.f : 69.f); }
+static float LabelW() { return Golden() ? CellMinW() - 4 : std::max(98.f, g_icon + 34); }
 
 enum : UINT {
     WM_APP_THUMB = WM_APP + 1, WM_APP_CHANGE = WM_APP + 2, WM_APP_SEARCH = WM_APP + 3,
@@ -140,6 +144,7 @@ struct Entry {
     ULONGLONG ctime = 0;  // data de criação
     unsigned tags = 0;    // etiquetas (bit n = cor n)
     bool sel = false;
+    int depth = 0;        // 列表中展开的层级，0 为当前文件夹的内容
     unsigned char group = 0;
     std::wstring origin;  // Lixeira: pasta de onde o item saiu
     std::wstring Key() const { return path + L"|" + std::to_wstring(mtime); }  // muda se o arquivo mudar
@@ -190,7 +195,7 @@ static std::unordered_map<std::wstring, thumbs::Kind> g_kinds;  // arquivos sem 
 static UINT g_gen = 1;
 static std::vector<std::wstring> g_back, g_fwd;
 static std::vector<SideEntry> g_side;
-static ULONG g_notifyId;
+static std::vector<ULONG> g_notifyIds;  // 每个目录单独注册，注销时逐个处理
 static finder_storage::Queue g_folderUsage(false), g_driveSpace(true);
 static bool g_usageTimer, g_sizeResort;
 static void BuildSidebar();
@@ -321,10 +326,12 @@ static std::wstring g_typed;
 static DWORD g_typedAt;
 static std::wstring g_flash;
 static DWORD g_flashAt;
-static std::wstring g_selectAfterReload;
+static std::wstring g_selectAfterReload;  // 刷新后要选中的项目的完整路径
+static std::wstring g_pickParent;  // 保存对话框：文件名取自哪个文件夹中的文件，空表示当前文件夹
 static bool g_renameAfterReload;
 
 // recursos de desenho (independentes do tema)
+static IDWriteTextFormat *g_tfSideBold, *g_tfInfoName, *g_tfInfoR;
 static IDWriteTextFormat *g_tfLabel, *g_tfSide, *g_tfSideHdr, *g_tfTitle, *g_tfStatus, *g_tfGlyph, *g_tfSearch, *g_tfRename;
 static IDWriteTextFormat* g_tfPath;    // barra de caminho
 static IDWriteTextFormat *g_tfRow, *g_tfRowR, *g_tfHeader, *g_tfHeaderL, *g_tfHeaderR, *g_tfGroup;  // visão em lista
@@ -424,8 +431,9 @@ static bool g_shelfExpanded = true;
 static Microsoft::WRL::ComPtr<IExplorerBrowser> g_rightBrowser;
 static std::vector<Entry> g_childItems;
 
-namespace ColLay { const float COL_W = 230, ROW_H = 24, ICON = 16, PREVIEW_W = 280; }
-namespace GalLay { const float STRIP_H = 108, THUMB = 64, STEP = 78; }
+// macOS 27 的尺寸由 ApplyWindowTheme 写入
+namespace ColLay { inline float COL_W = 230, ROW_H = 24, PREVIEW_W = 280; const float ICON = 16; }
+namespace GalLay { inline float STRIP_H = 108, THUMB = 64, STEP = 78; const float INFO_W = 250; }
 static float g_galleryX;  // rolagem horizontal da faixa de miniaturas
 
 // Busca, como no Finder: ao digitar, a janela vira uma visão de resultados (g_folder fica vazio)
@@ -449,7 +457,7 @@ struct TabState {
 };
 static std::vector<TabState> g_tabs(1);
 static int g_curTab = 0;
-const float TAB_H = 30;
+inline float TAB_H = 30;  // macOS 27: cápsulas de 28 + 8 de folga (ApplyWindowTheme)
 static float TabBarH() { return g_tabs.size() > 1 ? TAB_H : 0.f; }  // a barra só aparece com 2+ abas
 const float TRASH_BAR_H = 38;
 static float TrashBarH() { return g_tagView == VIEW_TRASH ? TRASH_BAR_H : 0.f; }  // faixa "Lixeira  [Esvaziar]"
@@ -460,11 +468,12 @@ static float TopH() { return Lay::TOOLBAR_H + TabBarH() + ScopeBarH() + TrashBar
 
 namespace ListLay {
 inline float HEADER_H = 28;  // Leopard: 17 (o cabeçalho baixo do 10.5; ApplyWindowTheme)
-const float GROUP_H = 40, SIZE_W = 114, KIND_W = 160, DATE_W = 190;
+const float GROUP_H = 40;
+inline float SIZE_W = 114, KIND_W = 160, DATE_W = 190;
 }
 
 // Opções de Visualização (Ctrl+J), guardadas em %APPDATA%\Arquivos\opcoes.txt
-static bool g_listLarge = true;   // lista: ícones grandes (como no vídeo) ou pequenos (padrão do Mac)
+static bool g_listLarge = false;  // lista: ícones grandes ou pequenos (padrão do Mac)
 static bool g_colSize = true, g_colKind = true, g_colDate = true, g_colCreated = false;  // colunas da lista
 static bool g_relDates = true;    // "Hoje às…", "Ontem às…"
 static bool g_showThumbs = true;  // prévia no ícone (miniaturas de fotos, vídeos...)
@@ -479,7 +488,7 @@ static bool g_sideWidthSet;  // largura da barra lateral escolhida (arrastando);
 static bool g_pathBarUser;  // a barra de caminho das janelas normais (o Abrir/Salvar liga a dele sem mexer nesta)
 static bool g_pathBar = false;  // barra de caminho embaixo: desligada, como no Finder (Ctrl+Alt+P liga)
 // Leopard: a lista do 10.5 tem linhas de 19 com o ícone de 16 (sem o tamanho grande do Finder novo)
-static float ListRowH() { return tahoe::Leopard() ? 19.f : g_listLarge ? 36.f : 24.f; }
+static float ListRowH() { return tahoe::Leopard() ? 19.f : g_listLarge ? 36.f : Golden() ? 20.f : 24.f; }
 static float ListIcon() { return tahoe::Leopard() ? 16.f : g_listLarge ? 32.f : 16.f; }
 
 static std::wstring ExtOf(const Entry& e) {
@@ -548,13 +557,20 @@ static const wchar_t* GroupTitle(GroupBy grouping, int group) {
 }
 
 // Ordena g_items na ordem em que aparecem (grupo, depois a coluna escolhida).
-static void SortItems() {
-    g_sortedGrouping = g_groupBy;
-    const GroupBy grouping = tahoe::Leopard() ? GROUP_NONE : g_sortedGrouping;
+// 列表中展开的文件夹（完整路径，保留大小写）。子项紧跟在所属文件夹之后，存放在 g_items 中。
+static std::unordered_set<std::wstring> g_expanded;
+static std::wstring LowerPath(std::wstring s);
+static std::vector<Entry> ReadEntries(const std::wstring& folder);
+static bool ListTree() { return Golden() && g_view == View::List && !g_searching && g_tagView < 0 && !g_folder.empty(); }
+static std::unordered_map<std::wstring, std::vector<Entry>> g_children;  // 已读取的展开目录，刷新和切换文件夹时清空
+static bool Expanded(const Entry& e) { return e.dir && g_expanded.contains(e.path); }
+
+static void SortEntries(std::vector<Entry>& list, bool grouped) {
+    const GroupBy grouping = !grouped || tahoe::Leopard() ? GROUP_NONE : g_sortedGrouping;
     const auto column = g_sortCol;
     const bool ascending = g_sortAsc;
     if (column == SORT_SIZE) {
-        for (auto& item : g_items) {
+        for (auto& item : list) {
             if (!item.dir) continue;
             const auto* usage = FolderUsage(item.path);
             item.size = usage && usage->available ? usage->bytes : 0;
@@ -568,12 +584,12 @@ static void SortItems() {
     }
     // Leopard 隐藏标题，保留分组编号供切换主题后重新布局使用。
     if (g_sortedGrouping != GROUP_NONE)
-        for (auto& e : g_items) e.group = static_cast<unsigned char>(GroupOf(e, g_sortedGrouping, groupTime));
+        for (auto& e : list) e.group = static_cast<unsigned char>(GroupOf(e, g_sortedGrouping, groupTime));
     // 类型名称由扩展名缓存持有，排序只保存指针。
     std::vector<const wchar_t*> kinds;
     if (column == SORT_KIND) {
-        kinds.reserve(g_items.size());
-        for (auto& e : g_items) {
+        kinds.reserve(list.size());
+        for (auto& e : list) {
             e.kindIndex = static_cast<unsigned>(kinds.size());
             kinds.push_back(KindLabel(e));
         }
@@ -594,8 +610,40 @@ static void SortItems() {
         return ascending ? c < 0 : c > 0;
     };
     // 目录通常已按名称排列，隐藏快捷方式扩展名后仍需核对实际显示顺序。
-    if (!std::is_sorted(g_items.begin(), g_items.end(), less))
-        std::stable_sort(g_items.begin(), g_items.end(), less);
+    if (!std::is_sorted(list.begin(), list.end(), less))
+        std::stable_sort(list.begin(), list.end(), less);
+}
+
+static void AppendTree(std::vector<Entry>& out, Entry entry) {
+    const bool open = Expanded(entry);
+    const auto path = entry.path;
+    const int depth = entry.depth + 1;
+    const auto group = entry.group;
+    out.push_back(std::move(entry));
+    if (!open) return;
+    const auto [cached, added] = g_children.try_emplace(path);
+    if (added) cached->second = ReadEntries(path);
+    auto children = cached->second;
+    std::erase_if(children, [](const Entry& e) { return !PickerShows(e.dir, e.name); });
+    SortEntries(children, false);
+    for (auto& child : children) {
+        child.depth = depth;
+        child.group = group;
+        AppendTree(out, std::move(child));
+    }
+}
+
+static void SortItems() {
+    g_sortedGrouping = g_groupBy;
+    std::unordered_set<std::wstring> picked;
+    for (const auto& e : g_items) if (e.depth && e.sel) picked.insert(e.path);
+    std::erase_if(g_items, [](const Entry& e) { return e.depth > 0; });
+    SortEntries(g_items, true);
+    if (!ListTree() || g_expanded.empty()) return;
+    std::vector<Entry> tree;
+    for (auto& e : g_items) AppendTree(tree, std::move(e));
+    g_items = std::move(tree);
+    for (auto& e : g_items) if (e.depth) e.sel = picked.contains(e.path);
 }
 
 // Linhas da lista: cabeçalhos de grupo e itens, com a posição vertical de cada uma.
@@ -608,9 +656,9 @@ static void BuildRows() {
     if (!g_rowsDirty) return;
     g_rows.clear();
     g_rowOfItem.assign(g_items.size(), -1);
-    float y = 0;
     int lastGroup = -1, stripe = 0;
     const GroupBy grouping = tahoe::Leopard() ? GROUP_NONE : g_sortedGrouping;
+    float y = Golden() && grouping == GROUP_NONE ? 5.f : 0.f;
     for (int i = 0; i < (int)g_items.size(); i++) {
         if (grouping != GROUP_NONE) {
             const int group = g_items[i].group;
@@ -659,6 +707,15 @@ static ListCols Cols() {
     };
     for (bool* f : { &k.created, &k.kind, &k.date, &k.size }) if (need() > avail) *f = false;
     float x = c.right - 16;
+    if (Golden()) {  // macOS 27：名称、修改日期、大小、种类、创建日期
+        k.crR = x; k.crL = k.created ? x - ListLay::DATE_W : x; x = k.crL;
+        k.kindR = x; k.kindL = k.kind ? x - ListLay::KIND_W : x; x = k.kindL;
+        k.sizeR = k.size ? x - 12 : x; k.sizeL = k.size ? k.sizeR - ListLay::SIZE_W : x; x = k.sizeL;
+        k.dateR = x; k.dateL = k.date ? x - ListLay::DATE_W : x; x = k.dateL;
+        k.nameL = c.left + 30;
+        k.nameR = x - 12;
+        return k;
+    }
     k.crR = x; k.crL = k.created ? x - ListLay::DATE_W : x; x = k.crL;
     k.dateR = x; k.dateL = k.date ? x - ListLay::DATE_W : x; x = k.dateL;
     k.kindR = x; k.kindL = k.kind ? x - ListLay::KIND_W : x; x = k.kindL;
@@ -706,6 +763,8 @@ static float ActiveColX() { return ColX(g_colTrail.size()); }
 
 // Galeria: área da prévia grande e faixa de miniaturas embaixo (coordenadas de documento).
 static float StripTopDoc() { auto c = ContentRect(); return (c.bottom - c.top) - GalLay::STRIP_H; }
+static bool GalleryInfo() { auto c = ContentRect(); return Golden() && c.right - c.left >= 520; }  // macOS 27：右侧信息栏
+static float GalleryRight() { return ContentRect().right - (GalleryInfo() ? GalLay::INFO_W : 0.f); }
 
 static int Columns() {
     if (g_view == View::List || g_view == View::Columns) return 1;
@@ -768,7 +827,7 @@ static D2D1_RECT_F IconDoc(int i) {
     auto r = CellDoc(i);
     float cy = (r.top + r.bottom) / 2;
     if (g_view == View::List) {
-        float x = Cols().nameL;
+        float x = Cols().nameL + g_items[i].depth * 18.f;
         return { x, cy - ListIcon() / 2, x + ListIcon(), cy + ListIcon() / 2 };
     }
     if (g_view == View::Columns) return { r.left + 12, cy - ColLay::ICON / 2, r.left + 12 + ColLay::ICON, cy + ColLay::ICON / 2 };
@@ -783,18 +842,19 @@ static D2D1_RECT_F IconDoc(int i) {
 // Galeria: retângulo da prévia grande e do nome embaixo dela (documento).
 static D2D1_RECT_F GalleryPreviewDoc() {
     auto c = ContentRect();
-    float bottom = StripTopDoc() - 64;
-    return { c.left + 24, 20, c.right - 24, std::max(60.f, bottom) };
+    float bottom = StripTopDoc() - (GalleryInfo() ? 16 : 64);
+    return { c.left + 24, 20, GalleryRight() - 24, std::max(60.f, bottom) };
 }
 
 static D2D1_RECT_F LabelDoc(int i) {
     auto r = CellDoc(i);
     if (g_view == View::List) {
         auto k = Cols();
-        return { k.nameL + ListIcon() + 8, r.top, k.nameR, r.bottom };
+        return { k.nameL + g_items[i].depth * 18.f + ListIcon() + 8, r.top, k.nameR, r.bottom };
     }
     if (g_view == View::Columns) return { r.left + (g_colIcons ? 12 + ColLay::ICON + 7 : 14), r.top, r.right - 22, r.bottom };
     if (g_view == View::Gallery) {
+        if (GalleryInfo()) { auto c = ContentRect(); return { GalleryRight() + 68, 25, c.right - 10, 45 }; }
         auto pv = GalleryPreviewDoc();
         return { pv.left, pv.bottom + 10, pv.right, pv.bottom + 32 };
     }
@@ -821,7 +881,7 @@ static int HitItem(D2D1_POINT_2F p) {
         return i < (int)g_items.size() ? i : -1;
     }
     if (g_view == View::Gallery) {
-        if (d.y < StripTopDoc() + 12 || d.y > StripTopDoc() + 12 + GalLay::THUMB + 16) return -1;
+        if (d.x >= GalleryRight() || d.y < StripTopDoc() + 12 || d.y > StripTopDoc() + 12 + GalLay::THUMB + 16) return -1;
         int i = (int)((d.x - c.left - 16 + g_galleryX) / GalLay::STEP);
         return d.x >= c.left + 16 && i >= 0 && i < (int)g_items.size() ? i : -1;
     }
@@ -842,14 +902,14 @@ static void SetScroll(float y) {
 
 static float GalleryMaxX() {
     auto c = ContentRect();
-    return std::max(0.f, g_items.size() * GalLay::STEP + 32 - (c.right - c.left));
+    return std::max(0.f, g_items.size() * GalLay::STEP + 32 - (GalleryRight() - c.left));
 }
 
 static void EnsureVisible(int i) {
     if (i < 0) return;
     auto c = ContentRect();
     if (g_view == View::Gallery) {  // centraliza a miniatura na faixa
-        float x = 16 + i * GalLay::STEP + GalLay::STEP / 2 - (c.right - c.left) / 2;
+        float x = 16 + i * GalLay::STEP + GalLay::STEP / 2 - (GalleryRight() - c.left) / 2;
         g_galleryX = std::clamp(x, 0.f, GalleryMaxX());
         return;
     }
@@ -894,6 +954,26 @@ static float SideMaxScroll() {
     float total = 0;
     for (int k = 0; k < (int)g_side.size(); k++) total += SideRowH(k);
     return std::max(0.f, total + 12 - (ClientDip().height - Lay::SIDE_TOP));
+}
+
+// macOS 27：侧栏放不下时滚动条一直显示
+static bool g_sideScrollDrag;
+static float g_sideScrollOff;
+static bool SideThumb(D2D1_RECT_F& thumb, D2D1_RECT_F& track) {
+    const float most = Golden() ? SideMaxScroll() : 0.f;
+    if (most <= 0) return false;
+    track = { Lay::SIDEBAR_W - 15, Lay::SIDE_TOP, Lay::SIDEBAR_W - 4, ClientDip().height - 8 };
+    const float h = track.bottom - track.top, size = std::min(h, std::max(30.f, h * h / (h + most)));
+    const float y = track.top + (h - size) * std::clamp(g_sideScroll / most, 0.f, 1.f);
+    thumb = { track.left + 2, y, track.right - 2, y + size };
+    return h > 0;
+}
+static void SideScrollTo(float top) {
+    D2D1_RECT_F thumb, track;
+    if (!SideThumb(thumb, track)) return;
+    const float room = std::max(1.f, track.bottom - track.top - (thumb.bottom - thumb.top));
+    g_sideScroll = std::clamp((top - track.top) / room, 0.f, 1.f) * SideMaxScroll();
+    Invalidate();
 }
 
 // Linha da barra lateral sob o ponto (item ou cabeçalho), ou -1.
@@ -991,9 +1071,8 @@ static D2D1_RECT_F ToolRect(int k) {
         float sw = std::min(307.f, std::max(160.f, (s.width - Lay::SIDEBAR_W) * 0.35f));
         D2D1_RECT_F search = SearchExpanded() ? D2D1_RECT_F{ right - sw, cy - B / 2, right, cy + B / 2 } : bx(right, 36);
         if (k == TB_SEARCH) return search;
-        auto details = bx(search.left-G, B);
-        if (k == TB_DETAILS) return details;
-        D2D1_RECT_F action = bx(details.left - G, 37);
+        if (k == TB_DETAILS) return { 0, 0, 0, 0 };  // 文件详情由“更多”菜单打开
+        D2D1_RECT_F action = bx(search.left - G, 37);
         if (k == TB_ACTION) return action;
         D2D1_RECT_F tag = bx(action.left, 37);
         if (k == TB_TAG) return tag;
@@ -1099,6 +1178,7 @@ static bool g_sideResize;
 static D2D1_RECT_F RenameRect() {
     auto l = ToView(LabelDoc(g_renameIdx));
     if (g_view == View::List || g_view == View::Columns) return { l.left - 4, l.top + 3, std::min(l.right, l.left + 320), l.bottom - 3 };
+    if (g_view == View::Gallery && GalleryInfo()) return { l.left - 4, l.top, l.right, l.top + 20 };
     if (g_view == View::Gallery) { float cx = (l.left + l.right) / 2; return { cx - 160, l.top, cx + 160, l.top + 20 }; }
     auto cell = ToView(CellDoc(g_renameIdx));
     float w = std::min(cell.right - cell.left + 30, 220.f);
@@ -1164,6 +1244,7 @@ static void ApplyFilter() {
         g_items.back().sel = sel.count(e.path) > 0;
     }
     SortItems();
+    for (auto& e : g_items) if (e.depth) e.sel = sel.contains(e.path);
     g_rowsDirty = true;
     SelectionChanged();
     g_focus = g_anchor = -1;
@@ -1230,14 +1311,48 @@ static void ReadFolder() {
     g_all = ReadEntries(g_folder);
 }
 
-static void WatchFolder() {
-    if (g_notifyId) { SHChangeNotifyDeregister(g_notifyId); g_notifyId = 0; }
-    PIDLIST_ABSOLUTE pidl;
-    if (FAILED(SHParseDisplayName(g_folder.c_str(), nullptr, &pidl, 0, nullptr))) return;
-    SHChangeNotifyEntry e{ pidl, FALSE };
-    g_notifyId = SHChangeNotifyRegister(g_hwnd, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery,
-                                        SHCNE_ALLEVENTS, WM_APP_CHANGE, 1, &e);
+static std::vector<std::wstring> g_watched;  // 正在监听的目录
+static void StopWatchingFolders() {
+    for (const auto id : g_notifyIds) SHChangeNotifyDeregister(id);
+    g_notifyIds.clear();
+    g_watched.clear();
+}
+
+static void WatchPidl(PIDLIST_ABSOLUTE pidl) {
+    SHChangeNotifyEntry entry{ pidl, FALSE };
+    if (const auto id = SHChangeNotifyRegister(g_hwnd, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery,
+                                               SHCNE_ALLEVENTS, WM_APP_CHANGE, 1, &entry)) g_notifyIds.push_back(id);
     CoTaskMemFree(pidl);
+}
+
+static void WatchFolder() {
+    std::vector<std::wstring> folders{ g_folder };
+    if (ListTree()) for (const auto& e : g_items) if (Expanded(e)) folders.push_back(e.path);
+    if (folders == g_watched) return;
+    StopWatchingFolders();
+    for (const auto& folder : folders) {
+        PIDLIST_ABSOLUTE pidl;
+        if (SUCCEEDED(SHParseDisplayName(folder.c_str(), nullptr, &pidl, 0, nullptr))) WatchPidl(pidl);
+    }
+    g_watched = std::move(folders);
+}
+
+static int HitDisclosure(D2D1_POINT_2F p) {
+    if (!ListTree()) return -1;
+    const int i = HitItem(p);
+    if (i < 0 || !g_items[i].dir) return -1;
+    const float left = IconDoc(i).left;
+    return p.x >= left - 20 && p.x < left - 2 ? i : -1;
+}
+
+static void ToggleExpanded(int i) {
+    const auto path = g_items[i].path;
+    if (!g_expanded.erase(path)) g_expanded.insert(path);
+    else if (SamePath(g_pickParent, path) || g_pickParent.starts_with(path + L"\\")) g_pickParent.clear();  // 收起后按当前文件夹保存
+    g_children.clear();  // 收起的目录不再监听，重新展开时读取最新内容
+    ApplyFilter();
+    WatchFolder();
+    Invalidate();
 }
 
 static void StartRename(int i, const finder_trash::Target* target = nullptr);
@@ -1254,9 +1369,11 @@ static void Reload() {
     g_detailsRows.clear();
     if (g_searching) { RunSearch(true); return; }
     if (g_tagView >= 0) { RefreshTagView(); return; }
+    g_children.clear();
     ReadFolder();
     std::unordered_set<std::wstring> keys;
     for (auto& e : g_all) keys.insert(e.Key());
+    for (auto& e : g_items) if (e.depth) keys.insert(e.Key());
     auto expired = [&](const std::wstring& key) {
         return key.ends_with(L"|G") ? !keys.contains(key.substr(0, key.size() - 2)) : !keys.contains(key);
     };
@@ -1264,9 +1381,10 @@ static void Reload() {
     std::erase_if(g_kinds, [&](const auto& item) { return expired(item.first); });
     std::erase_if(g_requested, expired);
     ApplyFilter();
+    WatchFolder();
     if (!g_selectAfterReload.empty()) {
         for (int i = 0; i < (int)g_items.size(); i++)
-            if (SamePath(g_items[i].name, g_selectAfterReload)) {
+            if (SamePath(g_items[i].path, g_selectAfterReload)) {
                 SelectOnly(i);
                 if (g_renameAfterReload) StartRename(i);
                 break;
@@ -1299,6 +1417,8 @@ static void Navigate(const std::wstring& path, bool push = true, const std::wstr
     g_renameAfterReload = false;
     if (g_renameIdx >= 0) EndRename(false);
     g_folder = p;
+    g_pickParent.clear();
+    g_children.clear();
     g_search.SetText(L"", false);
     g_searchFocus = false;
     g_gen++;
@@ -1313,7 +1433,7 @@ static void Navigate(const std::wstring& path, bool push = true, const std::wstr
     SetScroll(0);
     g_focus = g_anchor = -1;
     if (!selectName.empty())
-        for (int i = 0; i < (int)g_items.size(); i++) if (SamePath(g_items[i].name, selectName)) { SelectOnly(i); break; }
+        for (int i = 0; i < (int)g_items.size(); i++) if (SamePath(g_items[i].path, Join(p, selectName))) { SelectOnly(i); break; }
     if (g_view == View::Gallery && g_focus < 0 && !g_items.empty()) SelectOnly(0);  // a galeria sempre mostra um item
     WatchFolder();
     SetWindowTextW(g_hwnd, CurrentTitle().c_str());
@@ -1479,7 +1599,7 @@ static void NavigateTag(int t) {
     g_renameAfterReload = false;
     if (g_renameIdx >= 0) EndRename(false);
     if (!g_folder.empty()) { g_back.push_back(g_folder); g_fwd.clear(); }
-    if (g_notifyId) { SHChangeNotifyDeregister(g_notifyId); g_notifyId = 0; }
+    StopWatchingFolders();
     g_tagView = t;
     g_searching = false; g_searchBusy = false; g_searchGen++;
     g_folder.clear();
@@ -1498,11 +1618,7 @@ static void NavigateTag(int t) {
     if (g_view == View::Gallery && !g_items.empty()) SelectOnly(0);
     if (t == VIEW_TRASH) {  // itens entrando e saindo da Lixeira atualizam a janela
         PIDLIST_ABSOLUTE pidl = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &pidl))) {
-            SHChangeNotifyEntry ne{ pidl, FALSE };
-            g_notifyId = SHChangeNotifyRegister(g_hwnd, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery, SHCNE_ALLEVENTS, WM_APP_CHANGE, 1, &ne);
-            CoTaskMemFree(pidl);
-        }
+        if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &pidl))) WatchPidl(pidl);
     }
     SetWindowTextW(g_hwnd, CurrentTitle().c_str());
     Log(L"visão: %ls (%zu itens)", VirtualName(t).c_str(), g_all.size());
@@ -1620,7 +1736,7 @@ static void EnterSearch() {
     g_folder.clear();
     g_colTrail.clear();
     g_childPath.clear();
-    if (g_notifyId) { SHChangeNotifyDeregister(g_notifyId); g_notifyId = 0; }
+    StopWatchingFolders();
 }
 
 static void ExitSearch() {
@@ -1773,6 +1889,8 @@ struct UndoOp {
     std::wstring query, scope;
     std::vector<finder_trash::DeletedItem> deleted;
     ULONGLONG waitUntil = 0;
+    std::wstring created;  // 操作时新建的文件夹，撤销后为空则删除
+    finder_trash::Target createdTarget;
 };
 static std::vector<UndoOp> g_undo;
 
@@ -1781,10 +1899,15 @@ static void PushUndo(UndoOp op) {
     if (g_undo.size() > 30) g_undo.erase(g_undo.begin());
 }
 
-static void RecordRename(std::vector<finder_trash::RenamedItem> changed) {
+static void RecordRename(std::vector<finder_trash::RenamedItem> changed, const std::wstring& created = {},
+                         const finder_trash::Target& createdTarget = {}) {
     if (std::erase_if(changed, [](const auto& item) { return !item.target.identity; }))
         Flash(L"部分项目无法核实文件身份，无法通过访达撤销。");
-    if (!changed.empty()) PushUndo({UndoOp::Rename, std::move(changed)});
+    if (changed.empty()) return;
+    UndoOp op{UndoOp::Rename, std::move(changed)};
+    op.created = created;
+    op.createdTarget = createdTarget;
+    PushUndo(std::move(op));
 }
 
 static void RenameSelection(const search::Selection& selected) {
@@ -1812,7 +1935,7 @@ static void EndRename(bool commit) {
             RecordRename({{destination, source, target}});
             if (g_searching) RunSearch(true);
             else {
-                if (g_tagView < 0) g_selectAfterReload = nn;
+                if (g_tagView < 0) g_selectAfterReload = destination;
                 Reload();
             }
         }
@@ -1987,17 +2110,25 @@ static void Undo() {
     UndoOp op = std::move(g_undo.back());
     g_undo.pop_back();
     if (op.kind == UndoOp::Rename) {
+        bool undone = true;
         while (!op.items.empty()) {
             const auto& item = op.items.back();
             if (auto error = item.Undo()) {
+                undone = false;
                 PushUndo(std::move(op));
                 if (error == ERROR_FILE_INVALID) Flash(L"重命名后的项目已更换，无法撤销。");
                 else Flash(Tr(L"Não foi possível desfazer o novo nome"));
                 break;
             }
-            const auto& before = item.original;
-            g_selectAfterReload = before.substr(before.find_last_of(L'\\') + 1);
+            g_selectAfterReload = item.original;
             op.items.pop_back();
+        }
+        // 文件夹中还有其他项目时 RemoveDirectoryW 会失败，内容保持原样。
+        if (undone && !op.created.empty() && op.createdTarget.identity && op.createdTarget.Matches(op.created)) {
+            if (RemoveDirectoryW(op.created.c_str())) {
+                if (SamePath(g_folder, op.created)) { Navigate(Parent(op.created), false); return; }
+            } else if (const DWORD error = GetLastError(); error != ERROR_DIR_NOT_EMPTY)
+                Flash(L"项目已移回原位置，新建的文件夹无法删除（错误 " + std::to_wstring(error) + L"）");
         }
         Reload();
         return;
@@ -2015,7 +2146,7 @@ static void Undo() {
         RunSearch(true, {}, std::move(orig));
         return;
     }
-    if (orig.size() == 1 && SamePath(Parent(orig[0]), g_folder)) g_selectAfterReload = orig[0].substr(orig[0].find_last_of(L'\\') + 1);
+    if (orig.size() == 1 && SamePath(Parent(orig[0]), g_folder)) g_selectAfterReload = orig[0];
     Reload();
 }
 
@@ -2028,7 +2159,7 @@ static void NewFolder() {
         return;
     }
     g_search.SetText(L"", false);
-    g_selectAfterReload = name;
+    g_selectAfterReload = Join(g_folder, name);
     g_renameAfterReload = true;
     Reload();
 }
@@ -2147,9 +2278,15 @@ static Palette ColorsBase();
 static Palette Colors() {  // Tahoe: o fundo da janela leva 10 % da cor do papel de parede (tahoe::Tint)
     Palette p = ColorsBase();
     if (g_tahoe && tahoe::Golden())  // Golden Gate: branco puro (medido)
-        p.content = g_dark ? D2D1::ColorF(30 / 255.f, 30 / 255.f, 30 / 255.f, 1) : D2D1::ColorF(1, 1, 1, 1);
+        p.content = g_dark ? D2D1::ColorF(35 / 255.f, 35 / 255.f, 35 / 255.f, 1) : D2D1::ColorF(1, 1, 1, 1);
     else if (g_tahoe) p.content = tahoe::Tint(p.content);
-    p.accent = tahoe::Accent(false);  // Ajustes > Aparência > Cor de destaque (seleção, ícones da barra lateral...)
+    p.accent = tahoe::Accent(false);
+    if (Golden()) {  // macOS 27 的选中色比强调色深；默认蓝色为实测值
+        const auto a = p.accent;
+        const float k = g_dark ? 0.82f : 0.88f;
+        p.accent = a.b > 0.99f && a.r < 0.01f ? D2D1::ColorF(g_dark ? 0x0059D1 : 0x0064E1) : D2D1::ColorF(a.r * k, a.g * k, a.b * k, 1);
+    }
+    // Ajustes > Aparência > Cor de destaque (seleção, ícones da barra lateral...)
     if (!g_tahoe && tahoe::Leopard()) p.side = leopard::Sidebar(g_winActive, g_dark);  // Leopard: barra lateral azul-acinzentada, opaca
     return p;
 }
@@ -2369,6 +2506,10 @@ static void DrawToolIcon(ID2D1DeviceContext* dc, int k, D2D1_RECT_F r, ID2D1Brus
             break;
         }
         float ox = cx;
+        if (Golden()) {
+            for (int i = -1; i <= 1; i++) dc->FillEllipse(D2D1::Ellipse({ ox + i * 5.5f, cy }, 1.7f, 1.7f), b);
+            break;
+        }
         dc->DrawEllipse(D2D1::Ellipse({ ox, cy }, 8.2f, 8.2f), b, 1.4f);
         for (int i = -1; i <= 1; i++) dc->FillEllipse(D2D1::Ellipse({ ox + i * 4.f, cy }, 1.3f, 1.3f), b);
         break;
@@ -2470,13 +2611,65 @@ static bool DrawTahoeFolder(ID2D1DeviceContext* dc, D2D1_RECT_F box, wchar_t emb
     return true;
 }
 
+// macOS 27 的文件夹：蓝色矢量图形，比例与渐变取自实测。几何与画笔使用边长为 1 的坐标。
+static void DrawGoldenFolder(ID2D1DeviceContext* dc, D2D1_RECT_F box, ID2D1SolidColorBrush* br) {
+    static ID2D1PathGeometry* back;
+    static ID2D1LinearGradientBrush *backFill, *frontFill;
+    const float l = 0.04f, r = 0.96f, bottom = 0.866f, front = 0.26f, rad = 0.05f;
+    if (!back) {
+        ID2D1Factory* f = nullptr;
+        dc->GetFactory(&f);
+        f->CreatePathGeometry(&back);
+        f->Release();
+        ID2D1GeometrySink* s = nullptr;
+        back->Open(&s);
+        auto corner = [&](float x, float y) { s->AddArc(D2D1::ArcSegment({ x, y }, { rad, rad }, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL)); };
+        s->BeginFigure({ l, 0.135f + rad }, D2D1_FIGURE_BEGIN_FILLED);
+        corner(l + rad, 0.135f);
+        s->AddLine({ 0.29f, 0.135f });
+        s->AddBezier(D2D1::BezierSegment({ 0.345f, 0.135f }, { 0.345f, 0.197f }, { 0.405f, 0.197f }));
+        s->AddLine({ r - rad, 0.197f });
+        corner(r, 0.197f + rad);
+        s->AddLine({ r, bottom - rad });
+        corner(r - rad, bottom);
+        s->AddLine({ l + rad, bottom });
+        corner(l, bottom - rad);
+        s->EndFigure(D2D1_FIGURE_END_CLOSED);
+        s->Close();
+        s->Release();
+        auto gradient = [&](std::initializer_list<D2D1_GRADIENT_STOP> stops, float from, float to, ID2D1LinearGradientBrush** brush) {
+            ID2D1GradientStopCollection* list = nullptr;
+            dc->CreateGradientStopCollection(stops.begin(), (UINT32)stops.size(), &list);
+            dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, from }, { 0, to }), list, brush);
+            list->Release();
+        };
+        gradient({ { 0, D2D1::ColorF(0x2F84F6) }, { 1, D2D1::ColorF(0x2871D7) } }, 0.135f, front, &backFill);
+        gradient({ { 0, D2D1::ColorF(0x7BA8FF) }, { 0.14f, D2D1::ColorF(0x5695FF) }, { 0.32f, D2D1::ColorF(0x3087FB) }, { 1, D2D1::ColorF(0x2A77E1) } },
+                 front, bottom, &frontFill);
+    }
+    D2D1_MATRIX_3X2_F old;
+    dc->GetTransform(&old);
+    const float S = box.right - box.left;
+    dc->SetTransform(D2D1::Matrix3x2F::Scale(S, S) * D2D1::Matrix3x2F::Translation(box.left, box.top) * *D2D1::Matrix3x2F::ReinterpretBaseType(&old));
+    for (int k = 1; k <= 2; k++) {
+        br->SetColor(D2D1::ColorF(0, 0, 0, 0.10f));
+        dc->FillRoundedRectangle(D2D1::RoundedRect({ l, 0.5f, r, bottom + 0.008f * k }, rad, rad), br);
+    }
+    dc->FillGeometry(back, backFill);
+    dc->FillRoundedRectangle(D2D1::RoundedRect({ l, front, r, bottom }, rad, rad), frontFill);
+    dc->SetTransform(old);
+}
+
 static void DrawFolder(ID2D1DeviceContext* dc, D2D1_RECT_F box, wchar_t emblem, ID2D1SolidColorBrush* br) {
-    if (g_tahoe && DrawTahoeFolder(dc, box, emblem)) return;
+    const bool gold = Golden();
+    if (g_tahoe && !gold && DrawTahoeFolder(dc, box, emblem)) return;
     if (!g_tahoe && tahoe::Leopard() && DrawTahoeFolder(dc, box, emblem, true)) return;  // Leopard: as pastas azuis do 10.5
     float S = box.right - box.left, x0 = box.left, y0 = box.top;
 
     auto R = [&](float a, float b, float c, float d) { return D2D1::RectF(x0 + a * S, y0 + b * S, x0 + c * S, y0 + d * S); };
     float rad = 0.06f * S;
+    if (gold) DrawGoldenFolder(dc, box, br);
+    else {
     br->SetColor(D2D1::ColorF(0.06f, 0.49f, 0.78f));  // cores medidas na pasta do Sequoia
     dc->FillRoundedRectangle(D2D1::RoundedRect(R(0.03f, 0.08f, 0.38f, 0.20f), 0.035f * S, 0.035f * S), br);  // aba
     dc->FillRoundedRectangle(D2D1::RoundedRect(R(0.03f, 0.13f, 0.97f, 0.90f), rad, rad), br);                 // fundo
@@ -2493,6 +2686,7 @@ static void DrawFolder(ID2D1DeviceContext* dc, D2D1_RECT_F box, wchar_t emblem, 
     dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(front.left, front.bottom - std::max(1.5f, 0.035f * S), front.right, front.bottom), rad, rad), br);
     br->SetColor(D2D1::ColorF(1, 1, 1, 0.28f));  // brilho na borda de cima da frente
     dc->DrawLine({ front.left + rad, front.top + 0.6f }, { front.right - rad, front.top + 0.6f }, br, 1.0f);
+    }
     if (emblem) {
         float size = std::round(0.40f * S);
         if (!g_tfEmblem || g_tfEmblemSize != size) {
@@ -2506,9 +2700,9 @@ static void DrawFolder(ID2D1DeviceContext* dc, D2D1_RECT_F box, wchar_t emblem, 
             g_tfEmblemSize = size;
         }
         auto er = R(0.03f, 0.25f, 0.97f, 0.86f);
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.35f));
+        br->SetColor(D2D1::ColorF(1, 1, 1, gold ? 0.22f : 0.35f));
         DrawGlyph(dc, emblem, D2D1::RectF(er.left, er.top + 0.9f, er.right, er.bottom + 0.9f), br, g_tfEmblem);
-        br->SetColor(D2D1::ColorF(0.05f, 0.42f, 0.72f, 0.9f));
+        br->SetColor(gold ? D2D1::ColorF(0x1A58BE, 0.9f) : D2D1::ColorF(0.05f, 0.42f, 0.72f, 0.9f));
         DrawGlyph(dc, emblem, er, br, g_tfEmblem);
     }
 }
@@ -2716,7 +2910,16 @@ static D2D1_RECT_F SidePanelRect() {
 static float g_sideClipTop = Lay::SIDE_TOP;  // Tahoe (cena): a lista rola até o alto do painel, por baixo dos botões
 static void DrawDropShelf(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br);
 static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br) {
-    const float dx = g_tahoe ? 4.f : 0.f;  // Tahoe: conteúdo um pouco para dentro do painel
+    const bool gold = Golden();
+    const float dx = g_tahoe && !gold ? 4.f : 0.f;  // Tahoe: conteúdo um pouco para dentro do painel
+    const float textL = gold ? 46.f : 40.f, iconC = gold ? 28.f : 24.7f;
+    D2D1_RECT_F thumb, track;
+    const bool bar = SideThumb(thumb, track);
+    const float rowRight = Lay::SIDEBAR_W - (gold ? (bar ? 20.f : 10.f) : g_tahoe ? 7.5f : 11.f);
+    if (bar) {
+        br->SetColor(D2D1::ColorF(pal.text.r, pal.text.g, pal.text.b, g_sideScrollDrag ? 0.45f : 0.28f));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(thumb, 3.5f, 3.5f), br);
+    }
     dc->PushAxisAlignedClip(D2D1::RectF(0, g_sideClipTop, Lay::SIDEBAR_W, ClientDip().height - (g_tahoe && !Golden() ? 9 : 0)), D2D1_ANTIALIAS_MODE_ALIASED);
     struct PopClip { ID2D1DeviceContext* d; ~PopClip() { d->PopAxisAlignedClip(); } } pop{ dc };
     if (g_sideInsert >= 0) {  // linha azul onde o favorito vai entrar
@@ -2779,8 +2982,7 @@ static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
             continue;
         }
         const float rowHeight = SideRowH(k);
-        D2D1_RECT_F row = g_tahoe ? D2D1_RECT_F{ 13.5f, y + 1.2f, Lay::SIDEBAR_W - 7.5f, y + rowHeight - 1.2f }
-                                  : D2D1_RECT_F{ 9.5f, y + 1.2f, Lay::SIDEBAR_W - 11, y + rowHeight - 1.2f };
+        D2D1_RECT_F row{ gold ? 10.f : g_tahoe ? 13.5f : 9.5f, y + (gold ? 0.f : 1.2f), rowRight, y + rowHeight - (gold ? 0.f : 1.2f) };
         const float rowR = g_tahoe ? 8.f : 6.f;
         bool cur = (!s.path.empty() && g_tagView < 0 && SamePath(s.path, g_folder)) || (s.tag >= 0 && s.tag == g_tagView);
         const bool leoSide = !g_tahoe && tahoe::Leopard();
@@ -2813,10 +3015,11 @@ static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
         if (s.tagColor) {  // etiqueta: bolinha colorida
             UINT32 c = s.tagColor;
             br->SetColor(D2D1::ColorF(((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f, (c & 255) / 255.f));
-            dc->FillEllipse(D2D1::Ellipse({ 24.7f + dx, y + Lay::SIDE_ROW_H / 2 }, 5, 5), br);
+            dc->FillEllipse(D2D1::Ellipse({ iconC + dx, y + Lay::SIDE_ROW_H / 2 }, 5, 5), br);
         } else {
             // os ícones da barra lateral na cor de destaque (Ajustes > Aparência), mais clara no escuro, como no Mac
-            br->SetColor(tahoe::Accent(g_dark));
+            const bool place = s.tag == VIEW_COMPUTER || finder_storage::Drive(s.path) || s.glyph == 0xE753;
+            br->SetColor(gold && place ? pal.text2 : tahoe::Accent(g_dark));  // macOS 27：位置类图标为灰色
             // Leopard: as pastinhas azuis coloridas do 10.5 (16 px); o resto em cinza-azulado
             bool pasta = s.glyph == 0xE7F4 || s.glyph == 0xE8A5 || s.glyph == 0xE896 || s.glyph == 0xE91B || s.glyph == 0xE8D6 ||
                          s.glyph == 0xE714 || s.glyph == 0xE80F || s.glyph == 0xE8B7;
@@ -2839,17 +3042,17 @@ static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
             else if (leoSide && pasta) DrawFolder(dc, D2D1::RectF(16.7f + dx, cy - 8, 32.7f + dx, cy + 8), s.glyph == 0xE8B7 ? 0 : s.glyph, br);
             else {
                 if (leoSide) br->SetColor(cur ? D2D1::ColorF(1, 1, 1, 1) : D2D1::ColorF(96 / 255.f, 110 / 255.f, 128 / 255.f, 1));
-                DrawGlyph(dc, s.glyph, D2D1::RectF(15.7f + dx, y, 33.7f + dx, y + Lay::SIDE_ROW_H), br);
+                DrawGlyph(dc, s.glyph, D2D1::RectF(iconC - 9 + dx, y, iconC + 9 + dx, y + Lay::SIDE_ROW_H), br);
             }
         }
-        br->SetColor(g_tahoe && cur ? tahoe::Accent(g_dark) : leoSide && cur ? D2D1::ColorF(1, 1, 1, 1) : pal.text);
-        dc->DrawTextW(s.label.c_str(), (UINT32)s.label.size(), g_tfSide, D2D1::RectF(40 + dx, y, Lay::SIDEBAR_W - 12, y + Lay::SIDE_ROW_H),
+        br->SetColor(g_tahoe && cur && !gold ? tahoe::Accent(g_dark) : leoSide && cur ? D2D1::ColorF(1, 1, 1, 1) : pal.text);
+        dc->DrawTextW(s.label.c_str(), (UINT32)s.label.size(), gold && cur ? g_tfSideBold : g_tfSide, D2D1::RectF(textL + dx, y, rowRight - 4, y + Lay::SIDE_ROW_H),
                       br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (finder_storage::Drive(s.path)) {
             const auto space = StorageText(s.path, true);
             br->SetColor(leoSide && cur ? D2D1::ColorF(1, 1, 1, 0.9f) : pal.text2);
             dc->DrawTextW(space.c_str(), (UINT32)space.size(), g_tfPath,
-                          D2D1::RectF(40 + dx, y + Lay::SIDE_ROW_H - 8, Lay::SIDEBAR_W - 9, y + rowHeight - 3), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                          D2D1::RectF(textL + dx, y + Lay::SIDE_ROW_H - 8, rowRight, y + rowHeight - 3), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
 
     }
@@ -2956,6 +3159,11 @@ static void DrawToolbar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
         }
         br->SetColor(enabled ? icon : dim);
         DrawToolIcon(dc, k, r, br);
+    }
+    if (Golden()) {
+        const float x = std::floor(ToolRect(TB_BACK).right) + 0.5f;
+        br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.10f) : D2D1::ColorF(0, 0, 0, 0.10f));
+        dc->DrawLine({ x, Lay::TOOL_CY - 8 }, { x, Lay::TOOL_CY + 8 }, br, 1);
     }
     if (WideToolbar() && (!g_tahoe || Golden()) && !leo) {  // divisória fina entre dois botões de visão quando nenhum dos dois é o atual
         int cur = g_view == View::Icons ? 0 : g_view == View::List ? 1 : g_view == View::Columns ? 2 : 3;
@@ -3219,6 +3427,11 @@ static int HitHeader(D2D1_POINT_2F p) {
     if (g_view != View::List || p.x < Lay::SIDEBAR_W || p.y < TopH() || p.y >= TopH() + ListLay::HEADER_H) return -1;
     auto k = Cols();
     if (k.created && p.x >= k.crL - 6) return SORT_CREATED;
+    if (Golden()) {
+        if (k.kind && p.x >= k.kindL - 6) return SORT_KIND;
+        if (k.size && p.x >= k.sizeL - 6) return SORT_SIZE;
+        return k.date && p.x >= k.dateL - 6 ? SORT_DATE : SORT_NAME;
+    }
     if (k.date && p.x >= k.dateL - 6) return SORT_DATE;
     if (k.kind && p.x >= k.kindL - 6) return SORT_KIND;
     if (k.size && p.x >= k.sizeL - 6) return SORT_SIZE;
@@ -3296,7 +3509,7 @@ static void DrawListHeader(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Soli
     struct Col { SortCol id; const wchar_t* title; float l, r; bool right; bool show; };
     const Col cols[] = {
         { SORT_NAME, Tr(L"Nome"), k.nameL + 20, k.nameR, false, true },  // no Finder o título começa sobre o ícone
-        { SORT_SIZE, Tr(L"Tamanho"), k.sizeL, k.sizeR, true, k.size },
+        { SORT_SIZE, Tr(L"Tamanho"), k.sizeL, k.sizeR, !Golden(), k.size },
         { SORT_KIND, Tr(L"Tipo"), k.kindL, k.kindR, false, k.kind },
         { SORT_DATE, Tr(L"Data de Modificação"), k.dateL, k.dateR, false, k.date },
         { SORT_CREATED, Tr(L"Data de Criação"), k.crL, k.crR, false, k.created },
@@ -3349,13 +3562,28 @@ static void DrawListRows(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
         }
         int i = row.item;
         const Entry& e = g_items[i];
-        D2D1_RECT_F rr{ c.left + 8, top, c.right - 8, bottom };
+        const bool gold = Golden();
+        D2D1_RECT_F rr{ c.left + (gold ? 10 : 8), top, c.right - (gold ? 10 : 8), bottom };
         bool selActive = e.sel && g_winActive;
         if (e.sel && leo) {  // Leopard: a faixa azul de ponta a ponta (cinza com a janela inativa)
             br->SetColor(g_winActive ? D2D1::ColorF(56 / 255.f, 117 / 255.f, 215 / 255.f) : D2D1::ColorF(212 / 255.f, 212 / 255.f, 212 / 255.f));
             dc->FillRectangle(D2D1::RectF(c.left, top, c.right, bottom), br);
+        } else if (e.sel && gold) {  // 相邻的选中行连成一块
+            auto picked = [](auto at) { return at->item >= 0 && g_items[at->item].sel; };
+            const bool above = it != g_rows.begin() && picked(std::prev(it)), below = std::next(it) != g_rows.end() && picked(std::next(it));
+            dc->PushAxisAlignedClip(rr, D2D1_ANTIALIAS_MODE_ALIASED);
+            br->SetColor(g_winActive ? pal.accent : pal.inactiveSel);
+            dc->FillRoundedRectangle(D2D1::RoundedRect({ rr.left, above ? top - 8 : top, rr.right, below ? bottom + 8 : bottom }, 5, 5), br);
+            if (below) {
+                br->SetColor(selActive ? D2D1::ColorF(1, 1, 1, 0.22f) : pal.line);
+                dc->DrawLine({ k.nameL, bottom - 0.5f }, { rr.right - 8, bottom - 0.5f }, br, 1);
+            }
+            dc->PopAxisAlignedClip();
         } else if (e.sel) {
             br->SetColor(g_winActive ? pal.accent : pal.inactiveSel);
+            dc->FillRoundedRectangle(D2D1::RoundedRect(rr, 5, 5), br);
+        } else if (n % 2 == 1 && gold) {
+            br->SetColor(stripe);
             dc->FillRoundedRectangle(D2D1::RoundedRect(rr, 5, 5), br);
         } else if (n % 2 == 1) {
             br->SetColor(stripe);
@@ -3368,6 +3596,12 @@ static void DrawListRows(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
         n++;
         DrawItemIcon(dc, i, ToView(IconDoc(i)), br);
         D2D1_COLOR_F main = selActive ? D2D1::ColorF(1, 1, 1, 1) : pal.text;
+        if (e.dir && ListTree()) {
+            const float x = IconDoc(i).left - 11, cy = (top + bottom) / 2;
+            br->SetColor(selActive ? D2D1::ColorF(1, 1, 1, 0.9f) : pal.text2);
+            if (Expanded(e)) { Line(dc, br, x - 3.5f, cy - 1.8f, x, cy + 1.8f, 1.5f); Line(dc, br, x, cy + 1.8f, x + 3.5f, cy - 1.8f, 1.5f); }
+            else { Line(dc, br, x - 1.8f, cy - 3.5f, x + 1.8f, cy, 1.5f); Line(dc, br, x + 1.8f, cy, x - 1.8f, cy + 3.5f, 1.5f); }
+        }
         // Leopard: todas as colunas em preto (captura do 10.5)
         D2D1_COLOR_F second = selActive ? D2D1::ColorF(1, 1, 1, 0.85f) : leo ? D2D1::ColorF(0, 0, 0, 0.85f) : pal.text2;
         if (i != g_renameIdx) {
@@ -3391,7 +3625,7 @@ static void DrawListRows(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
         }
         if (k.date) {
             std::wstring dt = DateText(e.mtime);
-            dc->DrawTextW(dt.c_str(), (UINT32)dt.size(), g_tfRow, D2D1::RectF(k.dateL, top, k.dateR, bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->DrawTextW(dt.c_str(), (UINT32)dt.size(), g_tfRow, D2D1::RectF(k.dateL, top, k.dateR - (Golden() ? 12 : 0), bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         if (k.created) {
             std::wstring dt = DateText(e.ctime);
@@ -3401,7 +3635,8 @@ static void DrawListRows(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
     for (float y = lastBottom + dy; y < c.bottom; y += ListRowH(), n++) {
         if (n % 2 == 1) {
             br->SetColor(stripe);
-            dc->FillRectangle(D2D1::RectF(c.left, y, c.right, y + ListRowH()), br);
+            if (Golden()) dc->FillRoundedRectangle(D2D1::RoundedRect({ c.left + 10, y, c.right - 10, y + ListRowH() }, 5, 5), br);
+            else dc->FillRectangle(D2D1::RectF(c.left, y, c.right, y + ListRowH()), br);
         }
     }
 }
@@ -3463,8 +3698,73 @@ static void DrawColumn(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
     dc->DrawLine({ x + ColLay::COL_W - 0.5f, c.top }, { x + ColLay::COL_W - 0.5f, c.bottom }, br, 1);
 }
 
+// macOS 27 的信息栏：名称、种类与大小、创建和修改时间、标签
+static D2D1_RECT_F g_infoTags;  // 点击后打开标签菜单
+static void DrawInfoRows(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br, const Entry& e, float nameLeft, float left, float right, float y, bool name) {
+    float x = nameLeft;
+    auto text = [&](const std::wstring& s, IDWriteTextFormat* tf, D2D1_COLOR_F color, float height) {
+        br->SetColor(color);
+        dc->DrawTextW(s.c_str(), (UINT32)s.size(), tf, D2D1::RectF(x, y, right, y + height), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+    if (name) text(e.label, g_tfInfoName, pal.text, 20);
+    y += 20;
+    text(KindName(e) + L" - " + SizeText(e), g_tfHeaderL, pal.text2, 18);
+    y += nameLeft > left ? 41.f : 28.f;
+    x = left;
+    text(L"信息", g_tfHeader, pal.text, 20);
+    y += 22;
+    const std::pair<const wchar_t*, ULONGLONG> rows[] = { { L"创建时间", e.ctime }, { L"修改时间", e.mtime } };
+    for (const auto& [label, time] : rows) {
+        text(label, g_tfHeaderL, pal.text2, 20);
+        text(DateText(time), g_tfInfoR, pal.text, 20);
+        br->SetColor(pal.line);
+        dc->DrawLine({ left, y + 21.5f }, { right, y + 21.5f }, br, 1);
+        y += 23;
+    }
+    y += 9;
+    text(L"标签", g_tfHeader, pal.text, 20);
+    y += 21;
+    g_infoTags = { left, y, right, y + 24 };
+    br->SetColor(pal.field);
+    dc->FillRoundedRectangle(D2D1::RoundedRect(g_infoTags, 4, 4), br);
+    if (e.tags) DrawTagDots(dc, br, left + 6, y + 12, e.tags, pal.content);
+    else { x = left + 6; text(L"添加标签…", g_tfHeaderL, pal.text2, 24); }
+}
+
+// 分栏预览与画廊信息栏底部的“更多…”按钮
+static D2D1_RECT_F MoreRect() {
+    auto c = ContentRect();
+    const bool gallery = g_view == View::Gallery && GalleryInfo() && !g_items.empty();
+    const bool columns = g_view == View::Columns && ColRightPane() == RP_PREVIEW;
+    if (!Golden() || (!gallery && !columns) || c.bottom - c.top < 340) return { 0, 0, 0, 0 };
+    const float cx = gallery ? c.right - GalLay::INFO_W / 2 : ActiveColX() + ColLay::COL_W + ColLay::PREVIEW_W / 2;
+    return { cx - 30, c.bottom - 60, cx + 30, c.bottom - 8 };
+}
+
+static void DrawMore(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br) {
+    const auto r = MoreRect();
+    if (r.right <= r.left) return;
+    const float cx = (r.left + r.right) / 2, cy = r.top + 14;
+    br->SetColor(pal.text2);
+    dc->DrawEllipse(D2D1::Ellipse({ cx, cy }, 7, 7), br, 1);
+    for (int i = -1; i <= 1; i++) dc->FillEllipse(D2D1::Ellipse({ cx + i * 3.f, cy }, 0.9f, 0.9f), br);
+    dc->DrawTextW(L"更多…", 3, g_tfStatus, D2D1::RectF(r.left, r.top + 28, r.right, r.top + 48), br);
+}
+
 // Prévia do arquivo selecionado: ícone grande, nome e informações.
 static void DrawPreview(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br, const Entry& e, D2D1_RECT_F area) {
+    if (Golden()) {
+        const auto more = MoreRect();
+        const bool button = more.right > more.left;
+        const float bottom = button ? area.bottom - 70 : area.bottom, side = area.right - area.left - 32;
+        const float size = std::clamp(bottom - area.top - 32 - 175, 48.f, side), mid = (area.left + area.right) / 2;
+        dc->PushAxisAlignedClip(D2D1::RectF(area.left, area.top, area.right, bottom), D2D1_ANTIALIAS_MODE_ALIASED);
+        DrawBigIcon(dc, e, D2D1::RectF(mid - size / 2, area.top + 16, mid + size / 2, area.top + 16 + size), br);
+        DrawInfoRows(dc, pal, br, e, area.left + 10, area.left + 10, area.right - 10, area.top + size + 28, true);
+        dc->PopAxisAlignedClip();
+        DrawMore(dc, pal, br);
+        return;
+    }
     float w = area.right - area.left, size = std::min(170.f, w - 70);
     float cx = (area.left + area.right) / 2, top = area.top + 30;
     DrawBigIcon(dc, e, D2D1::RectF(cx - size / 2, top, cx + size / 2, top + size), br);
@@ -3636,6 +3936,13 @@ static void DrawGalleryView(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Sol
         DrawBigIcon(dc, g_items[f], D2D1::RectF(cx - size / 2, cy - size / 2, cx + size / 2, cy + size / 2), br);
         auto lr = ToView(LabelDoc(f));
         const Entry& e = g_items[f];
+        if (GalleryInfo()) {
+            br->SetColor(pal.line);
+            dc->DrawLine({ GalleryRight() + 0.5f, c.top }, { GalleryRight() + 0.5f, c.bottom }, br, 1);
+            DrawEntryIcon(dc, e, D2D1::RectF(GalleryRight() + 10, c.top + 24, GalleryRight() + 56, c.top + 70), br);
+            DrawInfoRows(dc, pal, br, e, lr.left, GalleryRight() + 10, lr.right, lr.top, f != g_renameIdx);
+            DrawMore(dc, pal, br);
+        } else {
         if (f != g_renameIdx) {
             br->SetColor(pal.text);
             dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfPreviewName, lr, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -3648,18 +3955,24 @@ static void DrawGalleryView(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Sol
         br->SetColor(pal.text2);
         dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo,
                       D2D1::RectF(lr.left, lr.bottom + 2, lr.right, lr.bottom + 20), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
     }
     // faixa de miniaturas
+    dc->PushAxisAlignedClip(D2D1::RectF(c.left, c.top, GalleryRight(), c.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
     int first = std::max(0, (int)(g_galleryX / GalLay::STEP) - 1);
     int last = std::min((int)g_items.size() - 1, first + (int)((c.right - c.left) / GalLay::STEP) + 3);
     for (int i = first; i <= last; i++) {
         auto ir = ToView(IconDoc(i));
-        if (g_items[i].sel || i == g_dropHi) {
+        if (Golden() && (g_items[i].sel || i == g_dropHi)) {
+            br->SetColor(pal.inactiveSel);
+            dc->FillRoundedRectangle(D2D1::RoundedRect(Inflate(ir, 5), 5, 5), br);
+        } else if (g_items[i].sel || i == g_dropHi) {
             br->SetColor(g_items[i].sel && g_winActive ? pal.accent : pal.inactiveSel);
             dc->DrawRoundedRectangle(D2D1::RoundedRect(Inflate(ir, 4), 7, 7), br, 2.5f);
         }
         DrawItemIcon(dc, i, ir, br);
     }
+    dc->PopAxisAlignedClip();
 }
 
 static void DrawIconGrid(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br) {
@@ -3673,7 +3986,7 @@ static void DrawIconGrid(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
         auto ir = ToView(IconDoc(i));
         if (e.sel || i == g_dropHi) {
             br->SetColor(i == g_dropHi ? D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, 0.25f) : pal.selIcon);
-            dc->FillRoundedRectangle(D2D1::RoundedRect(Inflate(ir, 5), 7, 7), br);
+            dc->FillRoundedRectangle(D2D1::RoundedRect(Inflate(ir, Golden() ? 4.f : 5.f), Golden() ? 8.f : 7.f, Golden() ? 8.f : 7.f), br);
         }
         DrawItemIcon(dc, i, ir, br);
         if (i == g_renameIdx) continue;
@@ -3686,7 +3999,7 @@ static void DrawIconGrid(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
             float h = std::min(m.height, lr.bottom - lr.top);
             D2D1_RECT_F pill{ lr.left + m.left - 4, lr.top + m.top - 1, lr.left + m.left + m.width + 4, lr.top + m.top + h + 1 };
             br->SetColor(g_winActive ? pal.accent : pal.inactiveSel);
-            dc->FillRoundedRectangle(D2D1::RoundedRect(pill, 4, 4), br);
+            dc->FillRoundedRectangle(D2D1::RoundedRect(pill, Golden() ? 5.f : 4.f, Golden() ? 5.f : 4.f), br);
             br->SetColor(g_winActive ? D2D1::ColorF(1, 1, 1, 1) : pal.text);
         } else {
             br->SetColor(pal.text);
@@ -4856,6 +5169,12 @@ static void Render() {
         br->SetColor(g_dark ? D2D1::ColorF(0, 0, 0, 0.6f) : D2D1::ColorF(0.55f, 0.58f, 0.62f, 1));  // divisa da barra lateral
         dc->DrawLine({ Lay::SIDEBAR_W + 0.5f, Lay::TOOLBAR_H }, { Lay::SIDEBAR_W + 0.5f, s.height }, br, 1);
     } else if (Golden()) {
+        br->SetColor(g_dark ? D2D1::ColorF(0, 0, 0, 0.45f) : D2D1::ColorF(0, 0, 0, 0.12f));
+        dc->DrawLine({ Lay::SIDEBAR_W, 0 }, { Lay::SIDEBAR_W, s.height }, br, 0.5f);
+        if (g_scroll > 0.5f && (g_view == View::Icons || g_view == View::Columns)) {
+            br->SetColor(pal.line);
+            dc->DrawLine({ Lay::SIDEBAR_W, TopH() - 0.5f }, { s.width, TopH() - 0.5f }, br, 1);
+        }
     } else if (g_tahoe) {
         tahoe::Panel(dc, br, SidePanelRect(), SidePanelR(), g_dark);
     } else {
@@ -5077,6 +5396,8 @@ static void SetTag(const std::vector<std::wstring>& paths, int t, bool on) {
         if (!tags::Write(p, m)) { fails++; continue; }
         for (auto* list : { &g_items, &g_all })
             for (auto& e : *list) if (SamePath(e.path, p)) e.tags = m;
+        for (auto& [folder, list] : g_children)
+            for (auto& e : list) if (SamePath(e.path, p)) e.tags = m;
     }
     if (fails) Flash(Tr(L"Não foi possível marcar ") + std::to_wstring(fails) + Tr(L" item(ns): o disco precisa ser NTFS local"));
     if (g_tagView >= 0) RefreshTagView();
@@ -5230,7 +5551,7 @@ static void DuplicateItems(const std::vector<std::wstring>& paths) {
     }
     op->PerformOperations();
     op->Release();
-    if (paths.size() == 1) g_selectAfterReload = last;
+    if (paths.size() == 1) g_selectAfterReload = Join(Parent(paths[0]), last);
     Reload();
 }
 
@@ -5248,27 +5569,62 @@ static void MakeAlias(const std::vector<std::wstring>& paths) {
         if (SUCCEEDED(sl->QueryInterface(IID_PPV_ARGS(&pf)))) { pf->Save(Join(folder, last).c_str(), TRUE); pf->Release(); }
         sl->Release();
     }
-    if (paths.size() == 1) g_selectAfterReload = last;
+    if (paths.size() == 1) g_selectAfterReload = Join(Parent(paths[0]), last);
     Reload();
 }
 
 static void Resort();
 
+static void NewFolderWith(const search::Selection& selected) {
+    const auto folder = Parent(selected.paths.front());
+    const auto name = FreeName(folder, Tr(L"Nova pasta"), L"");
+    const auto target = Join(folder, name);
+    if (!CreateDirectoryW(target.c_str(), nullptr)) {
+        Flash(Tr(L"Não foi possível criar a pasta (erro ") + std::to_wstring(GetLastError()) + L")");
+        return;
+    }
+    const auto created = finder_trash::Target::Capture(target);
+    std::vector<finder_trash::RenamedItem> moved;
+    DWORD failed = 0;
+    for (const auto& path : selected.paths) {
+        const auto& identity = selected.TargetOf(path);
+        const auto destination = Join(target, path.substr(path.find_last_of(L'\\') + 1));
+        if (const auto error = identity.Rename(path, destination)) failed = error;
+        else moved.push_back({ destination, path, identity });
+    }
+    const bool any = !moved.empty();
+    RecordRename(std::move(moved), target, created);
+    if (failed) Flash(any ? L"部分项目无法移入新文件夹（错误 " + std::to_wstring(failed) + L"）"
+                          : L"所选项目无法移入新文件夹（错误 " + std::to_wstring(failed) + L"）");
+    if (!any) {
+        if (created.Matches(target)) RemoveDirectoryW(target.c_str());
+        Reload();
+        return;
+    }
+    g_selectAfterReload = target;
+    g_renameAfterReload = true;
+    Reload();
+}
+
 static void ShowMacMenu(POINT screen, const std::wstring& folder, const search::Selection& selected) {
     const auto& paths = selected.paths;
     using Item = ctxmenu::Item;
     // Como o menu de contexto do Tahoe: ícone em cada item e sem atalhos à direita
-    auto I = [](const std::wstring& l, int id, const std::wstring& = L"", wchar_t icon = 0) { Item i; i.label = l; i.id = id; i.icon = icon; return i; };
+    auto I = [](const std::wstring& l, int id, const std::wstring& = L"", wchar_t icon = 0) { Item i; i.label = l; i.id = id; i.icon = Golden() ? 0 : icon; return i; };
     Item sep; sep.separator = true;
     std::vector<Item> items;
     std::vector<IAssocHandler*> handlers;
     enum { M_OPEN = 1, M_OPENTAB, M_TRASH, M_INFO, M_RENAME, M_ZIP, M_DUP, M_ALIAS, M_QL, M_COPY, M_SHARE, M_MORE, M_NEWFOLDER, M_PASTE,
-           M_VIEWOPTS, M_TERMINAL, M_TAGNONE, M_RUNPS, M_RUNADMIN, M_BATCH_RENAME, M_TAG0 = 40, M_SORT0 = 60, M_OTHER = 99, M_WITH0 = 100,
+           M_VIEWOPTS, M_TERMINAL, M_TAGNONE, M_RUNPS, M_RUNADMIN, M_BATCH_RENAME, M_NEWWITH, M_GROUPS, M_TAG0 = 40, M_SORT0 = 60, M_OTHER = 99, M_WITH0 = 100,
            M_PCOLOR0 = 200, M_PEMOJI0 = 220, M_PRESET = 260 };
     if (!paths.empty()) {
         bool allDirs = true;
         for (auto& p : paths) if (!(GetFileAttributesW(p.c_str()) & FILE_ATTRIBUTE_DIRECTORY)) allDirs = false;
         std::wstring one = paths.size() == 1 ? paths[0].substr(paths[0].find_last_of(L'\\') + 1) : L"";
+        const bool together = g_tagView < 0 && !g_searching &&
+            std::all_of(paths.begin(), paths.end(), [&](const auto& p) { return SamePath(Parent(p), Parent(paths[0])); });
+        if (Golden() && together)
+            items.push_back(I(L"用所选项目新建文件夹（" + std::to_wstring(paths.size()) + L" 项）", M_NEWWITH));
         items.push_back(I(Tr(L"Abrir"), M_OPEN, L"", 0xE8E5));
         // scripts e programas: as opções do Windows que fazem falta (instaladores pedem administrador)
         auto extOf = [](const std::wstring& p) {
@@ -5344,8 +5700,9 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const search::
         items.push_back(I(Tr(L"Duplicar"), M_DUP, L"", 0xF413));
         items.push_back(I(Tr(L"Criar Atalho"), M_ALIAS, L"", 0xE71B));
         if (paths.size() == 1) items.push_back(I(Tr(L"Visualização Rápida de “") + one + L"”", M_QL, L"", 0xE890));
-        items.push_back(sep);
+        if (!Golden()) items.push_back(sep);
         items.push_back(I(Tr(L"Copiar"), M_COPY, L"", 0xE8C8));
+        if (Golden()) items.push_back(sep);
         items.push_back(I(Tr(L"Compartilhar…"), M_SHARE, L"", 0xE72D));
         items.push_back(sep);
         {   // fileira de bolinhas das etiquetas, como no Tahoe; ✓ nas que todos os selecionados já têm
@@ -5371,13 +5728,20 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const search::
         items.push_back(I(Tr(L"Ações Rápidas"), M_MORE, L"", 0xE945));
     } else {  // fundo da pasta
         items.push_back(I(Tr(L"Nova Pasta"), M_NEWFOLDER, L"", 0xE8F4));
+        Item paste = I(Tr(L"Colar Item"), M_PASTE, L"", 0xE77F);
+        paste.disabled = !IsClipboardFormatAvailable(CF_HDROP);
+        if (Golden()) items.push_back(paste);
         items.push_back(sep);
         items.push_back(I(Tr(L"Obter Informações"), M_INFO, L"", 0xE946));
         items.push_back(sep);
-        Item paste = I(Tr(L"Colar Item"), M_PASTE, L"", 0xE77F);
-        paste.disabled = !IsClipboardFormatAvailable(CF_HDROP);
-        items.push_back(paste);
-        items.push_back(sep);
+        if (Golden()) {
+            Item groups = I(Tr(L"Usar Grupos"), M_GROUPS);
+            groups.checked = g_groupBy != GROUP_NONE;
+            items.push_back(groups);
+        } else {
+            items.push_back(paste);
+            items.push_back(sep);
+        }
         Item sort = I(Tr(L"Ordenar Por"), 0, L"", 0xE8CB);
         const wchar_t* names[] = { Tr(L"Nome"), Tr(L"Tamanho"), Tr(L"Tipo"), Tr(L"Data de Modificação"), Tr(L"Data de Criação") };
         for (int k = 0; k <= (int)SORT_CREATED; k++) { Item it = I(names[k], M_SORT0 + k); it.checked = g_sortCol == k; sort.sub.push_back(it); }
@@ -5475,6 +5839,8 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const search::
     case M_SHARE: RunVerb("windows.modernshare", selected); break;
     case M_TAGNONE: SetTag(paths, -1, false); break;
     case M_NEWFOLDER: NewFolder(); break;
+    case M_NEWWITH: NewFolderWith(selected); break;
+    case M_GROUPS: g_groupBy = g_groupBy == GROUP_NONE ? GROUP_KIND : GROUP_NONE; Resort(); break;
     case M_PASTE: if (FAILED(PasteInto(g_hwnd, folder))) Flash(Tr(L"Nada para colar")); break;
     case M_VIEWOPTS: g_viewOpts = true; break;
     case M_TERMINAL: {  // o nosso Terminal (PowerShell) nesta pasta; sem ele, o PowerShell do Windows
@@ -5595,6 +5961,7 @@ static void SetView(View v) {
     else g_defaultView = v;  // a próxima janela abre nesta visão (antes voltava sempre para a padrão)
     SaveOptions();
     g_rowsDirty = true;
+    if (!g_expanded.empty() && !g_searching && g_tagView < 0 && !g_folder.empty()) { g_children.clear(); ApplyFilter(); WatchFolder(); }
     g_colTrail.clear();  // as colunas começam na pasta aberta
     g_childPath.clear();
     if (v == View::Gallery && g_focus < 0 && !g_items.empty()) SelectOnly(0);  // a galeria sempre mostra um item
@@ -5673,6 +6040,7 @@ static void ToggleHidden() {
 }
 
 static void TabSetCommand(bool save);
+static const wchar_t* SortName(SortCol c);
 static void ShowFinderActionMenu() {
     ctxmenu::Item sep; sep.separator = true;
     ctxmenu::Item newFolder; newFolder.label = Tr(L"Nova Pasta"); newFolder.id = 1;
@@ -5680,6 +6048,11 @@ static void ShowFinderActionMenu() {
     ctxmenu::Item info; info.label = Tr(L"Obter Informações"); info.id = 2;
     ctxmenu::Item groups; groups.label = Tr(L"Usar Grupos"); groups.id = 3; groups.checked = g_groupBy != GROUP_NONE;
     ctxmenu::Item groupBy; groupBy.label = Tr(L"Agrupar por"); groupBy.sub = GroupItems(100);
+    ctxmenu::Item sortBy; sortBy.label = Tr(L"Ordenar Por");
+    for (int k = 0; k <= (int)SORT_CREATED; k++) {
+        ctxmenu::Item it; it.label = SortName((SortCol)k); it.id = 60 + k; it.checked = g_sortCol == k;
+        sortBy.sub.push_back(it);
+    }
     ctxmenu::Item viewOpts; viewOpts.label = Tr(L"Mostrar Opções de Visualização"); viewOpts.id = 4;
     ctxmenu::Item hidden; hidden.label = L"显示隐藏文件"; hidden.id = 5; hidden.checked = g_showHidden;
     hidden.disabled = g_folder.empty() || g_searching;
@@ -5692,7 +6065,7 @@ static void ShowFinderActionMenu() {
     presets.sub = { storeTabs, openTabs };
     ctxmenu::Item details; details.label = L"显示文件详情"; details.id = 12; details.checked = g_detailsPane;
     int id = ctxmenu::ShowItems(g_hwnd, BelowTool(TB_ACTION),
-                                { newFolder, sep, info, sep, groups, groupBy, viewOpts, hidden, dual,
+                                { newFolder, sep, info, sep, groups, groupBy, sortBy, viewOpts, sep, hidden, dual,
                                   details, duplicates, presets, shelf::Menu({}, g_folder) });
     if (shelf::Handle(g_hwnd, id, {}, g_folder)) return;
     if (id == 1) NewFolder();
@@ -5704,6 +6077,12 @@ static void ShowFinderActionMenu() {
     else if (id == 8) AnalyzeFiles(g_hwnd, 1, g_folder, {});
     else if (id == 9 || id == 10) TabSetCommand(id == 9);
     else if (id == 12) ToggleFileDetails();
+    else if (id >= 60 && id <= 60 + (int)SORT_CREATED) {
+        const auto k = (SortCol)(id - 60);
+        if (k == g_sortCol) g_sortAsc = !g_sortAsc;
+        else { g_sortCol = k; g_sortAsc = k == SORT_NAME || k == SORT_KIND; }
+        Resort();
+    }
     else if (id >= 100) { g_groupBy = (GroupBy)(id - 100); Resort(); }
     Invalidate();
 }
@@ -5774,7 +6153,7 @@ static void SaveOptions() {
     FILE* f = nullptr;
     if (_wfopen_s(&f, OptionsFile().c_str(), L"w, ccs=UTF-8") || !f) return;
     fwprintf(f, L"visao=%d\nordem=%d\nascendente=%d\ngrupo=%d\nicone=%g\ntextoIcones=%g\ntextoLista=%g\nprevia=%d\n"
-                L"listaGrande=%d\ncolTamanho=%d\ncolTipo=%d\ncolData=%d\ncolCriacao=%d\n"
+                L"listaIconesGrandes=%d\ncolTamanho=%d\ncolTipo=%d\ncolData=%d\ncolCriacao=%d\n"
                 L"datasRelativas=%d\ncolunasIcones=%d\ncolunasPrevia=%d\nbarraCaminho=%d\n",
              (int)g_defaultView, (int)g_sortCol, g_sortAsc, (int)g_groupBy, g_icon, g_labelSize, g_rowTextSize, g_showThumbs,
              g_listLarge, g_colSize, g_colKind, g_colDate, g_colCreated, g_relDates, g_colIcons, g_colPreview, g_pick.on ? g_pathBarUser : g_pathBar);
@@ -5817,7 +6196,7 @@ static void LoadOptions() {
         else if (k == L"previa") g_showThumbs = v != 0;
         else if (k == L"barraCaminho") { g_pathBar = v != 0; Lay::FOOTER_H = Lay::STATUS_H + (g_pathBar ? Lay::PATH_H : 0); }
         else if (k == L"larguraLateral") { Lay::SIDEBAR_W = std::clamp((float)v, Lay::SIDEBAR_MIN, Lay::SIDEBAR_MAX); g_sideWidthSet = true; }
-        else if (k == L"listaGrande") g_listLarge = v != 0;
+        else if (k == L"listaIconesGrandes") g_listLarge = v != 0;
         else if (k == L"colTamanho") g_colSize = v != 0;
         else if (k == L"colTipo") g_colKind = v != 0;
         else if (k == L"colData") g_colDate = v != 0;
@@ -6138,12 +6517,16 @@ static void SwitchTab(int i) {
 // Geometria: abas de largura igual e o botão "+" na ponta direita.
 static D2D1_RECT_F TabRect(int i) {
     auto s = ClientDip();
+    if (Golden()) {  // macOS 27：高 28 的胶囊，左右各留 8，末尾是“+”圆钮
+        const float left = Lay::SIDEBAR_W + 8, w = (s.width - 8 - 28 - 8 - left) / g_tabs.size();
+        return { left + i * w, Lay::TOOLBAR_H, left + (i + 1) * w, Lay::TOOLBAR_H + 28 };
+    }
     float w = (s.width - Lay::SIDEBAR_W - 34) / g_tabs.size();
     float x = Lay::SIDEBAR_W + i * w;
     return { x, Lay::TOOLBAR_H, x + w, Lay::TOOLBAR_H + TAB_H };
 }
 static D2D1_RECT_F TabCloseRect(int i) { auto r = TabRect(i); return { r.left + 8, r.top + 7, r.left + 24, r.top + 23 }; }
-static D2D1_RECT_F TabPlusRect() { auto s = ClientDip(); return { s.width - 34, Lay::TOOLBAR_H, s.width, Lay::TOOLBAR_H + TAB_H }; }
+static D2D1_RECT_F TabPlusRect() { auto s = ClientDip(); if (Golden()) return { s.width - 36, Lay::TOOLBAR_H, s.width - 8, Lay::TOOLBAR_H + 28 }; return { s.width - 34, Lay::TOOLBAR_H, s.width, Lay::TOOLBAR_H + TAB_H }; }
 static int g_hoverTab = -1;
 
 static int HitTab(D2D1_POINT_2F p) {
@@ -6155,13 +6538,25 @@ static int HitTab(D2D1_POINT_2F p) {
 static void DrawTabBar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br) {
     if (TabBarH() == 0) return;
     auto s = ClientDip();
+    const bool gold = Golden();
     D2D1_RECT_F bar{ Lay::SIDEBAR_W, Lay::TOOLBAR_H, s.width, Lay::TOOLBAR_H + TAB_H };
-    br->SetColor(g_dark ? D2D1::ColorF(0.10f, 0.10f, 0.11f) : D2D1::ColorF(0.88f, 0.88f, 0.89f));  // abas de fundo mais escuras
-    dc->FillRectangle(bar, br);
+    if (gold) {
+        const D2D1_RECT_F strip{ TabRect(0).left, Lay::TOOLBAR_H, TabRect((int)g_tabs.size() - 1).right, Lay::TOOLBAR_H + 28 };
+        br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.08f) : D2D1::ColorF(0, 0, 0, 0.06f));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(strip, 14, 14), br);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(TabPlusRect(), 14, 14), br);
+    } else {
+        br->SetColor(g_dark ? D2D1::ColorF(0.10f, 0.10f, 0.11f) : D2D1::ColorF(0.88f, 0.88f, 0.89f));  // abas de fundo mais escuras
+        dc->FillRectangle(bar, br);
+    }
     for (int i = 0; i < (int)g_tabs.size(); i++) {
         auto r = TabRect(i);
         bool cur = i == g_curTab;
-        if (cur) { br->SetColor(pal.bar); dc->FillRectangle(r, br); }
+        if (gold && (cur || i == g_hoverTab)) {
+            br->SetColor(!cur ? pal.hover : g_dark ? D2D1::ColorF(1, 1, 1, 0.18f) : D2D1::ColorF(1, 1, 1, 1));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(Inflate(r, -1), 13, 13), br);
+        }
+        else if (cur) { br->SetColor(pal.bar); dc->FillRectangle(r, br); }
         else if (i == g_hoverTab) { br->SetColor(pal.hover); dc->FillRectangle(r, br); }
         if (i > 0 && !cur && i - 1 != g_curTab) {  // divisória entre abas de fundo
             br->SetColor(pal.line);
@@ -6184,6 +6579,7 @@ static void DrawTabBar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
     br->SetColor(pal.text2);
     Line(dc, br, cx - 5, cy, cx + 5, cy, 1.4f);
     Line(dc, br, cx, cy - 5, cx, cy + 5, 1.4f);
+    if (gold) return;
     br->SetColor(g_dark ? D2D1::ColorF(0, 0, 0, 0.6f) : D2D1::ColorF(0, 0, 0, 0.12f));
     dc->DrawLine({ Lay::SIDEBAR_W, bar.bottom - 0.5f }, { s.width, bar.bottom - 0.5f }, br, 1);
 }
@@ -6274,10 +6670,11 @@ static bool ScopeClick(D2D1_POINT_2F p) {
 
 static D2D1_RECT_F PickOkRect() {
     auto s = ClientDip(); float y = s.height - Lay::STATUS_H / 2;
+    if (Golden()) return { s.width - 88, y - 14, s.width - 16, y + 14 };
     if (tahoe::On()) return { s.width - 110, y - 15, s.width - 16, y + 15 };  // cápsula do Tahoe
     return { s.width - 104, y - 14, s.width - 16, y + 14 };
 }
-static D2D1_RECT_F PickCancelRect() { auto o = PickOkRect(); float w = tahoe::On() ? 104.0f : 98.0f; return { o.left - w, o.top, o.left - 10, o.bottom }; }
+static D2D1_RECT_F PickCancelRect() { auto o = PickOkRect(); float w = Golden() ? 80.0f : tahoe::On() ? 104.0f : 98.0f; return { o.left - w, o.top, o.left - (Golden() ? 8 : 10), o.bottom }; }
 static D2D1_RECT_F PickTypeRect() {
     auto s = ClientDip(); float y = s.height - Lay::STATUS_H / 2;
     float left = Lay::SIDEBAR_W + 16 + (g_pick.mode == 1 ? 330 : 0);
@@ -6292,7 +6689,10 @@ static D2D1_RECT_F PickNameRect() {
 // Tahoe: botão em cápsula. O principal é a cor de destaque com um brilho no alto; o outro é vidro (tahoe::Capsule)
 static void PickButtonTahoe(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Palette& pal, D2D1_RECT_F r, const std::wstring& label, bool primary) {
     float rad = (r.bottom - r.top) / 2;
-    if (primary) {
+    if (Golden()) {  // macOS 27：平整的纯色胶囊
+        br->SetColor(primary ? pal.accent : g_dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.07f));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br);
+    } else if (primary) {
         br->SetColor(D2D1::ColorF(0, 0, 0, g_dark ? 0.25f : 0.10f));  // sombra curta
         dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left, r.top + 1, r.right, r.bottom + 1.2f), rad, rad), br);
         br->SetColor(pal.accent);
@@ -6482,7 +6882,7 @@ static void PickerAccept(int clicked) {
         while (!name.empty() && name.back() == L' ') name.pop_back();
         if (name.empty() || g_folder.empty()) { MessageBeep(MB_ICONWARNING); return; }
         if (!g_pick.ext.empty() && PathFindExtensionW(name.c_str())[0] == 0) name += L"." + g_pick.ext;
-        std::wstring path = Join(g_folder, name);
+        std::wstring path = Join(g_pickParent.empty() ? g_folder : g_pickParent, name);
         if (g_pick.overwrite && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
             std::wstring q = L"“" + name + Tr(L"” já existe. Deseja substituí-lo?");
             if (MessageBoxW(g_hwnd, q.c_str(), Tr(L"Salvar"), MB_YESNO | MB_ICONWARNING) != IDYES) return;
@@ -6538,6 +6938,7 @@ static bool PickerClick(D2D1_POINT_2F p) {
 static void PickerSelectionChanged() {
     if (!g_pick.on || g_pick.mode != 1 || g_focus < 0 || g_focus >= (int)g_items.size() || g_items[g_focus].dir) return;
     g_pickName.SetText(g_items[g_focus].name, false);
+    g_pickParent = Parent(g_items[g_focus].path);
 }
 
 static LRESULT OnLaunchRequest(const COPYDATASTRUCT* cd);  // reserva recebendo um pedido (mais abaixo)
@@ -6608,6 +7009,19 @@ static bool HandleKey(UINT vk) {
     if (ctrl && vk == '2') { SetView(View::List); return true; }
     if (ctrl && vk == '3') { SetView(View::Columns); return true; }
     if (ctrl && vk == '4') { SetView(View::Gallery); return true; }
+    if (ListTree() && !ctrl && !alt && !shift && g_focus >= 0 && (vk == VK_LEFT || vk == VK_RIGHT)) {  // 展开、收起、进入子项、回到上级
+        const auto& e = g_items[g_focus];
+        const bool open = Expanded(e);
+        if (e.dir && open == (vk == VK_LEFT)) ToggleExpanded(g_focus);
+        else if (vk == VK_RIGHT && open && g_focus + 1 < (int)g_items.size() && g_items[g_focus + 1].depth > e.depth) SelectOnly(g_focus + 1);
+        else if (vk == VK_LEFT && e.depth > 0) {
+            int up = g_focus;
+            while (up > 0 && g_items[up].depth >= e.depth) up--;
+            SelectOnly(up);
+        }
+        Invalidate();
+        return true;
+    }
     if (g_view == View::Columns && !ctrl && !alt && (vk == VK_LEFT || vk == VK_RIGHT)) {  // ← volta uma coluna; → entra na pasta
         if (vk == VK_LEFT) ColumnLeft();
         else if (g_focus >= 0 && g_items[g_focus].dir) ColumnEnter(g_focus, true);
@@ -6761,8 +7175,19 @@ static void ApplyWindowTheme() {
     Lay::TOOLBAR_H = g_tahoe ? 52.f : leoLay ? 56.f : 53.f;
     Lay::TOOL_CY = leoLay ? 38.5f : 26.3f;
     ListLay::HEADER_H = leoLay ? 17.f : 28.f;
+    // macOS 27 访达实测尺寸
+    const bool gold = Golden();
+    ColLay::COL_W = gold ? 245.f : 230.f; ColLay::ROW_H = gold ? 22.f : 24.f; ColLay::PREVIEW_W = gold ? 248.f : 280.f;
+    GalLay::STRIP_H = gold ? 84.f : 108.f; GalLay::THUMB = gold ? 44.f : 64.f; GalLay::STEP = gold ? 59.f : 78.f;
+    ListLay::SIZE_W = gold ? 97.f : 114.f; ListLay::KIND_W = gold ? 115.f : 160.f; ListLay::DATE_W = gold ? 181.f : 190.f;
+    TAB_H = gold ? 36.f : 30.f;
+    Lay::GRID_PAD = gold ? 10.f : 20.f; Lay::GRID_PAD_X = gold ? 10.5f : 15.5f;
+    Lay::SLIDER_W = gold ? 80.f : 70.f;
+    Lay::PATH_H = gold ? 28.f : 26.f;
+    if (!g_pick.on) Lay::STATUS_H = gold ? 28.f : 26.f;
+    Lay::FOOTER_H = Lay::STATUS_H + (g_pathBar ? Lay::PATH_H : 0);
     g_rowsDirty = true;
-    Lay::SIDE_TOP = leoLay ? Lay::TOOLBAR_H + 8 : 47.f;
+    Lay::SIDE_TOP = leoLay ? Lay::TOOLBAR_H + 8 : gold ? 52.f : 47.f;
     g_sideClipTop = Lay::SIDE_TOP;
     BOOL dark = g_dark;
     tags::Tema(g_tahoe, g_dark);
@@ -6928,6 +7353,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         TrackMouseEvent(&tme);
         D2D1_POINT_2F p = ToDip(GET_X_LPARAM(l), GET_Y_LPARAM(l));
         if (g_scrollDrag) { ScrollToThumbY(p.y - g_scrollDragOff); return 0; }
+        if (g_sideScrollDrag) { SideScrollTo(ToDip(GET_X_LPARAM(l), GET_Y_LPARAM(l)).y - g_sideScrollOff); return 0; }
         if (g_sideResize) {  // largura da barra lateral (a área de conteúdo fica com pelo menos 320)
             RECT rc; GetClientRect(h, &rc);
             float maxW = std::min(Lay::SIDEBAR_MAX, rc.right / g_scale - 320);
@@ -7019,6 +7445,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (In(RenameRect(), p)) { g_rename.Click(g_tfRename, p, (w & MK_SHIFT) != 0); Invalidate(); return 0; }
             EndRename(true);
         }
+        if (D2D1_RECT_F thumb, track; !g_ql && SideThumb(thumb, track) && In(track, p)) {
+            if (!In({ track.left, thumb.top, track.right, thumb.bottom }, p)) SideScrollTo(p.y - (thumb.bottom - thumb.top) / 2), SideThumb(thumb, track);
+            g_sideScrollDrag = true;
+            g_sideScrollOff = p.y - thumb.top;
+            SetCapture(h);
+            Invalidate();
+            return 0;
+        }
         if (OverSideEdge(p) && !g_ql) { g_sideResize = true; SetCapture(h); return 0; }  // arrasta a borda da barra lateral
         int light = HitLight(p);
         if (light >= 0) { g_pressLight = light; SetCapture(h); return 0; }
@@ -7068,6 +7502,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (!In(ContentRect(), p)) return 0;
         FocusSearch(false);
+        if (int folder = HitDisclosure(p); folder >= 0) { ToggleExpanded(folder); return 0; }
+        if (Golden() && In(g_infoTags, p) && SingleSelected() >= 0 &&
+            ((g_view == View::Gallery && GalleryInfo()) || (g_view == View::Columns && ColRightPane() == RP_PREVIEW))) {
+            ToolClick(TB_TAG);
+            return 0;
+        }
+        if (In(MoreRect(), p)) {
+            POINT at{ GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+            ClientToScreen(h, &at);
+            ShowContextMenu(at, true, true);
+            return 0;
+        }
         if (g_view == View::Columns) {  // clique numa coluna que não é a ativa
             auto c = ContentRect();
             for (size_t k = 0; k < g_colTrail.size(); k++) {
@@ -7108,7 +7554,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (i >= 0) {
             g_pressWasSelected = g_items[i].sel;
             g_pressWasOnly = g_items[i].sel && SelCount() == 1;
-            if (w & MK_CONTROL) { g_items[i].sel = !g_items[i].sel; SelectionChanged(); g_focus = g_anchor = i; }
+            if (w & MK_CONTROL) {
+                g_items[i].sel = !g_items[i].sel;
+                SelectionChanged();
+                g_focus = g_anchor = i;
+                // 画廊的预览、信息和按钮都跟随焦点，取消选择后焦点回到仍选中的项目。
+                if (g_view == View::Gallery && !g_items[i].sel && SelCount() > 0) g_focus = g_anchor = g_firstSelected;
+            }
             else if ((w & MK_SHIFT) && g_anchor >= 0) { SelectRange(g_anchor, i); g_focus = i; }
             else if (!g_items[i].sel) SelectOnly(i);
             else g_focus = i;
@@ -7147,6 +7599,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (g_sliderDrag) { g_sliderDrag = false; ReleaseCapture(); SaveOptions(); return 0; }
+        if (g_sideScrollDrag) { g_sideScrollDrag = false; ReleaseCapture(); Invalidate(); return 0; }
         if (g_sideResize) { g_sideResize = false; ReleaseCapture(); g_sideWidthSet = true; SaveOptions(); return 0; }
         if (g_scrollDrag) {
             g_scrollDrag = false;
@@ -7204,6 +7657,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_CAPTURECHANGED:
+        g_sideScrollDrag = false;
         if (g_drag != Drag::None) {
             g_drag = Drag::None;
             g_bandBase.clear();
@@ -7397,7 +7851,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else Flash(Tr(L"Não foi possível comprimir"));
             return 0;
         }
-        if (SamePath(Parent(z), g_folder)) { g_selectAfterReload = z.substr(z.find_last_of(L'\\') + 1); Reload(); }
+        if (SamePath(Parent(z), g_folder)) { g_selectAfterReload = z; Reload(); }
         return 0;
     }
     case WM_APP_WARMUP: {
@@ -7445,7 +7899,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         RequestWorkerStop();
         CloseRightBrowser();
         shadow::Destroy();
-        if (g_notifyId) SHChangeNotifyDeregister(g_notifyId);
+        StopWatchingFolders();
         RevokeDragDrop(h);
         PostQuitMessage(0);
         return 0;
@@ -7627,11 +8081,11 @@ static void BuildSidebar() {
             IDWriteTextLayout* tl = nullptr;
             if (SUCCEEDED(gfx::dw->CreateTextLayout(e.label.c_str(), (UINT32)e.label.size(), g_tfSide, 1000, 40, &tl))) {
                 DWRITE_TEXT_METRICS m{}; tl->GetMetrics(&m); tl->Release();
-                need = std::max(need, std::ceil(40 + m.width + 16));  // texto começa em 40; 16 de folga à direita
+                need = std::max(need, std::ceil((Golden() ? 46 : 40) + m.width + 16));  // texto começa em 40; 16 de folga à direita
             }
         }
         // Tahoe: a barra lateral do Finder do macOS 26 tem 201 de largura (+ 8 de recuo + 1 de borda)
-        Lay::SIDEBAR_W = std::clamp(g_tahoe ? std::max(need, 210.f) : need, 142.f, 220.f);
+        Lay::SIDEBAR_W = std::clamp(Golden() ? std::max(need, 176.f) : g_tahoe ? std::max(need, 210.f) : need, 142.f, 220.f);
     }
     RefreshSpace();
 }
@@ -7727,6 +8181,9 @@ static void CreateFormats() {
     const auto N = DWRITE_PARAGRAPH_ALIGNMENT_NEAR, M = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
     g_bodyWeight = body;
     g_tfSide = Format(ui.c_str(), 13, body, L, M, false);
+    g_tfSideBold = Format(ui.c_str(), 13, DWRITE_FONT_WEIGHT_BOLD, L, M, false);
+    g_tfInfoName = Format(ui.c_str(), 13, DWRITE_FONT_WEIGHT_BOLD, L, M, false);
+    g_tfInfoR = Format(ui.c_str(), 11, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, M, false);
     g_tfSideHdr = Format(ui.c_str(), 11, DWRITE_FONT_WEIGHT_SEMI_BOLD, L, N, false);
     g_tfTitle = Format(ui.c_str(), 15, DWRITE_FONT_WEIGHT_SEMI_BOLD, L, M, false);
     g_tfStatus = Format(ui.c_str(), 11, DWRITE_FONT_WEIGHT_NORMAL, C, M, false);

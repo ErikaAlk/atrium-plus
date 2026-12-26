@@ -10,6 +10,7 @@
 namespace finder_material {
 namespace {
 // 为折射准备带边距的窗口底色。菜单已经能采集到下方的访达窗口。
+constexpr float kShadowDip = 8; // 工具栏按钮阴影的范围
 struct ToolbarBackdrop {
     winrt::com_ptr<ID2D1DeviceContext> dc;
     winrt::com_ptr<ID2D1Effect> blur, saturation, tone;
@@ -165,7 +166,7 @@ void Update(HWND window, std::unique_ptr<Surface>& slot, bool toolbar, int margi
         if (controls.empty()) return;
         float bottom = 0;
         for (const auto& r : controls) bottom = std::max(bottom,r.bottom);
-        rect.bottom = std::min(rect.bottom,LONG(std::ceil(bottom*scale))+2);
+        rect.bottom = std::min(rect.bottom,LONG(std::ceil((bottom+kShadowDip)*scale)));
     }
     const int width = rect.right, height = rect.bottom;
     if (!width || !height) return;
@@ -203,16 +204,17 @@ void Update(HWND window, std::unique_ptr<Surface>& slot, bool toolbar, int margi
     }
     if (auto readback = s.glass.Poll()) s.dirty |= readback->changed;
     if (!s.glass.HasBackdrop() || !s.dirty || !s.glass.Ready()) return;
-    auto params = atrium::ParamsFor(settings, scale, 0.f);
+    auto params = atrium::ParamsFor(settings, scale, 0.f, atrium::MaterialSurface::Global, atrium::GlassScene::Menu);
     std::vector<atrium::GlassParams> shapes;
     if (toolbar) {
-        // 底层已经带有窗口的饱和度与染色，按钮只需少量额外染色和窄边反光。
+        // 色调与菜单相同。按钮贴在窗口上，去掉深色轮廓，阴影收窄。
         params.flatFace = 1.f;
-        params.vibrancy = 1.f;
-        params.shade = 0.f;
-        params.tintMix *= 0.40f;
-        params.highlight *= 0.76f;
-        params.shadow *= 0.5f;
+        params.outlineSide = params.outlineEnds = 0.f;
+        params.rimSide = 0.6f;
+        params.inset = kShadowDip*scale;
+        params.shadow = 0.10f;
+        params.shadowSigma = 2.5f*scale;
+        params.shadowDy = 1.f*scale;
         for (const auto& r : controls) {
             params.shapeL=r.left*scale; params.shapeT=r.top*scale;
             params.shapeR=r.right*scale; params.shapeB=r.bottom*scale;
