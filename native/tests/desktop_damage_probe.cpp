@@ -69,9 +69,8 @@ ID3D11Texture2D* NextFrame(atrium::DuplicationCapture& capture)
         const auto now = GetTickCount64();
         if (now >= deadline)
             return nullptr;
-        if (auto* frame = capture.Acquire())
+        if (auto* frame = capture.AcquireFor(static_cast<UINT>(deadline - now)))
             return frame;
-        Sleep(1);
     }
     return nullptr;
 }
@@ -97,6 +96,14 @@ bool Run()
         if (i == kFrames / 2) {
             capture->SetPaused(true);
             capture->SetPaused(false);
+            // 暂停会释放桌面复制对象，恢复后与渲染主循环一样重新创建。
+            if (capture->Lost()) {
+                capture = atrium::DuplicationCapture::Create(gpu, monitor, hr, elsewhere);
+                if (!capture) {
+                    std::cerr << "恢复桌面复制失败，错误代码 " << std::hex << hr << '\n';
+                    return false;
+                }
+            }
         }
         auto* frame = NextFrame(*capture);
         if (!frame) {

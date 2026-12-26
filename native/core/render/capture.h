@@ -119,6 +119,7 @@ public:
     DuplicationCapture& operator=(const DuplicationCapture&) = delete;
 
     ID3D11Texture2D* Acquire() override;
+    ID3D11Texture2D* AcquireFor(UINT timeoutMs);
     bool Unchanged(const RECT& area) override;
     void Release() override;
     bool RequiresPolling() const override { return !paused_ && dup_ != nullptr; }

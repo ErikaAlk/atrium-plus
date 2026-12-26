@@ -436,7 +436,9 @@ void DuplicationCapture::SetPaused(bool paused)
         lost_ = true;
 }
 
-ID3D11Texture2D* DuplicationCapture::Acquire()
+ID3D11Texture2D* DuplicationCapture::Acquire() { return AcquireFor(0); }
+
+ID3D11Texture2D* DuplicationCapture::AcquireFor(UINT timeoutMs)
 {
     Release();
     if (paused_ || lost_ || !dup_)
@@ -445,7 +447,7 @@ ID3D11Texture2D* DuplicationCapture::Acquire()
     DXGI_OUTDUPL_FRAME_INFO info{};
     winrt::com_ptr<IDXGIResource> resource;
     // Keep acquisition and release on the thread that presents with this device.
-    HRESULT hr = dup_->AcquireNextFrame(0, &info, resource.put());
+    HRESULT hr = dup_->AcquireNextFrame(timeoutMs, &info, resource.put());
     if (hr == DXGI_ERROR_WAIT_TIMEOUT)
         return nullptr;
     if (FAILED(hr)) {

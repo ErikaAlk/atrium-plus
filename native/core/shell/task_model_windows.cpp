@@ -271,10 +271,7 @@ bool ReadTaskLink(const std::wstring& path, std::wstring& target, std::wstring& 
     return true;
 }
 
-std::wstring TaskFileDescription(const std::wstring& path)
-{
-    return atrium::TaskFileDescription(path);
-}
+std::wstring TaskFileDescription(const std::wstring& path) { return atrium::TaskFileDescription(path); }
 
 std::wstring TaskShellDisplayName(const std::wstring& parsingName)
 {

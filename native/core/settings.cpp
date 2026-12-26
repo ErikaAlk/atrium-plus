@@ -52,8 +52,7 @@ std::wstring TintText(uint32_t tint)
     return text;
 }
 
-template <typename T>
-void MigrateGlassPreset(T& m)
+template<typename T> void MigrateGlassPreset(T& m)
 {
     if (m.preset != L"liquid" && m.preset != L"frosted")
         return;

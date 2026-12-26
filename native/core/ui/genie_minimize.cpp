@@ -655,8 +655,8 @@ void GenieMinimize::TakeThumbnail(WindowSnapshots::Result& result)
     auto host = std::move(thumbnailHost_);
     const HWND window = host->source.window;
     WindowSnapshotKey key{};
-    if (!result.large.ok || !IsIconic(window) || !QueryWindowSnapshotKey(window, ++nextPictureGen_, key) ||
-        !SnapshotMatchesLiveIdentity(host->source, key) || pictureCache_.Find(window, key.pid) || (skip_ && skip_(window)) || !target_ || !target_(window))
+    if (!result.large.ok || !IsIconic(window) || !QueryWindowSnapshotKey(window, ++nextPictureGen_, key) || !SnapshotMatchesLiveIdentity(host->source, key) ||
+        pictureCache_.Find(window, key.pid) || (skip_ && skip_(window)) || !target_ || !target_(window))
         return;
     const RECT frame = RestoredFrame(window);
     if (IsRectEmpty(&frame))
@@ -673,14 +673,15 @@ void GenieMinimize::TakeThumbnail(WindowSnapshots::Result& result)
 
 void GenieMinimize::WarmBackground(HWND root, ULONGLONG now)
 {
-    if (thumbnailHost_ || backgroundWindows_.empty() || !flights_.empty() || !hwFlights_.empty() || primed_ || pictureCache_.TotalBytes() >= kPictureBudget * 3 / 4)
+    if (thumbnailHost_ || backgroundWindows_.empty() || !flights_.empty() || !hwFlights_.empty() || primed_ ||
+        pictureCache_.TotalBytes() >= kPictureBudget * 3 / 4)
         return;
     if (backgroundIndex_ >= backgroundWindows_.size())
         backgroundIndex_ = 0;
     const HWND window = backgroundWindows_[backgroundIndex_++];
     WindowSnapshotKey key{};
-    if (window == root || (skip_ && skip_(window)) || !target_ || !target_(window) ||
-        !QueryWindowSnapshotKey(window, 0, key) || key.pid == GetCurrentProcessId() || pictureCache_.Find(window, key.pid))
+    if (window == root || (skip_ && skip_(window)) || !target_ || !target_(window) || !QueryWindowSnapshotKey(window, 0, key) ||
+        key.pid == GetCurrentProcessId() || pictureCache_.Find(window, key.pid))
         return;
     if (IsIconic(window)) {
         WarmMinimized(key, now);

@@ -227,7 +227,8 @@ public sealed partial class MainWindow
         private Microsoft.UI.Dispatching.DispatcherQueueTimer? _replayTimer;
         private long _last;
         private int _posted, _applied;
-        private readonly record struct FrameKey(double W, double H, double Rs, bool Moving, int Generation, GlassSpec BarSpec, GlassSpec PopupSpec, GlassTile Bar);
+        private readonly record struct FrameKey(double W, double H, double Rs, bool Moving, int Generation,
+            GlassSpec BarSpec, GlassSpec PopupSpec, GlassTile Bar);
         private FrameKey? _postedKey;
         private GlassTile[] _postedTiles = [];
         private bool _postedLow;

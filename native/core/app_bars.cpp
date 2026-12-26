@@ -955,9 +955,7 @@ void SyncDisplayBars(const Settings& settings, bool refresh, bool workAreaOnly)
     const auto items = BarItems();
     if (g_app.genie)
         g_app.genie->UpdateTasks(items);
-    ForBars([&](Bar& bar) {
-        bar.Apply(settings, items, displays, refresh, workAreaOnly);
-    });
+    ForBars([&](Bar& bar) { bar.Apply(settings, items, displays, refresh, workAreaOnly); });
     if (!workAreaOnly)
         SyncMenuBars(settings, refresh);
     SyncDesktopBackdropPause();

@@ -823,7 +823,6 @@ void ShutdownApp(HANDLE mutex, std::thread& startupThread)
     ShutdownLog();
     ShutdownCrashHandlers();
     ReleaseMutex(mutex);
-    CloseHandle(mutex);
 }
 
 } // namespace atrium

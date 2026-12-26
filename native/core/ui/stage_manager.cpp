@@ -540,8 +540,8 @@ void StageManager::LoadState(const StageDisplaySavedState& state)
         Set set;
         for (const std::wstring& key : raw) {
             for (const auto& [h, p] : parked_) {
-                const bool matchesKey = p.key == key || (remapped.contains(key) && remapped.at(key) == p.key) ||
-                                        (key.find(L'|') == std::wstring::npos && AppKeyOf(p.key) == key);
+                const bool matchesKey =
+                    p.key == key || (remapped.contains(key) && remapped.at(key) == p.key) || (key.find(L'|') == std::wstring::npos && AppKeyOf(p.key) == key);
                 const bool seen = HasKey(set, p.key) || std::ranges::any_of(recent_, [&](const Set& prev) { return HasKey(prev, p.key); });
                 if (matchesKey && !seen)
                     set.push_back(p.key);

@@ -310,9 +310,10 @@ void CopyVisibleFinderColors(HWND window, const RECT& frame, CapturedWindowFrame
         SetStretchBltMode(copy, HALFTONE);
         SetBrushOrgEx(copy, 0, 0, nullptr);
         RECT current{};
-        if (StretchBlt(copy, 0, 0, captured.width, captured.height, screen, frame.left, frame.top, frame.right - frame.left, frame.bottom - frame.top, SRCCOPY) &&
-            GdiFlush() && SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &current, sizeof(current))) &&
-            EqualRect(&frame, &current) && FinderFullyVisible(window, frame))
+        if (StretchBlt(copy, 0, 0, captured.width, captured.height, screen, frame.left, frame.top, frame.right - frame.left, frame.bottom - frame.top,
+                       SRCCOPY) &&
+            GdiFlush() && SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &current, sizeof(current))) && EqualRect(&frame, &current) &&
+            FinderFullyVisible(window, frame))
             std::copy_n(static_cast<const uint8_t*>(bits), size_t(captured.width) * captured.height * 4, captured.bgra.begin());
         SelectObject(copy, original);
     }
@@ -637,7 +638,8 @@ void WindowSnapshots::Worker()
             }
         }
         if (isCapture) {
-            WindowPicture large, p = Capture(job.window, job.maxWidth, job.maxHeight, job.radius, job.largeMax, &large, loggedFailures, capturer, stopEvent_, source_);
+            WindowPicture large;
+            WindowPicture p = Capture(job.window, job.maxWidth, job.maxHeight, job.radius, job.largeMax, &large, loggedFailures, capturer, stopEvent_, source_);
             std::lock_guard g(lock_);
             inFlightWindow_ = nullptr;
             if (stop_ || !notify_)

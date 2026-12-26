@@ -49,8 +49,8 @@ namespace atrium {
 void SyncGlassAppearance()
 {
     DWORD light = 1, size = sizeof(light);
-    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme",
-                 RRF_RT_REG_DWORD, nullptr, &light, &size);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr,
+                 &light, &size);
     SetGlassDark(light == 0);
 }
 

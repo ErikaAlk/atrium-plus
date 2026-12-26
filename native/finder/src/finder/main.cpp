@@ -6,6 +6,7 @@
 
 #include "finder.h"
 #include "archive.h"
+#include "storage_queue.h"
 #include "search_results.h"
 #include "image_cache.h"
 #include "shelf.h"
@@ -17,6 +18,7 @@ void AnalyzeFiles(HWND owner, unsigned mode, const std::wstring& path, const std
 #include <d2d1effects.h>  // Leopard: a perspectiva 3D do Cover Flow
 #pragma comment(lib, "dxguid.lib")
 #include <windowsx.h>
+#include <dbt.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <map>
@@ -100,7 +102,7 @@ const float ICON_MIN = 32, ICON_MAX = 160, SLIDER_W = 70;  // só o trilho, como
 static float g_icon = 64;
 static float Icon() { return g_icon; }
 static float CellMinW() { return std::max(96.f, g_icon + 38); }
-static float CellH() { return g_icon + 56.5f; }
+static float CellH() { return g_icon + 69.f; }
 static float LabelW() { return std::max(98.f, g_icon + 34); }
 
 enum : UINT {
@@ -110,7 +112,8 @@ enum : UINT {
 };
 enum : UINT_PTR {
     T_SCROLL = 1, T_RELOAD = 2, T_CARET = 3, T_AUTOSCROLL = 4, T_SCROLLBAR = 5,
-    T_SEARCH = 7, T_MEDIA = 8, T_WARMUP = 9, T_SLOWRENAME = 10, T_TAHOE = 11, T_FRENTE = 12, T_TRASH = 13
+    T_SEARCH = 7, T_MEDIA = 8, T_WARMUP = 9, T_SLOWRENAME = 10, T_TAHOE = 11, T_FRENTE = 12, T_TRASH = 13,
+    T_USAGE = 14, T_DRIVES = 15
 };
 // Logo depois de abrir, quem pediu às vezes toma a frente de volta (o painel de downloads do Chrome se fecha e
 // reativa a janela dele): por 3 s, se o usuário não clicou nem apertou tecla, o Finder volta para a frente.
@@ -188,6 +191,61 @@ static UINT g_gen = 1;
 static std::vector<std::wstring> g_back, g_fwd;
 static std::vector<SideEntry> g_side;
 static ULONG g_notifyId;
+static finder_storage::Queue g_folderUsage(false), g_driveSpace(true);
+static bool g_usageTimer, g_sizeResort;
+static void BuildSidebar();
+
+static bool DisplayDrive(UINT type) {
+    return type == DRIVE_FIXED || type == DRIVE_REMOVABLE || type == DRIVE_REMOTE || type == DRIVE_RAMDISK || type == DRIVE_CDROM;
+}
+
+static void CollectSoon() {
+    if (!g_usageTimer) g_usageTimer = SetTimer(g_hwnd, T_USAGE, 120, nullptr) != 0;
+}
+
+static void RefreshSpace() {
+    if (!g_hwnd || g_reserva || g_pickDone) return;
+    std::unordered_set<std::wstring> paths;
+    for (const auto& item : g_side)
+        if (finder_storage::Drive(item.path)) paths.insert(item.path);
+    if (!g_folder.empty()) paths.insert(g_folder);
+    for (const auto& path : paths) g_driveSpace.Request(path, true);
+    if (g_driveSpace.Busy()) CollectSoon();
+}
+
+static void CancelUsage() {
+    KillTimer(g_hwnd, T_USAGE);
+    g_usageTimer = false;
+    g_folderUsage.Clear();
+    g_sizeResort = false;
+    g_driveSpace.Clear();
+}
+
+static void ResetUsage() {
+    CancelUsage();
+    RefreshSpace();
+}
+
+static const finder_storage::Usage* FolderUsage(const std::wstring& path) {
+    if (g_reserva || g_pickDone) return nullptr;
+    auto& queue = finder_storage::Drive(path) ? g_driveSpace : g_folderUsage;
+    if (const auto* result = queue.Find(path)) {
+        if (g_winActive && &queue == &g_folderUsage && queue.RefreshIfExpired(path)) CollectSoon();
+        return result;
+    }
+    queue.Request(path);
+    CollectSoon();
+    return nullptr;
+}
+
+static std::wstring StorageText(const std::wstring& path, bool drive) {
+    const auto* result = FolderUsage(path);
+    if (!result) return L"正在计算…";
+    if (!result->available) return L"无法读取";
+    wchar_t size[64]{};
+    StrFormatByteSizeW(static_cast<LONGLONG>(result->bytes), size, 64);
+    return (drive ? L"可用 " : result->partial ? L"≥ " : L"") + std::wstring(size);
+}
 
 static int g_focus = -1, g_anchor = -1;
 static float g_scroll = 0, g_scrollTarget = 0;
@@ -402,7 +460,7 @@ static float TopH() { return Lay::TOOLBAR_H + TabBarH() + ScopeBarH() + TrashBar
 
 namespace ListLay {
 inline float HEADER_H = 28;  // Leopard: 17 (o cabeçalho baixo do 10.5; ApplyWindowTheme)
-const float GROUP_H = 40, SIZE_W = 90, KIND_W = 160, DATE_W = 190;
+const float GROUP_H = 40, SIZE_W = 114, KIND_W = 160, DATE_W = 190;
 }
 
 // Opções de Visualização (Ctrl+J), guardadas em %APPDATA%\Arquivos\opcoes.txt
@@ -495,6 +553,13 @@ static void SortItems() {
     const GroupBy grouping = tahoe::Leopard() ? GROUP_NONE : g_sortedGrouping;
     const auto column = g_sortCol;
     const bool ascending = g_sortAsc;
+    if (column == SORT_SIZE) {
+        for (auto& item : g_items) {
+            if (!item.dir) continue;
+            const auto* usage = FolderUsage(item.path);
+            item.size = usage && usage->available ? usage->bytes : 0;
+        }
+    }
     ULONGLONG groupTime = 0;
     if (g_sortedGrouping == GROUP_DATE) {
         FILETIME now;
@@ -805,6 +870,7 @@ static float SideRowH(int k) {
     if (g_side[k].hidden) return 0;
     if (g_pick.on && (g_side[k].sectionKey == ShelfSectionKey || g_side[k].shelfBody)) return 0;
     if (g_side[k].shelfBody) return 98.f;
+    if (finder_storage::Drive(g_side[k].path)) return Lay::SIDE_ROW_H + 16;
     constexpr float headerBottomPadding = 4.f;
     return g_side[k].header ? Lay::SIDE_HDR_H + SideHeaderGap(k) + headerBottomPadding : Lay::SIDE_ROW_H;
 }
@@ -1159,7 +1225,10 @@ static std::vector<Entry> ReadEntries(const std::wstring& folder) {
     return out;
 }
 
-static void ReadFolder() { g_all = ReadEntries(g_folder); }
+static void ReadFolder() {
+    ResetUsage();
+    g_all = ReadEntries(g_folder);
+}
 
 static void WatchFolder() {
     if (g_notifyId) { SHChangeNotifyDeregister(g_notifyId); g_notifyId = 0; }
@@ -1364,6 +1433,7 @@ static void EmptyTrash() {
 }
 
 static void LoadTagItems() {
+    ResetUsage();
     g_all.clear();
     if (g_tagView == VIEW_TRASH) { LoadTrash(); return; }
     if (g_tagView >= VIEW_SMART && g_tagView < VIEW_SMART + 6) {  // Leopard, "Buscar por": a busca pronta no índice
@@ -1381,7 +1451,7 @@ static void LoadTagItems() {
             if (!(drives & (1u << d))) continue;
             std::wstring root = std::wstring(1, (wchar_t)(L'A' + d)) + L":\\";
             UINT type = GetDriveTypeW(root.c_str());
-            if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_REMOTE && type != DRIVE_CDROM) continue;
+            if (!DisplayDrive(type)) continue;
             Entry e;
             if (!EntryFromPath(root, e)) continue;
             e.name = e.label = DisplayName(root);
@@ -1516,6 +1586,7 @@ static std::wstring SearchFolder() {
 static void RunSearch(bool refresh, search::Paths retained, std::vector<std::wstring> restored) {
     KillTimer(g_hwnd, T_SEARCH);
     if (!g_searching || g_search.text.empty()) return;
+    ResetUsage();
     if (!refresh) StopWatchingTrash();
     int gen = ++g_searchGen;
     g_gen++;
@@ -2707,8 +2778,9 @@ static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
             }
             continue;
         }
-        D2D1_RECT_F row = g_tahoe ? D2D1_RECT_F{ 13.5f, y + 1.2f, Lay::SIDEBAR_W - 7.5f, y + Lay::SIDE_ROW_H - 1.2f }
-                                  : D2D1_RECT_F{ 9.5f, y + 1.2f, Lay::SIDEBAR_W - 11, y + Lay::SIDE_ROW_H - 1.2f };
+        const float rowHeight = SideRowH(k);
+        D2D1_RECT_F row = g_tahoe ? D2D1_RECT_F{ 13.5f, y + 1.2f, Lay::SIDEBAR_W - 7.5f, y + rowHeight - 1.2f }
+                                  : D2D1_RECT_F{ 9.5f, y + 1.2f, Lay::SIDEBAR_W - 11, y + rowHeight - 1.2f };
         const float rowR = g_tahoe ? 8.f : 6.f;
         bool cur = (!s.path.empty() && g_tagView < 0 && SamePath(s.path, g_folder)) || (s.tag >= 0 && s.tag == g_tagView);
         const bool leoSide = !g_tahoe && tahoe::Leopard();
@@ -2771,8 +2843,14 @@ static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
             }
         }
         br->SetColor(g_tahoe && cur ? tahoe::Accent(g_dark) : leoSide && cur ? D2D1::ColorF(1, 1, 1, 1) : pal.text);
-        dc->DrawTextW(s.label.c_str(), (UINT32)s.label.size(), g_tfSide, D2D1::RectF(40 + dx
-, y, Lay::SIDEBAR_W - 12, y + Lay::SIDE_ROW_H), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(s.label.c_str(), (UINT32)s.label.size(), g_tfSide, D2D1::RectF(40 + dx, y, Lay::SIDEBAR_W - 12, y + Lay::SIDE_ROW_H),
+                      br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (finder_storage::Drive(s.path)) {
+            const auto space = StorageText(s.path, true);
+            br->SetColor(leoSide && cur ? D2D1::ColorF(1, 1, 1, 0.9f) : pal.text2);
+            dc->DrawTextW(space.c_str(), (UINT32)space.size(), g_tfPath,
+                          D2D1::RectF(40 + dx, y + Lay::SIDE_ROW_H - 8, Lay::SIDEBAR_W - 9, y + rowHeight - 3), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
 
     }
 }
@@ -3109,7 +3187,7 @@ static float TextWidth(const std::wstring& s, IDWriteTextFormat* tf) {
 }
 
 static std::wstring SizeText(const Entry& e) {
-    if (e.dir) return L"--";
+    if (e.dir) return StorageText(e.path, finder_storage::Drive(e.path));
     wchar_t b[64];
     StrFormatByteSizeW((LONGLONG)e.size, b, 64);
     return b;
@@ -3361,9 +3439,18 @@ static void DrawColumn(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCol
         if (g_colIcons) DrawEntryIcon(dc, e, D2D1::RectF(x + 12, cy - ColLay::ICON / 2, x + 12 + ColLay::ICON, cy + ColLay::ICON / 2), br);
         float dots = TagDotsWidth(e.tags);
         if ((int)j != skipLabel) {
+            float right = x + ColLay::COL_W - 22 - (dots ? dots + 6 : 0);
+            if (active && e.dir) {
+                const auto size = SizeText(e);
+                const float width = TextWidth(size, g_tfPath) + 2;
+                br->SetColor(blue ? D2D1::ColorF(1, 1, 1, 0.9f) : pal.text2);
+                dc->DrawTextW(size.c_str(), (UINT32)size.size(), g_tfPath, D2D1::RectF(right - width, top, right, top + ColLay::ROW_H),
+                              br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                right -= width + 6;
+            }
             br->SetColor(blue ? D2D1::ColorF(1, 1, 1, 1) : pal.text);
             dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfRow,
-                          D2D1::RectF(x + (g_colIcons ? 35 : 14), top, x + ColLay::COL_W - 22 - (dots ? dots + 6 : 0), top + ColLay::ROW_H),
+                          D2D1::RectF(x + (g_colIcons ? 35 : 14), top, right, top + ColLay::ROW_H),
                           br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         if (dots) DrawTagDots(dc, br, x + ColLay::COL_W - 24 - dots, cy, e.tags, sel ? (blue ? pal.accent : pal.inactiveSel) : pal.content);
@@ -3385,7 +3472,7 @@ static void DrawPreview(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
     br->SetColor(pal.text);
     dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfPreviewName,
                   D2D1::RectF(area.left + 16, y, area.right - 16, y + 40), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    std::wstring info = e.dir ? KindName(e) : KindName(e) + L" · " + SizeText(e);  // pasta: sem o "--"
+    std::wstring info = KindName(e) + L" · " + SizeText(e);
     std::wstring date = Tr(L"Modificado: ") + DateText(e.mtime);
     br->SetColor(pal.text2);
     dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo,
@@ -3557,7 +3644,7 @@ static void DrawGalleryView(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Sol
                 DrawTagDots(dc, br, (lr.left + lr.right) / 2 - tw / 2 - dots - 6, lr.top + 10, e.tags, pal.content);
             }
         }
-        std::wstring info = (e.dir ? KindName(e) : KindName(e) + L" · " + SizeText(e)) + L" · " + DateText(e.mtime);
+        std::wstring info = KindName(e) + L" · " + SizeText(e) + L" · " + DateText(e.mtime);
         br->SetColor(pal.text2);
         dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo,
                       D2D1::RectF(lr.left, lr.bottom + 2, lr.right, lr.bottom + 20), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -3605,6 +3692,14 @@ static void DrawIconGrid(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidC
             br->SetColor(pal.text);
         }
         dc->DrawTextLayout({ lr.left, lr.top }, tl, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (e.dir) {
+            DWRITE_TEXT_METRICS metrics{};
+            tl->GetMetrics(&metrics);
+            const float top = lr.top + std::min(metrics.height, lr.bottom - lr.top) + 2;
+            const auto size = SizeText(e);
+            br->SetColor(pal.text2);
+            dc->DrawTextW(size.c_str(), (UINT32)size.size(), g_tfStatus, D2D1::RectF(lr.left, top, lr.right, top + 16), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
         if (float dots = TagDotsWidth(e.tags)) {  // etiquetas antes da primeira linha do nome
             float x0, y0; DWRITE_HIT_TEST_METRICS hm;
             tl->HitTestTextPosition(0, FALSE, &x0, &y0, &hm);
@@ -3750,18 +3845,9 @@ static std::wstring StatusText() {
         else if (n >= SEARCH_MAX) t += Tr(L" (limite)");
         return t;
     }
-    static std::wstring lastFolder;
-    static ULONGLONG nextCheck;
-    static wchar_t freeStr[64] = L"?";
-    const auto now = GetTickCount64();
-    if (now >= nextCheck || g_folder != lastFolder) {
-        lastFolder = g_folder;
-        ULARGE_INTEGER freeBytes{};
-        wcscpy_s(freeStr, L"?");
-        if (!g_folder.empty() && GetDiskFreeSpaceExW(g_folder.c_str(), &freeBytes, nullptr, nullptr))
-            StrFormatByteSizeW((LONGLONG)freeBytes.QuadPart, freeStr, 64);
-        nextCheck = GetTickCount64() + 2000;
-    }
+    wchar_t freeStr[64] = L"…";
+    if (const auto* space = g_driveSpace.Find(g_folder); space && space->available)
+        StrFormatByteSizeW(static_cast<LONGLONG>(space->bytes), freeStr, 64);
     int n = (int)g_items.size(), s = SelCount();
     wchar_t buf[200];
     if (s > 0) swprintf_s(buf, Tr(L"%d de %d selecionado%ls, %ls disponíveis"), s, n, s > 1 ? L"s" : L"", freeStr);
@@ -4187,7 +4273,7 @@ static void DrawQuickLookLeopard(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* b
         std::wstring info = audio ? g_qlMediaArtist : KindName(e);
         if (!audio) {
             if (e.dir) { size_t n = ChildItems(e.path).size(); info += L" · " + std::to_wstring(n) + (n == 1 ? Tr(L" item") : Tr(L" itens")); }
-            else info += L" · " + SizeText(e);
+            info += L" · " + SizeText(e);
         }
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.6f));
         dc->DrawTextW(info.c_str(), (UINT32)info.size(), tfI, D2D1::RectF(body.left, y + 22, body.right, y + 38), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -4393,7 +4479,7 @@ static void DrawQuickLook(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
                       D2D1::RectF(body.left + 20, y, body.right - 20, y + 40), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         std::wstring info = KindName(e);
         if (e.dir) { size_t n = ChildItems(e.path).size(); info += L" · " + std::to_wstring(n) + (n == 1 ? Tr(L" item") : Tr(L" itens")); }
-        else info += L" · " + SizeText(e);
+        info += L" · " + SizeText(e);
         std::wstring date = Tr(L"Modificado: ") + DateText(e.mtime);
         br->SetColor(pal.text2);
         dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo, D2D1::RectF(body.left, y + 42, body.right, y + 60), br);
@@ -5105,6 +5191,8 @@ static void RequestWorkerStop() {
 
 static void FinishWorkers() {
     RequestWorkerStop();
+    g_folderUsage.Stop();
+    g_driveSpace.Stop();
     if (g_searchWorker.joinable()) g_searchWorker.join();
     for (auto& [task, job] : g_archiveTasks) job.worker.join();
     for (auto& [task, job] : g_archiveTasks) ReportCleanup(nullptr, job.cleanup);
@@ -6364,7 +6452,7 @@ static void PickerHandBack() {
 }
 
 static void PickerClose() {
-    if (g_finderEmbutido) { ShowWindow(g_hwnd, SW_HIDE); g_pickDone = true; return; }
+    if (g_finderEmbutido) { ShowWindow(g_hwnd, SW_HIDE); g_pickDone = true; CancelUsage(); return; }
     DestroyWindow(g_hwnd);
 }
 
@@ -6788,7 +6876,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             const auto& path = entry ? entry->path : g_folder;
             if (g_detailsPath != path) {
                 g_detailsPath = path;
-                g_detailsRows = file_details::Read(path);
+                g_detailsRows = file_details::Read(path, entry && entry->dir ? SizeText(*entry) : L"");
+            }
+            if (entry && entry->dir) {
+                for (auto& [name, value] : g_detailsRows) {
+                    if (name != L"大小" && name != L"占用空间" && name != L"剩余空间") continue;
+                    name = finder_storage::Drive(path) ? L"剩余空间" : L"占用空间";
+                    value = SizeText(*entry);
+                    if (value.starts_with(L"≥ ")) value = L"至少 " + value.substr(2) + L"（部分内容无法统计）";
+                    break;
+                }
             }
         }
         bool more = StepScroll();
@@ -6802,6 +6899,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ERASEBKGND: return 1;
     case WM_ACTIVATE:
         g_winActive = LOWORD(w) != WA_INACTIVE;
+        if (g_winActive) RefreshSpace();
         shadow::SetActive(g_winActive);
         shadow::Update();
         Invalidate();
@@ -7172,9 +7270,37 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (g_searchFocus) { g_search.OnChar((wchar_t)w); OnSearchChanged(); Invalidate(); }
         else if (GetKeyState(VK_CONTROL) >= 0 && w != L' ') TypeAhead((wchar_t)w);  // espaço é o Quick Look
         return 0;
+    case WM_DEVICECHANGE:
+        if (w == DBT_DEVICEARRIVAL || w == DBT_DEVICEREMOVECOMPLETE) {
+            BuildSidebar();
+            if (g_tagView == VIEW_COMPUTER) RefreshTagView();
+        }
+        return TRUE;
     case WM_TIMER:
         if (w == 0xAF31) { finder_material::Draw(h); return 0; }
         switch (w) {
+        case T_DRIVES:
+            if (!g_reserva && !IsIconic(h)) RefreshSpace();
+            return 0;
+        case T_USAGE: {
+            const bool folders = g_folderUsage.Collect();
+            const bool drives = g_driveSpace.Collect();
+            if (folders || drives) {
+                if (g_sortCol == SORT_SIZE && (folders || g_tagView == VIEW_COMPUTER)) g_sizeResort = true;
+                Invalidate();
+            }
+            if (g_sizeResort && g_sortCol == SORT_SIZE && !g_folderUsage.Busy()) {
+                if (g_drag != Drag::None || g_renameIdx >= 0 || GetCapture() || g_searchBusy) return 0;
+                g_sizeResort = false;
+                ApplyFilter();
+                Invalidate();
+            }
+            if (g_folderUsage.Busy() || g_driveSpace.Busy()) return 0;
+            g_sizeResort = false;
+            g_usageTimer = false;
+            KillTimer(h, T_USAGE);
+            return 0;
+        }
         case T_TAHOE:  // Tema mudou nos Ajustes do Sistema: troca Sequoia/Tahoe sem reabrir
             if (tahoe::Reload()) { g_tahoe = tahoe::On(); g_dark = IsDarkMode(); ApplyWindowTheme(); shadow::Update(); Invalidate(); }
             return 0;
@@ -7306,6 +7432,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             while (g_tabs.size() > 1) { g_tabs.pop_back(); }
             g_curTab = 0;
             g_reserva = true;
+            CancelUsage();
             SetWindowTextW(h, L"\u200BArquivosReserva");
             Log(L"nativo: janela fechada, de volta à reserva");
             return 0;
@@ -7313,6 +7440,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:
+        CancelUsage();
         StopWatchingTrash();
         RequestWorkerStop();
         CloseRightBrowser();
@@ -7389,6 +7517,7 @@ static void LoadFavorites() {
 }
 
 static void BuildSidebar() {
+    SetTimer(g_hwnd, T_DRIVES, 15000, nullptr);
     LoadFavorites();
     g_side.clear();
     g_emblems.clear();
@@ -7423,7 +7552,7 @@ static void BuildSidebar() {
             if (!(drives & (1u << d))) continue;
             std::wstring root = std::wstring(1, (wchar_t)(L'A' + d)) + L":\\";
             UINT type = GetDriveTypeW(root.c_str());
-            if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_REMOTE) continue;
+            if (!DisplayDrive(type)) continue;
             SHFILEINFOW sfi{};
             std::wstring label = SHGetFileInfoW(root.c_str(), 0, &sfi, sizeof(sfi), SHGFI_DISPLAYNAME) ? sfi.szDisplayName : root;
             g_side.push_back({ label, root, (wchar_t)(type == DRIVE_REMOVABLE ? 0xE88E : 0xEDA2), false });
@@ -7469,7 +7598,7 @@ static void BuildSidebar() {
         if (!(drives & (1u << d))) continue;
         std::wstring root = std::wstring(1, (wchar_t)(L'A' + d)) + L":\\";
         UINT type = GetDriveTypeW(root.c_str());
-        if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_REMOTE) continue;
+        if (!DisplayDrive(type)) continue;
         SHFILEINFOW sfi{};
         std::wstring label = SHGetFileInfoW(root.c_str(), 0, &sfi, sizeof(sfi), SHGFI_DISPLAYNAME) ? sfi.szDisplayName : root;
         g_side.push_back({ label, root, (wchar_t)(type == DRIVE_REMOVABLE ? 0xE88E : 0xEDA2), false });
@@ -7504,6 +7633,7 @@ static void BuildSidebar() {
         // Tahoe: a barra lateral do Finder do macOS 26 tem 201 de largura (+ 8 de recuo + 1 de borda)
         Lay::SIDEBAR_W = std::clamp(g_tahoe ? std::max(need, 210.f) : need, 142.f, 220.f);
     }
+    RefreshSpace();
 }
 
 static void AddFavorite(const std::wstring& path, int at) {
