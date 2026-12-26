@@ -803,6 +803,26 @@ TEST(QueryEngineTest, TypoFallbackHandlesSingleEditAndTranspositionWhenExactHits
     EXPECT_EQ(scarce.items[1].path, L"C:\\Projects\\quarz.txt");
 }
 
+TEST(QueryEngineTest, ResultLimitPreservesDistinctMatches)
+{
+    VolumeStore store(L"C:", kRootFrn, 1);
+    QueryContext ctx;
+    ctx.enforcePrivacy = false;
+    ctx.maxResults = 1;
+    for (uint64_t i = 0; i < 4; ++i)
+        store.Upsert(100 + i, kRootFrn, L"quartz_report_" + std::to_wstring(i) + L".txt", 0);
+    const auto small = ExecuteQuery(store, L"quartz report", ctx);
+    EXPECT_EQ(small.items.size(), 1u);
+    EXPECT_EQ(small.totalMatches, 4u);
+
+    ctx.maxResults = 600;
+    for (uint64_t i = 4; i < 610; ++i)
+        store.Upsert(100 + i, kRootFrn, L"quartz_report_" + std::to_wstring(i) + L".txt", 0);
+    const auto large = ExecuteQuery(store, L"quartz report", ctx);
+    EXPECT_EQ(large.items.size(), 600u);
+    EXPECT_EQ(large.totalMatches, 610u);
+}
+
 TEST(QueryEngineTest, PersistentWorkerPoolReusesThreadsAcrossParallelQueries)
 {
     VolumeStore store(L"C:", kRootFrn, 1);

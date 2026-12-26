@@ -104,10 +104,7 @@ void StageManager::SetTransitions(HWND h, bool on)
 
 // Each window waits on a card of its own: keyed by its app's key and itself ('|' is in neither an
 // app's path nor its AUMID).
-std::wstring StageManager::WindowKey(const std::wstring& app, HWND h)
-{
-    return StageWindowKey(app, h);
-}
+std::wstring StageManager::WindowKey(const std::wstring& app, HWND h) { return StageWindowKey(app, h); }
 
 std::wstring StageManager::AppKeyOf(const std::wstring& key)
 {
@@ -935,7 +932,8 @@ void StageManager::PictureTaken()
             ApplyShrinkResult(r);
             continue;
         }
-        if (!Active() || !IsWindow(r.window))
+        WindowSnapshotKey live{};
+        if (!Active() || !QueryWindowSnapshotKey(r.window, 0, live) || !SnapshotMatchesLiveIdentity(r.key, live))
             continue;
         if (parked_.contains(r.window))
             Log(L"stage: picture of %p %s", r.window,

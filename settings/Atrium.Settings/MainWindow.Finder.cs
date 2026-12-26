@@ -20,8 +20,19 @@ public sealed partial class MainWindow
     private FinderFrameRequest? _finderRequest;
     private bool _finderRendering;
     private WriteableBitmap? _finderBitmap;
-    private Photo? _finderPhoto;
-    private byte[]? _finderPhotoPixels;
+    private const int FinderButtonTop = 57, FinderButtonHeight = 54;
+    private const int FinderButtonOffset = FinderButtonTop * FinderWidth * 4;
+    private readonly record struct FinderBackgroundKey(Photo Photo, double Blur, GlassTone Tone, double CornerRadius);
+    private sealed record FinderBackground(FinderBackgroundKey Key, byte[] Pixels, Backdrop Toolbar);
+    private sealed class FinderPreviewCache
+    {
+        public static readonly (int Left, int Width)[] ToolbarButtons = [(372, 110), (816, 240), (1068, 71), (1151, 166), (1329, 54)];
+        public Photo? Source;
+        public byte[]? SourcePixels;
+        public FinderBackground? Background;
+        public readonly byte[] ButtonRows = new byte[FinderButtonHeight * FinderWidth * 4];
+    }
+    private FinderPreviewCache? _finderCache;
 
     private const int FinderPage = 20;
     private readonly List<(SliderDef Def, SliderTile Tile)> _finderRows = [];
@@ -64,8 +75,15 @@ public sealed partial class MainWindow
         do
         {
             rendered = _finderRequest;
-            byte[] pixels = await Task.Run(() => RenderFinderMaterial(rendered.Photo.Value, rendered.Settings));
-            if (!_session.Closed && rendered.Generation == Photo.Generation)
+            var cache = _finderCache ??= new FinderPreviewCache();
+            byte[] pixels = await Task.Run(() => RenderFinderMaterial(cache, rendered.Photo.Value, rendered.Settings));
+            if (_session.Closed || _page != FinderPage)
+            {
+                _finderCache = null;
+                _finderRequest = null;
+                break;
+            }
+            if (rendered.Generation == Photo.Generation)
             {
                 _finderBitmap ??= new WriteableBitmap(FinderWidth, FinderHeight);
                 using (var target = _finderBitmap.PixelBuffer.AsStream()) target.Write(pixels);
@@ -73,24 +91,65 @@ public sealed partial class MainWindow
                 FinderPreview.Source = _finderBitmap;
                 Ready("finder", rendered.Generation);
             }
-        } while (!_session.Closed && rendered != _finderRequest);
+        } while (rendered != _finderRequest);
         _finderRendering = false;
     }
 
-    private byte[] RenderFinderMaterial(Photo photo, BarSettings settings)
+    private static byte[] RenderFinderMaterial(FinderPreviewCache cache, Photo photo, BarSettings settings)
     {
-        if (_finderPhoto != photo)
+        var tone = GlassTone.For(settings, true);
+        var key = new FinderBackgroundKey(photo, settings.Blur, tone, settings.CornerRadius);
+        // ShowFinderPreview 写完上一帧才开始下一帧。按钮只改动这些行，重画前恢复底图即可。
+        byte[] rows = cache.ButtonRows;
+        var background = cache.Background;
+        if (background == null || background.Key != key)
         {
-            _finderPhotoPixels ??= new byte[FinderWidth * FinderHeight * 4];
-            photo.Paint(_finderPhotoPixels, FinderWidth, FinderHeight, FinderWidth, FinderHeight, 0, 0, 1);
-            _finderPhoto = photo;
+            background = cache.Background = RenderFinderBackground(cache, key);
+            Buffer.BlockCopy(background.Pixels, FinderButtonOffset, rows, 0, rows.Length);
+        }
+        else
+        {
+            Buffer.BlockCopy(rows, 0, background.Pixels, FinderButtonOffset, rows.Length);
+        }
+        var spec = GlassSpec.For(settings, FinderScale);
+        var button = spec with
+        {
+            Radius = 27,
+            Inset = 0,
+            FlatFace = true,
+            Vibrancy = 1,
+            Shade = 0,
+            RimScreen = tone.RimScreen,
+            Tint = tone.Tint,
+            TintMix = tone.Mix * 0.4f,
+            Highlight = spec.Highlight * 0.76f,
+            Shadow = spec.Shadow * 0.5f
+        };
+        // 坐标来自 900 DIP 原生窗口的 ToolRect，包含相邻控件之间的间距。
+        foreach (var (left, width) in FinderPreviewCache.ToolbarButtons)
+            GlassRenderer.Draw(background.Toolbar, background.Pixels, left, FinderButtonTop, width, FinderButtonHeight, button);
+        return background.Pixels;
+    }
+
+    private static FinderBackground RenderFinderBackground(FinderPreviewCache cache, FinderBackgroundKey key)
+    {
+        var (photo, blur, tone, cornerRadius) = key;
+        if (cache.Source != photo)
+        {
+            cache.SourcePixels ??= new byte[FinderWidth * FinderHeight * 4];
+            photo.Paint(cache.SourcePixels, FinderWidth, FinderHeight, FinderWidth, FinderHeight, 0, 0, 1);
+            cache.Source = photo;
         }
         var device = CanvasDevice.GetSharedDevice();
-        using var source = CanvasBitmap.CreateFromBytes(device, _finderPhotoPixels!, FinderWidth, FinderHeight, DirectXPixelFormat.B8G8R8A8UIntNormalized);
+        using var source = CanvasBitmap.CreateFromBytes(device, cache.SourcePixels!, FinderWidth, FinderHeight, DirectXPixelFormat.B8G8R8A8UIntNormalized);
         using var output = new CanvasRenderTarget(device, FinderWidth, FinderHeight, 96);
-        using var frost = new GaussianBlurEffect { Source = source, BlurAmount = (float)BarSettings.BlurSigmaDip(settings.Blur) * FinderScale, BorderMode = EffectBorderMode.Hard };
+        using var frost = new GaussianBlurEffect
+        {
+            Source = source,
+            BlurAmount = (float)BarSettings.BlurSigmaDip(blur) * FinderScale,
+            BorderMode = EffectBorderMode.Hard
+        };
         // 与原生访达相同，饱和度之后按通道做伽马变换完成染色。预览画的是深色访达。
-        var tone = GlassTone.For(settings, true);
         using var vivid = new SaturationEffect { Source = frost, Saturation = tone.Vibrancy };
         var (ra, re, ro) = tone.GammaTransfer(0);
         var (ga, ge, go) = tone.GammaTransfer(1);
@@ -110,8 +169,9 @@ public sealed partial class MainWindow
             AlphaDisable = true,
             ClampOutput = true,
         };
-        float radius = (float)settings.CornerRadius * FinderScale;
-        using var window = CanvasGeometry.CreateRoundedRectangle(device, FinderMargin, FinderMargin, FinderWidth - 2 * FinderMargin, FinderHeight - 2 * FinderMargin, radius, radius);
+        float radius = (float)cornerRadius * FinderScale;
+        using var window = CanvasGeometry.CreateRoundedRectangle(device, FinderMargin, FinderMargin,
+            FinderWidth - 2 * FinderMargin, FinderHeight - 2 * FinderMargin, radius, radius);
         // Golden Gate 的深色文件区覆盖 80% 底色，侧栏底色随原生前景一起绘制。
         var content = Windows.UI.Color.FromArgb(204, 30, 30, 30);
         using (var draw = output.CreateDrawingSession())
@@ -131,27 +191,9 @@ public sealed partial class MainWindow
         // 按钮均在前 112 行；保留折射、模糊采样所需的上下边距。
         const int ToolbarBackdropHeight = 300;
         var backdrop = Backdrop.FromPixels(FinderWidth, ToolbarBackdropHeight, output.GetPixelBytes(0, 0, FinderWidth, ToolbarBackdropHeight));
-        var spec = GlassSpec.For(settings, FinderScale);
-        var button = spec with
-        {
-            Radius = 27,
-            Inset = 0,
-            FlatFace = true,
-            Vibrancy = 1,
-            Shade = 0,
-            RimScreen = tone.RimScreen,
-            Tint = tone.Tint,
-            TintMix = tone.Mix * 0.4f,
-            Highlight = spec.Highlight * 0.76f,
-            Shadow = spec.Shadow * 0.5f
-        };
-        // 坐标来自 900 DIP 原生窗口的 ToolRect，包含相邻控件之间的间距。
-        foreach (var (left, width) in FinderToolbarButtons)
-            GlassRenderer.Draw(backdrop, pixels, left, 57, width, 54, button);
-        return pixels;
+        return new FinderBackground(key, pixels, backdrop);
     }
 
-    private static readonly (int Left, int Width)[] FinderToolbarButtons = [(372, 110), (816, 240), (1068, 71), (1151, 166), (1329, 54)];
     private static bool OwnsFinderVerb(string kind)
     {
         using var key = Registry.CurrentUser.OpenSubKey($@"Software\Classes\{kind}\shell");

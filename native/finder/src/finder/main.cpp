@@ -131,11 +131,13 @@ struct Entry {
     std::wstring label;   // o que aparece: atalhos sem ".lnk", como no Windows
     bool dir = false;
     wchar_t emblem = 0;   // símbolo gravado na pasta (Mesa, Documentos...)
+    unsigned kindIndex = 0;
     ULONGLONG mtime = 0;
     ULONGLONG size = 0;
     ULONGLONG ctime = 0;  // data de criação
     unsigned tags = 0;    // etiquetas (bit n = cor n)
     bool sel = false;
+    unsigned char group = 0;
     std::wstring origin;  // Lixeira: pasta de onde o item saiu
     std::wstring Key() const { return path + L"|" + std::to_wstring(mtime); }  // muda se o arquivo mudar
 };
@@ -429,79 +431,106 @@ static std::wstring ExtOf(const Entry& e) {
 }
 
 // Nome do tipo como o Windows descreve ("Imagem PNG", "Arquivo ZIP"...), guardado por extensão.
-static std::wstring KindName(const Entry& e) {
+static const wchar_t* KindLabel(const Entry& e) {
     if (e.dir) return Tr(L"Pasta");
     static std::unordered_map<std::wstring, std::wstring> cache;
     std::wstring ext = ExtOf(e);
     auto it = cache.find(ext);
-    if (it != cache.end()) return it->second;
+    if (it != cache.end()) return it->second.c_str();
     SHFILEINFOW sfi{};
     std::wstring name = (L"x." + ext);
     std::wstring r = SHGetFileInfoW(name.c_str(), FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi), SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) && sfi.szTypeName[0]
                          ? sfi.szTypeName : (ext.empty() ? Tr(L"Documento") : Tr(L"Arquivo ") + ext);
-    cache[ext] = r;
-    return r;
+    return cache.emplace(std::move(ext), std::move(r)).first->second.c_str();
 }
 
-// Grupo de um item: (ordem, título). Os títulos seguem o Finder em português.
-// Leopard: o Finder do 10.5 não tinha grupos (a preferência do usuário fica guardada para os outros temas)
-#define g_groupBy (tahoe::Leopard() ? GROUP_NONE : g_groupBy)
-static std::pair<int, std::wstring> GroupOf(const Entry& e) {
-    if (g_groupBy == GROUP_KIND) {
-        if (e.dir) return { 0, Tr(L"Pastas") };
+static std::wstring KindName(const Entry& e) { return KindLabel(e); }
+
+static GroupBy g_sortedGrouping = GROUP_NONE;
+static int GroupOf(const Entry& e, GroupBy grouping, ULONGLONG n) {
+    if (grouping == GROUP_KIND) {
+        if (e.dir) return 0;
         std::wstring x = ExtOf(e);
         auto is = [&](std::initializer_list<const wchar_t*> l) { for (auto v : l) if (x == v) return true; return false; };
-        if (is({ L"exe", L"msi", L"lnk", L"url", L"appref-ms", L"bat", L"cmd", L"com" })) return { 1, Tr(L"Aplicativos") };
-        if (is({ L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"heic", L"tif", L"tiff", L"svg", L"ico", L"raw" })) return { 2, Tr(L"Imagens") };
-        if (is({ L"mp4", L"mov", L"mkv", L"avi", L"webm", L"wmv", L"m4v" })) return { 3, Tr(L"Filmes") };
-        if (is({ L"wav", L"mp3", L"flac", L"aac", L"m4a", L"ogg", L"aif", L"aiff", L"wma", L"mid", L"midi" })) return { 4, Tr(L"Músicas") };
-        if (x == L"pdf") return { 5, Tr(L"Documentos PDF") };
-        if (is({ L"txt", L"md", L"rtf", L"doc", L"docx", L"odt", L"log", L"csv", L"json", L"xml" })) return { 6, Tr(L"Documentos") };
-        if (is({ L"zip", L"rar", L"7z", L"tar", L"gz", L"bz2", L"xz", L"cab", L"iso" })) return { 7, Tr(L"Arquivos compactados") };
-        return { 8, Tr(L"Outros") };
+        if (is({ L"exe", L"msi", L"lnk", L"url", L"appref-ms", L"bat", L"cmd", L"com" })) return 1;
+        if (is({ L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"heic", L"tif", L"tiff", L"svg", L"ico", L"raw" })) return 2;
+        if (is({ L"mp4", L"mov", L"mkv", L"avi", L"webm", L"wmv", L"m4v" })) return 3;
+        if (is({ L"wav", L"mp3", L"flac", L"aac", L"m4a", L"ogg", L"aif", L"aiff", L"wma", L"mid", L"midi" })) return 4;
+        if (x == L"pdf") return 5;
+        if (is({ L"txt", L"md", L"rtf", L"doc", L"docx", L"odt", L"log", L"csv", L"json", L"xml" })) return 6;
+        if (is({ L"zip", L"rar", L"7z", L"tar", L"gz", L"bz2", L"xz", L"cab", L"iso" })) return 7;
+        return 8;
     }
-    if (g_groupBy == GROUP_DATE) {
-        FILETIME now; GetSystemTimeAsFileTime(&now);
-        ULONGLONG n = ((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    if (grouping == GROUP_DATE) {
         double days = (double)(n - std::min(n, e.mtime)) / (10000000.0 * 86400);
-        if (days < 1) return { 0, Tr(L"Hoje") };
-        if (days < 2) return { 1, Tr(L"Ontem") };
-        if (days < 7) return { 2, Tr(L"Últimos 7 dias") };
-        if (days < 30) return { 3, Tr(L"Últimos 30 dias") };
-        if (days < 365) return { 4, Tr(L"Este ano") };
-        return { 5, Tr(L"Mais antigos") };
+        if (days < 1) return 0;
+        if (days < 2) return 1;
+        if (days < 7) return 2;
+        if (days < 30) return 3;
+        if (days < 365) return 4;
+        return 5;
     }
-    if (g_groupBy == GROUP_SIZE) {
-        if (e.dir) return { 0, Tr(L"Pastas") };
-        if (e.size < 1000 * 1000) return { 1, Tr(L"Pequenos (menos de 1 MB)") };
-        if (e.size < 100ull * 1000 * 1000) return { 2, Tr(L"Médios (1 a 100 MB)") };
-        if (e.size < 1000ull * 1000 * 1000) return { 3, Tr(L"Grandes (100 MB a 1 GB)") };
-        return { 4, Tr(L"Enormes (mais de 1 GB)") };
+    if (grouping == GROUP_SIZE) {
+        if (e.dir) return 0;
+        if (e.size < 1000 * 1000) return 1;
+        if (e.size < 100ull * 1000 * 1000) return 2;
+        if (e.size < 1000ull * 1000 * 1000) return 3;
+        return 4;
     }
-    return { 0, L"" };
+    return 0;
+}
+
+static const wchar_t* GroupTitle(GroupBy grouping, int group) {
+    static constexpr const wchar_t* kinds[] = { L"Pastas", L"Aplicativos", L"Imagens", L"Filmes", L"Músicas",
+        L"Documentos PDF", L"Documentos", L"Arquivos compactados", L"Outros" };
+    static constexpr const wchar_t* dates[] = { L"Hoje", L"Ontem", L"Últimos 7 dias", L"Últimos 30 dias", L"Este ano", L"Mais antigos" };
+    static constexpr const wchar_t* sizes[] = { L"Pastas", L"Pequenos (menos de 1 MB)", L"Médios (1 a 100 MB)",
+        L"Grandes (100 MB a 1 GB)", L"Enormes (mais de 1 GB)" };
+    return Tr(grouping == GROUP_KIND ? kinds[group] : grouping == GROUP_DATE ? dates[group] : sizes[group]);
 }
 
 // Ordena g_items na ordem em que aparecem (grupo, depois a coluna escolhida).
 static void SortItems() {
-    std::stable_sort(g_items.begin(), g_items.end(), [](const Entry& a, const Entry& b) {
-        if (g_groupBy != GROUP_NONE) {
-            int ga = GroupOf(a).first, gb = GroupOf(b).first;
-            if (ga != gb) return ga < gb;
+    g_sortedGrouping = g_groupBy;
+    const GroupBy grouping = tahoe::Leopard() ? GROUP_NONE : g_sortedGrouping;
+    const auto column = g_sortCol;
+    const bool ascending = g_sortAsc;
+    ULONGLONG groupTime = 0;
+    if (g_sortedGrouping == GROUP_DATE) {
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        groupTime = (static_cast<ULONGLONG>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    }
+    // Leopard 隐藏标题，保留分组编号供切换主题后重新布局使用。
+    if (g_sortedGrouping != GROUP_NONE)
+        for (auto& e : g_items) e.group = static_cast<unsigned char>(GroupOf(e, g_sortedGrouping, groupTime));
+    // 类型名称由扩展名缓存持有，排序只保存指针。
+    std::vector<const wchar_t*> kinds;
+    if (column == SORT_KIND) {
+        kinds.reserve(g_items.size());
+        for (auto& e : g_items) {
+            e.kindIndex = static_cast<unsigned>(kinds.size());
+            kinds.push_back(KindLabel(e));
         }
+    }
+    const auto less = [&](const Entry& a, const Entry& b) {
+        if (grouping != GROUP_NONE && a.group != b.group) return a.group < b.group;
         int c = 0;
-        switch (g_sortCol) {
+        switch (column) {
         case SORT_NAME:
-            if (a.dir != b.dir && g_groupBy == GROUP_NONE) return a.dir;  // pastas primeiro (hábito do Windows)
-            c = StrCmpLogicalW(a.label.c_str(), b.label.c_str());
+            if (a.dir != b.dir && grouping == GROUP_NONE) return a.dir;
             break;
         case SORT_SIZE: c = a.dir != b.dir ? (a.dir ? -1 : 1) : (a.size < b.size ? -1 : a.size > b.size ? 1 : 0); break;
-        case SORT_KIND: c = _wcsicmp(KindName(a).c_str(), KindName(b).c_str()); break;
+        case SORT_KIND: c = _wcsicmp(kinds[a.kindIndex], kinds[b.kindIndex]); break;
         case SORT_DATE: c = a.mtime < b.mtime ? -1 : a.mtime > b.mtime ? 1 : 0; break;
         case SORT_CREATED: c = a.ctime < b.ctime ? -1 : a.ctime > b.ctime ? 1 : 0; break;
         }
         if (c == 0) c = StrCmpLogicalW(a.label.c_str(), b.label.c_str());
-        return g_sortAsc ? c < 0 : c > 0;
-    });
+        return ascending ? c < 0 : c > 0;
+    };
+    // 目录通常已按名称排列，隐藏快捷方式扩展名后仍需核对实际显示顺序。
+    if (!std::is_sorted(g_items.begin(), g_items.end(), less))
+        std::stable_sort(g_items.begin(), g_items.end(), less);
 }
 
 // Linhas da lista: cabeçalhos de grupo e itens, com a posição vertical de cada uma.
@@ -516,20 +545,20 @@ static void BuildRows() {
     g_rowOfItem.assign(g_items.size(), -1);
     float y = 0;
     int lastGroup = -1, stripe = 0;
+    const GroupBy grouping = tahoe::Leopard() ? GROUP_NONE : g_sortedGrouping;
     for (int i = 0; i < (int)g_items.size(); i++) {
-        if (g_groupBy != GROUP_NONE) {
-            auto g = GroupOf(g_items[i]);
-            if (g.first != lastGroup) {
-                g_rows.push_back({ -1, g.second, y, ListLay::GROUP_H });
+        if (grouping != GROUP_NONE) {
+            const int group = g_items[i].group;
+            if (group != lastGroup) {
+                g_rows.push_back({ -1, GroupTitle(grouping, group), y, ListLay::GROUP_H });
                 y += ListLay::GROUP_H;
-                lastGroup = g.first;
+                lastGroup = group;
                 stripe = 0;
             }
         }
         g_rowOfItem[i] = (int)g_rows.size();
         g_rows.push_back({ i, L"", y, ListRowH(), stripe++ });
         y += ListRowH();
-#undef g_groupBy
     }
     g_rowsDirty = false;
 }

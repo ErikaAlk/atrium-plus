@@ -160,9 +160,9 @@ DesktopWidgets::DesktopWidgets(HINSTANCE instance)
     SetWindowLongPtrW(host_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     PinSentinelBottom();
     ParkTopmostFloor();
-    world_.city = LocalCity();
     world_.lunar = &lunar_;
     world_.weather = weather_->Latest();
+    world_.city = ResolveWidgetCity();
     world_.network = network_.get();
 }
 
@@ -233,6 +233,7 @@ std::wstring DesktopWidgets::ResolveWidgetCity() const
 
 void DesktopWidgets::ReloadLanguage()
 {
+    world_.city = ResolveWidgetCity();
     if (weather_)
         weather_->Refresh();
     for (auto& w : widgets_)
@@ -1136,7 +1137,6 @@ void DesktopWidgets::Paint(Widget& w, Canvas& c)
         world_.now = ResolveWidgetClockTime();
     else
         GetLocalTime(&world_.now);
-    world_.city = ResolveWidgetCity();
     if (w.kind == WidgetKind::Reminders)
         w.content.scroll = std::clamp(w.content.scroll, 0.f, ReminderScrollMax(w.content, w.size));
     if (w.kind == WidgetKind::Music)
