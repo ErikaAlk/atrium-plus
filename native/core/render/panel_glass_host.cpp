@@ -109,6 +109,8 @@ void UpdatePanelInkGrid(const Readback& rb, const Settings& settings, MaterialSu
     grid.dark.resize(size_t(grid.w) * size_t(grid.h));
     const std::wstring& tc = settings.textColor;
     const bool sameSize = current.w == grid.w && current.h == grid.h;
+    const bool regular = glassDark && (scene == GlassScene::Menu || scene == GlassScene::Spotlight);
+    const float darkAbove = regular ? kRegularDarkInkAbove : kDarkInkAbove, lightBelow = regular ? kRegularLightInkBelow : kLightInkBelow;
     int darkCells = 0;
     for (int y = 0; y < grid.h; ++y) {
         for (int x = 0; x < grid.w; ++x) {
@@ -120,9 +122,9 @@ void UpdatePanelInkGrid(const Readback& rb, const Settings& settings, MaterialSu
             } else {
                 const float x0 = float(x) * grid.cellX, y0 = float(y) * grid.cellY;
                 const float lum = GlassLuma(settings, rb.RegionLuma(x0 + padX, y0 + padY, x0 + grid.cellX + padX, y0 + grid.cellY + padY), surface, scene, glassDark);
-                if (!was && lum > kDarkInkAbove)
+                if (!was && lum > darkAbove)
                     d = true;
-                else if (was && lum < kLightInkBelow)
+                else if (was && lum < lightBelow)
                     d = false;
             }
             grid.dark[i] = d ? 1 : 0;

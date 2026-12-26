@@ -497,7 +497,10 @@ public sealed partial class MainWindow
             return (bg, key);
         }
 
-        private bool DarkInk(float luma) => M.CurrentSettings.TextColor == "dark" || (M.CurrentSettings.TextColor == "auto" && luma > 0.5f);
+        private bool DarkInk(float luma, float above = 0.5f) => M.CurrentSettings.TextColor == "dark" || (M.CurrentSettings.TextColor == "auto" && luma > above);
+
+        // 深色的菜单与聚焦搜索玻璃，阈值与 panel_glass_host.h 的 kRegularDarkInkAbove 相同。
+        private float PopupDarkInkAbove => GlassTone.SystemDark && Glass is GlassScene.Menu or GlassScene.Spotlight ? 0.56f : 0.5f;
 
         private void Apply(GlassFrame f)
         {
@@ -516,7 +519,7 @@ public sealed partial class MainWindow
                 }
                 _glass[i - 1].Visibility = Visibility.Visible;
                 Show(_glass[i - 1], f.Tiles[i], f.Overlays[i], f.Rs);
-                Ink(i - 1, DarkInk(f.Overlays[i].Luma));
+                Ink(i - 1, DarkInk(f.Overlays[i].Luma, PopupDarkInkAbove));
             }
             for (int i = f.Tiles.Length - 1; i < _glass.Count; i++)
                 _glass[i].Visibility = Visibility.Collapsed;

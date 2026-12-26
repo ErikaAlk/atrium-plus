@@ -69,10 +69,10 @@ inline GlassLook LookFor(GlassScene scene, bool dark)
         k.shadowSigma = 5, k.shadowDy = 2;
         return k;
     }
-    // 常规玻璃：菜单、聚焦搜索和通知共用色调与双尺度模糊。深色曲线的峰值约 0.37，白色窗口上的次文字对比度仍有 4.5 : 1。
+    // 常规玻璃：菜单、聚焦搜索和通知共用色调与双尺度模糊。
     k.sigmaWide = 18, k.wideMix = 0.72f;
     if (dark) {
-        k.base = 0.1255f, k.linear = 0.680f, k.shade = 0.468f, k.gain = 1.08f, k.gainSlope = 0.44f;
+        k.base = 0.1255f, k.linear = 0.960f, k.shade = 0.607f, k.gain = 1.08f, k.gainSlope = 0.44f;
         k.rimWidth = 1.45f;
     } else {
         k.base = 0.533f, k.linear = 0.589f, k.shade = 0.126f, k.gain = 1.05f, k.gainSlope = 0.50f;

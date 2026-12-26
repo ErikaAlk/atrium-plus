@@ -25,6 +25,9 @@ namespace atrium {
 // ink again below 0.42. Light grey windows (0.5..0.65) used to keep white text.
 inline constexpr float kDarkInkAbove = 0.50f;
 inline constexpr float kLightInkBelow = 0.42f;
+// macOS 的深色菜单与聚焦搜索在任何背景上都用浅色字，曲线峰值约 0.51；调高透明度使玻璃更亮时才换深色字。
+inline constexpr float kRegularDarkInkAbove = 0.56f;
+inline constexpr float kRegularLightInkBelow = 0.52f;
 
 inline constexpr double kBackupIdleIntervalMs = 250.0;
 inline constexpr double kBackupActiveIntervalMs = 100.0;
