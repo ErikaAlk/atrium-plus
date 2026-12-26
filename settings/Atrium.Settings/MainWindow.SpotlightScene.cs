@@ -77,6 +77,7 @@ public sealed partial class MainWindow
 
         protected override bool IsOpen => M.CurrentSettings.Spotlight || OnMaterialPage;
         protected override MaterialSurface Surface => MaterialSurface.Spotlight;
+        protected override GlassScene Glass => GlassScene.Spotlight;
         private static double ListH => Lines.Sum(l => l.Icon is null ? HeaderH : RowH);
         private static double CH => FieldH + 2 * ListPad + ListH;
         protected override Size PopupSize => new(CW, CH);

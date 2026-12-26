@@ -428,7 +428,7 @@ public sealed partial class MainWindow
         // rises with 跟随鼠标拱起 + 栏上方提前拱起 (hoverRise + riseNear), whether or not the
         // icons take the wave with it.
         double waveRise = j.S.HoverRise && j.S.RiseNear ? Math.Clamp(j.S.Magnify, 1, 2) - 1 : 0;
-        GlassSpec Spec(double ppd) => GlassSpec.For(j.S, bar.S * ppd) with
+        GlassSpec Spec(double ppd) => GlassSpec.For(j.S, bar.S * ppd, GlassScene.Dock) with
         {
             WaveX = (float)((bar.Centre - bar.BarX - bar.BarW / 2) * ppd),
             WaveWidth = (float)(bar.Range * (1 + bar.K / 2) * ppd),
@@ -572,7 +572,7 @@ public sealed partial class MainWindow
         var s = material.Clone();
         s.Height = 60;
         s.CornerRadius = 30;
-        var spec = GlassSpec.For(s, 0.6 * Rs);
+        var spec = GlassSpec.For(s, 0.6 * Rs, GlassScene.Dock);
         int inset = (int)spec.Inset;
         int bw = (int)Math.Round(170 * Rs), bh = (int)Math.Round(36 * Rs);
         int bx = (w - bw) / 2, by = (h - bh) / 2;

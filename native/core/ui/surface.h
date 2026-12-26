@@ -166,6 +166,9 @@ private:
     winrt::com_ptr<ID2D1CommandList> blurList_;
 };
 
+// The margins round a popup's content that its glass's shadow takes (GlassLook), DIP.
+inline constexpr float kMenuShadowDip = 36, kNotificationShadowDip = 28, kSpotlightShadowDip = 56;
+
 class Surface {
 public:
     // paint: draws the content (DIP coordinates, the window is width x height DIP).
@@ -223,6 +226,10 @@ public:
     void SetGlassless(bool on);
     // Whose material its glass takes (the start menu's, the widgets', ...); the global one unless set.
     void SetMaterial(MaterialSurface material);
+    // What kind of interface it is: its glass takes that kind's optics. insetDip: the margin its shadow needs.
+    void SetScene(GlassScene scene, float insetDip);
+    // Presses on the margin reach the windows below, for a surface that stays up while others are used.
+    void SetMarginClickThrough();
     // Separate pieces of glass (content DIP), back to front; empty: the whole
     // content with the radius. Published to the glass when they change.
     void SetShapes(const std::vector<ShapeDip>& shapes, bool animating = false);
@@ -248,6 +255,9 @@ private:
     static LRESULT CALLBACK Proc(HWND, UINT, WPARAM, LPARAM);
     bool HandleFrameMessage(UINT m, WPARAM w);
     bool HandleMouse(UINT m, LPARAM& l);
+    bool OnMargin(POINT screen) const;
+    bool MarginPassesThrough(POINT screen);
+    void SetMarginOpen(bool open);
     bool HandleTouchPan(UINT m, WPARAM w, LPARAM l);
     void Paint();      // the frame now, unless one is being drawn: then the one after
     void PaintFrame();
@@ -279,6 +289,9 @@ private:
     bool clickThrough_ = false;
     bool glassless_ = false;
     MaterialSurface material_ = MaterialSurface::Global;
+    GlassScene scene_ = GlassScene::Menu;
+    bool marginClickThrough_ = false;
+    bool marginOpen_ = false; // the pointer is on the margin: the window lets it through
     float insetDip_;
     bool visible_ = false;
     bool hiding_ = false;    // closing animation running

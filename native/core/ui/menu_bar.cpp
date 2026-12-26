@@ -70,6 +70,7 @@ MenuBar::MenuBar(HINSTANCE instance, std::wstring display, bool ownsSources)
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite_.put()));
     surface_.SetGlassless(true);
     surface_.SetRadius(0);
+    surface_.SetScene(GlassScene::Widget, 0);
     surface_.paint = [this](Canvas& c) { Paint(c); };
     surface_.message = [this](UINT m, WPARAM w, LPARAM l, LRESULT& r) { return Message(m, w, l, r); };
 

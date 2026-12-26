@@ -184,6 +184,7 @@ std::pair<float, float> PaintNowPlayingTrack(Canvas& c, const NowPlayingLayout& 
 
 NowPlayingCard::NowPlayingCard(HINSTANCE instance) : surface_(instance, L"Atrium Now Playing", true)
 {
+    surface_.SetScene(GlassScene::Menu, kMenuShadowDip);
     surface_.paint = [this](Canvas& c) { Paint(c); };
     surface_.message = [this](UINT m, WPARAM w, LPARAM l, LRESULT& r) { return Message(m, w, l, r); };
     surface_.onDismiss = [this] { Close(); };

@@ -42,6 +42,7 @@ void OpenUri(const wchar_t* uri)
 
 CalendarPanel::CalendarPanel(HINSTANCE instance) : surface_(instance, L"Atrium Calendar", true)
 {
+    surface_.SetScene(GlassScene::Menu, kMenuShadowDip);
     surface_.paint = [this](Canvas& c) { Paint(c); };
     surface_.message = [this](UINT m, WPARAM w, LPARAM l, LRESULT& r) { return Message(m, w, l, r); };
     surface_.onDismiss = [this] { Close(); };

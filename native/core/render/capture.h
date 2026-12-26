@@ -1,5 +1,5 @@
 // The backdrop of the glass: one monitor, captured without Atrium's own
-// windows. Two ways:
+// windows, except the desktop widgets, which the glass above them shows. Two ways:
 //  - DXGI Desktop Duplication (preferred): Atrium's windows are excluded from
 //    it alone (WCA_EXCLUDED_FROM_DDA), so screenshots and recordings that use
 //    Windows.Graphics.Capture or GDI still see them;

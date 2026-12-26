@@ -76,6 +76,7 @@ public sealed partial class MainWindow
 
         protected override bool IsOpen => M.CurrentSettings.Launchpad || OnMaterialPage;
         protected override MaterialSurface Surface => MaterialSurface.Launchpad;
+        protected override GlassScene Glass => GlassScene.Spotlight;
         protected override Size PopupSize => new(CW, CH);
         protected override Vector2 Anchor => new(
             (float)(Bar!.LaunchX >= 0 ? Bar.LaunchX + Bar.P / 2 : Bar.StartX >= 0 ? Bar.StartX + Bar.P / 2 : Bar.BarX + Bar.P / 2),

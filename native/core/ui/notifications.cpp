@@ -66,6 +66,10 @@ Notifications::Notifications(HINSTANCE instance)
     popup_.surface = std::make_unique<Surface>(instance, L"Atrium Notification", false);
     center_.surface = std::make_unique<Surface>(instance, L"Atrium Notifications", true);
     quick_.surface = std::make_unique<Surface>(instance, L"Atrium Clear Notifications", false, 8.f);
+    popup_.surface->SetScene(GlassScene::Notification, kNotificationShadowDip);
+    popup_.surface->SetMarginClickThrough();
+    center_.surface->SetScene(GlassScene::Notification, kNotificationShadowDip);
+    quick_.surface->SetScene(GlassScene::Notification, 8);
     quick_.surface->SetRadius(16);
     quick_.surface->paint = [this](Canvas& c) { PaintQuickClear(c); };
     quick_.surface->message = [this](UINT m, WPARAM, LPARAM l, LRESULT& result) {
