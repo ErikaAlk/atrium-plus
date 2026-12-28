@@ -157,44 +157,59 @@ struct PollOutcome {
 };
 
 PollOutcome PollOnce(const wunm::UserNotificationListener& listener, HWND notify, UINT msg, std::map<uint32_t, SeenToast>& seen, bool first, bool notifyAlways,
-                     std::vector<ForegroundApp>& recentForeground, int& posted)
+                     std::vector<ForegroundApp>& recentForeground, int& posted, const std::optional<WpnToastSignature>& previous,
+                     const std::optional<WpnToastSignature>& current)
 {
     if (notifyAlways) // only kept cards need to know who was in front
         RecordForegroundApp(recentForeground, GetTickCount64());
-    auto list = listener.GetNotificationsAsync(wun::NotificationKinds::Toast).get();
-    if (list.Size() == 0) {
-        const auto nowAccess = listener.GetAccessStatus();
-        if (nowAccess != wunm::UserNotificationListenerAccessStatus::Allowed)
-            return {false, true, nowAccess};
-    }
     std::map<uint32_t, SeenToast> now;
     const auto clock = winrt::clock::now();
-    for (const auto& un : list) {
+    auto readToast = [&](const wun::UserNotification& un) {
         // Reading a toast's text parses its XML; only a toast that is new or recent
         // is hashed here because senders update live toasts in place soon after creation.
         auto old = seen.find(un.Id());
         const bool recent = clock - un.CreationTime() < std::chrono::minutes(2);
-        if (old != seen.end() && !recent) {
+        if (old != seen.end() && !recent && !current) {
             now[un.Id()] = old->second;
-            continue;
+            return;
         }
         const size_t hash = first && !recent ? 0 : std::hash<std::wstring>{}(TextOf(un));
         SeenToast& entry = now[un.Id()];
         entry = {hash, old != seen.end() && old->second.posted, old != seen.end() ? old->second.app : L"", old != seen.end() ? old->second.appId : L""};
         if (first || (old != seen.end() && old->second.hash == hash))
-            continue;
+            return;
         Notice n = ToNotice(un);
         if (n.title.empty() && n.body.empty())
-            continue;
+            return;
         entry.app = n.app;
         entry.appId = n.appId;
         std::wstring app = n.app; // the UI thread owns the notice once posted
         if (!PostOwned(notify, msg, 0, std::make_unique<Notice>(std::move(n))))
-            continue;
+            return;
         entry.posted = true;
         ++posted;
         if (posted <= 3 || posted % 50 == 0)
             Log(L"listener: %s toast from %s (%d so far)", old == seen.end() ? L"new" : L"updated", app.c_str(), posted);
+    };
+    if (!first && previous && current) {
+        // Only Windows supplies the visible content. Unchanged rows retain their delivery state.
+        for (const auto& [id, fingerprint] : current->rows) {
+            const auto prior = previous->rows.find(id);
+            if (prior != previous->rows.end() && prior->second == fingerprint) {
+                if (const auto it = seen.find(id); it != seen.end())
+                    now.emplace(*it);
+            } else if (auto toast = listener.GetNotification(id)) {
+                readToast(toast);
+            }
+        }
+    } else {
+        for (const auto& toast : listener.GetNotificationsAsync(wun::NotificationKinds::Toast).get())
+            readToast(toast);
+    }
+    if (now.empty()) {
+        const auto nowAccess = listener.GetAccessStatus();
+        if (nowAccess != wunm::UserNotificationListenerAccessStatus::Allowed)
+            return {false, true, nowAccess};
     }
     for (Notice& gone : DiffGoneToasts(seen, now, first, notifyAlways, [&](const SeenToast& t) { return SenderInFront(t, recentForeground); }))
         PostOwned(notify, msg, 0, std::make_unique<Notice>(std::move(gone)));
@@ -416,7 +431,7 @@ private:
             return;
         const auto cur = ReadWpnShmStamp(shmPath_);
         if (cur && (!lastShmStamp_ || *cur != *lastShmStamp_))
-            pendingPollAt_ = WpnChangeDeadline(nowTick, suppressDirUntil_, pendingPollAt_);
+            pendingPollAt_ = WpnChangeDeadline(nowTick, suppressDirUntil_, pendingPollAt_, lastToastSig_.has_value());
     }
 
     void HandleDeniedAccess(ULONGLONG nowTick)
@@ -485,7 +500,8 @@ private:
                 return;
             }
             const int before = posted_;
-            const PollOutcome outcome = PollOnce(listener_, notify_, msg_, seen_, first_, always_.load(std::memory_order_relaxed), recentForeground_, posted_);
+            const PollOutcome outcome = PollOnce(listener_, notify_, msg_, seen_, first_, always_.load(std::memory_order_relaxed), recentForeground_, posted_,
+                                                 lastToastSig_, preSig);
             if (outcome.accessLost) {
                 HandleAccessLost(outcome.accessStatus);
                 return;
@@ -531,12 +547,15 @@ private:
 
     void WaitStep(DWORD waitMs)
     {
-        if (!watcher_.Active() || !watcher_.Event()) {
-            WaitForSingleObject(wake_, waitMs);
+        HANDLE handles[2] = {wake_, watcher_.Event()};
+        const DWORD count = watcher_.Active() && handles[1] ? 2 : 1;
+        const DWORD result = WaitForMultipleObjects(count, handles, FALSE, waitMs);
+        if (result == WAIT_OBJECT_0 && !stop_) {
+            // The flash can precede the database commit. Keep the normal watcher active afterwards.
+            pendingPollAt_ = WpnChangeDeadline(GetTickCount64(), 0, pendingPollAt_, true);
             return;
         }
-        HANDLE handles[2] = {wake_, watcher_.Event()};
-        if (WaitForMultipleObjects(2, handles, FALSE, waitMs) != WAIT_OBJECT_0 + 1)
+        if (result != WAIT_OBJECT_0 + 1)
             return;
         const WatchEvent ev = watcher_.ConsumeChanged();
         const ULONGLONG now = GetTickCount64();
@@ -544,7 +563,7 @@ private:
             return;
         if (ignoreEcho_ && now < suppressDirUntil_)
             return;
-        pendingPollAt_ = WpnChangeDeadline(now, suppressDirUntil_, pendingPollAt_);
+        pendingPollAt_ = WpnChangeDeadline(now, suppressDirUntil_, pendingPollAt_, lastToastSig_.has_value());
     }
 
     void PublishAccess(bool allowed)
@@ -612,10 +631,11 @@ std::optional<WpnToastSignature> ReadWpnToastSignature(const std::wstring& dbPat
     if (prepRc != SQLITE_OK || !stmt)
         return std::nullopt;
 
-    WpnToastSignature sig{.hash = 14695981039346656037ULL, .count = 0};
+    WpnToastSignature sig;
+    uint64_t hash = 0;
     auto mixByte = [&](uint8_t b) {
-        sig.hash ^= b;
-        sig.hash *= 1099511628211ULL;
+        hash ^= b;
+        hash *= 1099511628211ULL;
     };
     auto mixU64 = [&](uint64_t v) {
         for (int i = 0; i < 8; ++i)
@@ -624,7 +644,7 @@ std::optional<WpnToastSignature> ReadWpnToastSignature(const std::wstring& dbPat
 
     int rc = SQLITE_OK;
     while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
-        ++sig.count;
+        hash = 14695981039346656037ULL;
         for (int col = 0; col < 4; ++col)
             mixU64(static_cast<uint64_t>(sqlite3_column_int64(stmt.get(), col)));
         const int blobBytes = sqlite3_column_bytes(stmt.get(), 4);
@@ -635,6 +655,7 @@ std::optional<WpnToastSignature> ReadWpnToastSignature(const std::wstring& dbPat
                     mixByte(b);
             }
         }
+        sig.rows.emplace(static_cast<uint32_t>(sqlite3_column_int64(stmt.get(), 0)), hash);
     }
     if (rc != SQLITE_DONE)
         return std::nullopt;
@@ -676,7 +697,7 @@ NotificationListener::NotificationListener(HWND notify, UINT msg, UINT accessMsg
     : notify_(notify),
       msg_(msg),
       accessMsg_(accessMsg),
-      wake_(CreateEventW(nullptr, TRUE, FALSE, nullptr))
+      wake_(CreateEventW(nullptr, FALSE, FALSE, nullptr))
 {
     thread_ = std::thread([this] { Run(); });
 }

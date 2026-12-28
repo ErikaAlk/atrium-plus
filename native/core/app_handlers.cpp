@@ -831,6 +831,8 @@ void MessengerFlashed(const std::wstring& program, DWORD pid, const std::wstring
     const ULONGLONG now = GetTickCount64();
     if (m == Messenger::QQ && pid != 0)
         RecentQqFlashes()[pid] = now;
+    if (g_app.listener)
+        g_app.listener->OnFlash();
     auto& meta = g_app.messengerSources[{m, pid}];
     meta.program = FoldCase(program);
     if (!hostKey.empty())
