@@ -25,6 +25,7 @@ bool Choosable(const MenuEntry& e) { return !e.text.empty() && !e.disabled && !e
 
 GlassMenu::GlassMenu(HINSTANCE instance) : surface_(instance, L"Atrium Menu", true)
 {
+    surface_.SetScene(GlassScene::Menu, kMenuShadowDip);
     surface_.paint = [this](Canvas& c) { Paint(c); };
     surface_.message = [this](UINT m, WPARAM w, LPARAM l, LRESULT& r) { return Message(m, w, l, r); };
     surface_.onDismiss = [this] { Close(); };

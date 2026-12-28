@@ -45,6 +45,8 @@ bool AnimatePanelGlass(const GlassPanel& panel, double now, std::vector<GlassPar
         g.radius *= scale;
         g.edge *= scale;
         g.inset *= scale;
+        g.shadowSigma *= scale;
+        g.shadowDy *= scale;
         g.melt *= scale;
         g.tailX = x(g.tailX);
         g.tailHalfWidth *= scale;
@@ -94,8 +96,8 @@ bool CopySecondaryRegion(const Gpu& gpu, ID3D11Texture2D* src, ID3D11Texture2D* 
     return true;
 }
 
-void UpdatePanelInkGrid(const Readback& rb, const Settings& settings, MaterialSurface surface, float panelScale, int w, int h, InkGrid& current, bool& dark,
-                        bool& inkOwed)
+void UpdatePanelInkGrid(const Readback& rb, const Settings& settings, MaterialSurface surface, GlassScene scene, bool glassDark, float panelScale, int w, int h,
+                        InkGrid& current, bool& dark, bool& inkOwed)
 {
     const float padX = float(rb.origin.x), padY = float(rb.origin.y);
     const float cell = std::max(8.f, 20.f * panelScale);
@@ -107,6 +109,8 @@ void UpdatePanelInkGrid(const Readback& rb, const Settings& settings, MaterialSu
     grid.dark.resize(size_t(grid.w) * size_t(grid.h));
     const std::wstring& tc = settings.textColor;
     const bool sameSize = current.w == grid.w && current.h == grid.h;
+    const bool regular = glassDark && (scene == GlassScene::Menu || scene == GlassScene::Spotlight);
+    const float darkAbove = regular ? kRegularDarkInkAbove : kDarkInkAbove, lightBelow = regular ? kRegularLightInkBelow : kLightInkBelow;
     int darkCells = 0;
     for (int y = 0; y < grid.h; ++y) {
         for (int x = 0; x < grid.w; ++x) {
@@ -117,10 +121,10 @@ void UpdatePanelInkGrid(const Readback& rb, const Settings& settings, MaterialSu
                 d = tc == L"dark";
             } else {
                 const float x0 = float(x) * grid.cellX, y0 = float(y) * grid.cellY;
-                const float lum = GlassLuma(settings, rb.RegionLuma(x0 + padX, y0 + padY, x0 + grid.cellX + padX, y0 + grid.cellY + padY), surface);
-                if (!was && lum > kDarkInkAbove)
+                const float lum = GlassLuma(settings, rb.RegionLuma(x0 + padX, y0 + padY, x0 + grid.cellX + padX, y0 + grid.cellY + padY), surface, scene, glassDark);
+                if (!was && lum > darkAbove)
                     d = true;
-                else if (was && lum < kLightInkBelow)
+                else if (was && lum < lightBelow)
                     d = false;
             }
             grid.dark[i] = d ? 1 : 0;
@@ -134,21 +138,44 @@ void UpdatePanelInkGrid(const Readback& rb, const Settings& settings, MaterialSu
     }
 }
 
+// 可见玻璃背后的平均亮度，不含阴影边距和动画预留的空白。
+float BackdropLuma(const Readback& rb, const GlassPanel& p, int w, int h)
+{
+    const float x = float(rb.origin.x), y = float(rb.origin.y);
+    float sum = 0, area = 0;
+    for (const GlassShape& s : p.shapes) {
+        const float left = std::max(s.left, 0.f), top = std::max(s.top, 0.f), right = std::min(s.right, float(w)), bottom = std::min(s.bottom, float(h));
+        if (s.fade >= 1 || right <= left || bottom <= top)
+            continue;
+        const float size = (right - left) * (bottom - top);
+        sum += size * rb.RegionLuma(x + left, y + top, x + right, y + bottom);
+        area += size;
+    }
+    return area > 0 ? sum / area : rb.RegionLuma(x + p.inset, y + p.inset, x + float(w) - p.inset, y + float(h) - p.inset);
+}
+
+// 三次 B 样条在第 L 层的方差为 (5 × 4^L − 1) / 12 平方像素。
+float LodFor(double sigma) { return float(std::max(0.0, 0.5 * std::log2((12 * sigma * sigma + 1) / 5))); }
+
 } // namespace
 
-GlassParams ParamsFor(const Settings& settings, float scale, float insetDip, MaterialSurface surface)
+GlassParams ParamsFor(const Settings& settings, float scale, float insetDip, MaterialSurface surface, GlassScene scene, bool dark)
 {
-    const Material s = settings.MaterialFor(surface);
+    // 各界面的参数对应液态预设；滑块按与该预设的比例调整。
+    const Material s = settings.MaterialFor(surface), measured;
+    const GlassLook look = LookFor(scene, dark);
     GlassParams p{};
     p.radius = float(settings.cornerRadius * scale);
-    p.edge = float(s.edge * scale);
-    p.refract = float(s.refraction * scale);
+    p.edge = float(look.edge * s.edge / measured.edge * scale);
+    p.refract = float(look.refraction * s.refraction / measured.refraction * scale);
     p.dispersion = float(s.dispersion);
-    // 三次 B 样条在第 L 层的方差为 (5 × 4^L − 1) / 12 平方像素。
-    const double sigma = BlurSigmaDip(s.blur) * scale;
+    const double spread = BlurSigmaDip(s.blur) / BlurSigmaDip(measured.blur);
+    const double sigma = (look.sigmaNear > 0 ? look.sigmaNear * spread : BlurSigmaDip(s.blur)) * scale;
     p.blurMix = float(std::min(1.0, sigma / 0.6));
-    p.blurLod = float(std::max(0.0, 0.5 * std::log2((12 * sigma * sigma + 1) / 5)));
-    const GlassTone tone = ToneFor(s, GlassDark());
+    p.blurLod = LodFor(sigma);
+    p.wideMix = look.wideMix;
+    p.wideLod = LodFor(look.sigmaWide * spread * scale);
+    const GlassTone tone = ToneFor(s, dark, scene);
     p.tintMix = tone.mix;
     p.tintR = tone.tint[0];
     p.tintG = tone.tint[1];
@@ -156,26 +183,63 @@ GlassParams ParamsFor(const Settings& settings, float scale, float insetDip, Mat
     p.tintA = 1;
     p.vibrancy = tone.vibrancy;
     p.shade = tone.shade;
-    p.rimScreen = tone.rimScreen;
+    p.toneCurve = tone.curve ? 1.f : 0.f;
+    std::ranges::copy(tone.base, p.toneBase);
+    p.toneLinear = tone.linear;
+    p.gain = tone.gain;
+    p.gainSlope = tone.gainSlope;
+    p.clear = tone.clear;
+    p.rimAmp = look.rimAmp;
+    p.rimWidth = look.rimWidth;
+    p.rimPower = look.rimPower;
+    p.rimScale = look.rimScale;
+    p.rimSide = look.rimSide;
+    p.glow = look.glow;
+    p.outlineSide = look.outlineSide;
+    p.outlineEnds = look.outlineEnds;
+    p.outlineFar = look.outlineFar;
     p.highlight = float(s.highlight);
     p.shadow = float(s.shadow);
+    if (look.shadowSigma > 0) {
+        p.shadow = float(look.shadow * std::min(1.0, s.shadow / measured.shadow) + std::max(0.0, s.shadow - measured.shadow));
+        p.shadowSigma = look.shadowSigma * scale;
+        p.shadowDy = look.shadowDy * scale;
+    }
     p.dip = scale;
     p.inset = insetDip * scale;
     return p;
 }
 
 // 前景颜色使用与着色器相同的玻璃亮度曲线。
-float GlassLuma(const Settings& settings, float backdrop, MaterialSurface surface)
+float GlassLuma(const Settings& settings, float backdrop, MaterialSurface surface, GlassScene scene, bool dark)
 {
-    return ToneFor(settings.MaterialFor(surface), GlassDark()).Luma(backdrop);
+    return ToneFor(settings.MaterialFor(surface), dark, scene).Luma(backdrop);
 }
 
-// The popups' glass: exactly the bar's material (D26), one set of parameters
-// per piece of glass in the window.
-void PanelParams(const Settings& s, float scale, const GlassPanel& p, std::vector<GlassParams>& out)
+GlassParams BlendLook(const GlassParams& dark, const GlassParams& light, float amount)
+{
+    GlassParams p = dark;
+    for (float GlassParams::*field :
+         {&GlassParams::edge,       &GlassParams::refract,     &GlassParams::blurMix,     &GlassParams::blurLod,     &GlassParams::wideMix,
+          &GlassParams::wideLod,    &GlassParams::tintMix,     &GlassParams::tintR,       &GlassParams::tintG,       &GlassParams::tintB,
+          &GlassParams::vibrancy,   &GlassParams::shade,       &GlassParams::toneLinear,  &GlassParams::gain,        &GlassParams::gainSlope,
+          &GlassParams::clear,      &GlassParams::rimAmp,      &GlassParams::rimWidth,    &GlassParams::rimPower,    &GlassParams::rimScale,
+          &GlassParams::rimSide,    &GlassParams::glow,        &GlassParams::outlineSide, &GlassParams::outlineEnds, &GlassParams::outlineFar,
+          &GlassParams::shadow,     &GlassParams::shadowSigma, &GlassParams::shadowDy})
+        p.*field = std::lerp(dark.*field, light.*field, amount);
+    for (int c = 0; c < 3; ++c)
+        p.toneBase[c] = std::lerp(dark.toneBase[c], light.toneBase[c], amount);
+    return p;
+}
+
+// The popups' glass: the user's material with the optics of the interface it belongs to,
+// one set of parameters per piece of glass in the window.
+void PanelParams(const Settings& s, float scale, const GlassPanel& p, float light, std::vector<GlassParams>& out)
 {
     out.clear();
-    GlassParams baseParams = ParamsFor(s, scale, 14.f, p.material);
+    GlassParams baseParams = ParamsFor(s, scale, 14.f, p.material, p.scene, light < 1);
+    if (light > 0 && light < 1)
+        baseParams = BlendLook(baseParams, ParamsFor(s, scale, 14.f, p.material, p.scene, false), light);
     baseParams.inset = p.inset;
     const GlassParams& base = baseParams;
     if (p.shapes.empty()) {
@@ -535,26 +599,43 @@ void PanelGlassHost::UpdatePanelBackdrop(PanelState& ps, const GlassPanel& p, ID
     }
 }
 
-void PanelGlassHost::UpdatePanelInk(PanelState& ps, HWND hwnd, const Settings& settings, MaterialSurface surface, float panelScale, int w, int h, double now,
-                                    bool& changed, bool& under)
+void PanelGlassHost::UpdatePanelInk(PanelState& ps, const GlassPanel& p, const Settings& settings, float panelScale, int w, int h, double now, bool& changed,
+                                    bool& under)
 {
+    const Material material = settings.MaterialFor(p.material);
+    bool measure = ps.readback && (ps.inkTextColor != settings.textColor || !(ps.inkMaterial == material) || (!p.animating && ps.inkGen != p.gen));
     if (auto rb = ps.renderer->Poll()) {
         changed |= rb->changed;
         under = rb->changed;
         if (rb->changed)
             ps.inkSettleMs = now;
+        ps.readback = std::move(*rb);
+        measure = true;
+    }
+    if (measure) {
+        ps.inkTextColor = settings.textColor;
+        ps.inkMaterial = material;
+        ps.inkGen = p.gen;
         // The ink region by region (cells of about 20 DIP), from what
         // the glass shows there, each cell with the bar's hysteresis;
         // the popup's own ink is what most of it needs.
-        UpdatePanelInkGrid(*rb, settings, surface, panelScale, w, h, ps.grid, ps.dark, ps.inkOwed);
+        bool dark = GlassDark();
+        if (FollowsBackdrop(p.scene)) {
+            dark = settings.textColor == L"dark"    ? false
+                   : settings.textColor == L"light" ? true
+                                                    : DarkGlassOver(BackdropLuma(*ps.readback, p, w, h), ps.glassDark.value_or(dark));
+            ps.glassDark = dark;
+            ps.light.Target(dark ? 0.f : 1.f, now);
+        }
+        UpdatePanelInkGrid(*ps.readback, settings, p.material, p.scene, dark, panelScale, w, h, ps.grid, ps.dark, ps.inkOwed);
     }
     if (ShouldDeferPanelInk(ps.inkOwed, ps.ink, now, ps.inkSettleMs, kDesktopSettleMs)) {
         inkDue_ = true;
     } else if (ps.inkOwed) {
         ps.inkOwed = false;
-        PublishInk(hwnd, ps.grid);
+        PublishInk(p.hwnd, ps.grid);
         ps.ink = ps.dark ? 1 : 0;
-        PostMessageW(hwnd, WM_GLASS_INK, WPARAM(ps.ink), 0);
+        PostMessageW(p.hwnd, WM_GLASS_INK, WPARAM(ps.ink), 0);
     }
 }
 
@@ -632,8 +713,9 @@ PanelGlassHost::StepResult PanelGlassHost::RenderSinglePanel(const GlassPanel& p
         panelMovedMs_ = now;
     r.Resize(bufferW, bufferH);
     UpdatePanelBackdrop(ps, p, source, primarySdrWhiteScale, monitorRect, now, moved, changed, newDesktop, moving, gpuSubmitted);
-    PanelParams(settings, panelScale, p, gp_);
-    UpdatePanelInk(ps, p.hwnd, settings, p.material, panelScale, w, h, now, changed, under);
+    UpdatePanelInk(ps, p, settings, panelScale, w, h, now, changed, under);
+    PanelParams(settings, panelScale, p, ps.glassDark ? ps.light.Value(now) : GlassDark() ? 0.f : 1.f, gp_);
+    moving |= ps.light.Moving(now);
     if (p.rippleMs > 0 && now - p.rippleMs < 720) {
         const float u = float((now - p.rippleMs) / 720);
         for (GlassParams& g : gp_) {

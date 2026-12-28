@@ -385,6 +385,7 @@ struct Level {
     wuc::ContainerVisual root{ nullptr };
     wuc::SpriteVisual glassVisual{ nullptr };
     wuc::SpriteVisual baseVisual{ nullptr };
+    wuc::SpriteVisual shadowVisual{ nullptr };  // 玻璃显示前的阴影，玻璃自带阴影
     winrt::com_ptr<IUnknown> glassChain;
     wuc::CompositionDrawingSurface contentS{ nullptr }, shadowS{ nullptr };
 };
@@ -622,7 +623,8 @@ static void DrawShadow(Level& L) {
         ID2D1SolidColorBrush* b = nullptr;
         dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &b);
         // Tahoe (guia, seções 51 e 61): escuro preto 29 %, blur CSS 15 (σ 7,5), +4; claro 39 %, 13 (σ 6,5), +2
-        float dy = Tahoe() ? (g_ses && !g_ses->dark ? 2.f : 4.f) : 5.f;
+        // macOS 27 实测：不透明度 21.5%，σ 16，下移 12
+        float dy = Golden() ? 12.f : Tahoe() ? (g_ses && !g_ses->dark ? 2.f : 4.f) : 5.f;
         if (b) { dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(m, m + dy * sc, m + L.mw, m + L.mh + dy * sc), R, R), b); b->Release(); }
         cl->Close();
         dc->SetTarget(orig);
@@ -630,8 +632,8 @@ static void DrawShadow(Level& L) {
         dc->CreateEffect(CLSID_D2D1Shadow, &fx);
         if (fx) {
             fx->SetInput(0, cl);
-            fx->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, (Tahoe() ? (g_ses && !g_ses->dark ? 6.5f : 7.5f) : 9.f) * sc);
-            fx->SetValue(D2D1_SHADOW_PROP_COLOR, D2D1::Vector4F(0, 0, 0, Tahoe() ? (g_ses && !g_ses->dark ? 0.39f : 0.29f) : 0.30f));
+            fx->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, (Golden() ? 16.f : Tahoe() ? (g_ses && !g_ses->dark ? 6.5f : 7.5f) : 9.f) * sc);
+            fx->SetValue(D2D1_SHADOW_PROP_COLOR, D2D1::Vector4F(0, 0, 0, Golden() ? 0.215f : Tahoe() ? (g_ses && !g_ses->dark ? 0.39f : 0.29f) : 0.30f));
             dc->DrawImage(fx);
             fx->Release();
         }
@@ -657,6 +659,7 @@ static bool SetupComp(Level& L) {
         L.shadowS = g_wgfx.CreateDrawingSurface({ L.mw + 2 * m, L.mh + 2 * m }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied);
         DrawShadow(L);
         auto shadowV = g_wc.CreateSpriteVisual();
+        L.shadowVisual = shadowV;
         shadowV.Size({ L.mw + 2 * m, L.mh + 2 * m });
         shadowV.Brush(g_wc.CreateSurfaceBrush(L.shadowS));
         auto card = g_wc.CreateContainerVisual();
@@ -823,7 +826,7 @@ static void OpenLevel(Session& s, std::vector<MItem>* items, POINT anchor, const
     x = std::max<int>(x, wa.left); top = std::max<int>(top, wa.top);
 
     L.comp = CompReady();
-    L.margin = L.comp ? (int)ceilf(24 * sc) : 0;
+    L.margin = L.comp ? (int)ceilf((Golden() ? 36 : 24) * sc) : 0;
     L.mw = (float)w; L.mh = (float)h;
     int m = L.margin;
     L.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | (L.comp ? WS_EX_NOREDIRECTIONBITMAP : 0),
@@ -1273,8 +1276,10 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     fade.InsertKeyFrame(1, 0.f);
                     fade.Duration(std::chrono::milliseconds(100));
                     level.baseVisual.StartAnimation(L"Opacity", fade);
+                    level.shadowVisual.StartAnimation(L"Opacity", fade);
                 } else {
                     level.baseVisual.Opacity(0);
+                    level.shadowVisual.Opacity(0);
                 }
             }
         }

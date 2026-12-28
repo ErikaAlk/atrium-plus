@@ -14,7 +14,7 @@ public sealed partial class MainWindow
     private static GlassTile StageBarTile(double width, double height)
     {
         double w = Math.Min(width * 0.52, 480);
-        return new GlassTile((width - w) / 2, height - 10 - StageBarH, w, StageBarH, StageBarH / 2);
+        return new GlassTile((width - w) / 2, height - 10 - StageBarH, w, StageBarH, StageBarH / 2, Scene: GlassScene.Dock);
     }
 
     private Rect StageBox(int i, int n, double w, double h)

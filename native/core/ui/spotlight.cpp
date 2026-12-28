@@ -8,10 +8,10 @@
 #include "shell/keyboard_hook.h"
 #include "shell/shell_icon.h"
 #include "shell/shell_launch.h"
-#include "shell/shell_taskbar.h"
 #include "shell/system_search.h"
 
 #include <imm.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <windowsx.h>
 
@@ -138,6 +138,7 @@ void Reveal(const std::wstring& path)
 Spotlight::Spotlight(HINSTANCE instance, AppCatalog& catalog) : surface_(instance, L"Atrium Spotlight", true), catalog_(catalog)
 {
     surface_.SetMaterial(MaterialSurface::Spotlight);
+    surface_.SetScene(GlassScene::Spotlight, kSpotlightShadowDip);
     surface_.paint = [this](Canvas& c) { Paint(c); };
     surface_.message = [this](UINT m, WPARAM w, LPARAM l, LRESULT& r) { return Message(m, w, l, r); };
     surface_.onDismiss = [this] { Close(); };
@@ -206,12 +207,7 @@ void Spotlight::Open(RECT work, HWND previous)
     surface_.SetRadius(std::max(radius_, design::kRadiusXl));
     Publish();
     surface_.Show(rect, true, POINT{cx, top + std::lround(kFieldH * s / 2)});
-    // From the shortcut the keys belong to the app in front: borrow its input to take them.
-    if (const HWND fg = GetForegroundWindow(); fg != surface_.Hwnd()) {
-        ForegroundAttach attach(fg);
-        SetForegroundWindow(surface_.Hwnd());
-        SetFocus(surface_.Hwnd());
-    }
+    surface_.TakeKeyboard();
     opened_ = true;
     if (mouseWatcherToken_ <= 0)
         mouseWatcherToken_ = KeyboardHook::Instance().AddMouseDownWatcher(surface_.Hwnd(), kOutsideClickMsg);

@@ -77,25 +77,142 @@ internal sealed class Backdrop
     }
 }
 
-// 桌面玻璃色调与 native/core/render/glass_tone.h 保持一致。
-internal readonly record struct GlassTone(float Vibrancy, float Mix, Vector3 Tint, float Shade, float RimScreen)
+// 玻璃所在的界面及其光学参数，与 native/core/render/glass_tone.h 的 GlassScene、GlassLook 保持一致。
+internal enum GlassScene { Widget, Dock, Menu, Spotlight, Control, Notification }
+
+// 小组件和通知的深浅色随背后的画面切换，阈值与 glass_tone.h 的 FollowsBackdrop、DarkGlassOver 相同。
+internal static class GlassBackdrop
 {
+    private const float LightGlassAbove = 0.48f, DarkGlassBelow = 0.38f;
+
+    public static bool Dark(BarSettings s, GlassScene scene, Func<float> backdrop)
+    {
+        if (scene is not (GlassScene.Widget or GlassScene.Notification)) return GlassTone.SystemDark;
+        if (s.TextColor == "dark") return false;
+        if (s.TextColor == "light") return true;
+        float luma = backdrop();
+        return GlassTone.SystemDark ? luma <= LightGlassAbove : luma < DarkGlassBelow;
+    }
+}
+
+internal readonly record struct GlassLook(
+    bool Curve, float Base, float Linear, float Shade, float Gain, float GainSlope,
+    float SigmaNear, float SigmaWide, float WideMix, float Refraction, float Edge,
+    float RimAmp, float RimWidth, float RimPower, float RimScale, float RimSide, float Glow,
+    float OutlineSide, float OutlineEnds, float OutlineFar, float Shadow, float ShadowSigma, float ShadowDy)
+{
+    public static GlassLook For(GlassScene scene, bool dark)
+    {
+        var look = new GlassLook(false, 0, 1, 0, 1, 0, 0, 0, 0, 20, 11,
+            0.30f, 1, dark ? 1.5f : 0, dark ? 1.3f : 1, 1, 0.082f, 0, 0, 0, 0, 0, 0);
+        if (scene == GlassScene.Widget)
+        {
+            look = look with { Curve = true, SigmaNear = 2.2f, ShadowSigma = 5, ShadowDy = 3 };
+            return dark
+                ? look with { Base = 0.05f, Linear = 0.861f, Shade = 0.2175f, Gain = 1.46f, GainSlope = 0.74f, Shadow = 0.22f }
+                : look with { Base = 0.17f, Linear = 0.83f, Gain = 1.12f, OutlineSide = 0.10f, OutlineEnds = 0.10f, Shadow = 0.14f };
+        }
+        look = look with { RimWidth = 1.2f, RimSide = 0, ShadowSigma = 5, ShadowDy = 2 };
+        if (scene == GlassScene.Dock) return look with { OutlineSide = 0.55f };
+        if (scene == GlassScene.Control)
+        {
+            return look with
+            {
+                Curve = true,
+                Base = 0.1255f,
+                Linear = 0.608f,
+                Gain = 1.08f,
+                SigmaNear = 3.6f,
+                RimPower = 0,
+                RimScale = 1.17f,
+                OutlineSide = 0.5f
+            };
+        }
+        // 常规玻璃：菜单、聚焦搜索和通知共用色调与双尺度模糊。
+        look = look with { Curve = true, SigmaNear = 4, SigmaWide = 18, WideMix = 0.72f, RimAmp = 0.27f, RimPower = 0.6f, RimScale = 1, Glow = 0.06f };
+        look = dark
+            ? look with { Base = 0.1255f, Linear = 0.960f, Shade = 0.607f, Gain = 1.08f, GainSlope = 0.44f, RimWidth = 1.45f }
+            : look with { Base = 0.533f, Linear = 0.589f, Shade = 0.126f, Gain = 1.05f, GainSlope = 0.50f };
+        if (scene == GlassScene.Spotlight)
+        {
+            return look with
+            {
+                RimSide = 0.35f,
+                OutlineSide = dark ? 0.95f : 0.31f,
+                OutlineEnds = dark ? 0.95f : 0.31f,
+                OutlineFar = dark ? 0.20f : 0.13f,
+                Shadow = dark ? 0.62f : 0.35f,
+                ShadowSigma = 18,
+                ShadowDy = 20
+            };
+        }
+        look = look with { ShadowSigma = 16 };
+        if (scene == GlassScene.Notification)
+        {
+            // 横幅很矮，大范围模糊会把背后的画面抹成一块纯色，因此降低比例并加强边缘折射和高光。
+            look = look with
+            {
+                SigmaNear = 4.5f,
+                WideMix = 0.15f,
+                Refraction = 22,
+                Edge = 14,
+                RimAmp = 0.36f,
+                RimSide = 0.8f,
+                Glow = 0.09f,
+                OutlineSide = dark ? 0.38f : 0.14f,
+                OutlineEnds = dark ? 0 : 0.12f,
+                Shadow = 0.22f,
+                ShadowDy = 10
+            };
+            return dark ? look : look with { Base = 0.35f, Linear = 0.60f, Shade = 0, Gain = 1.35f, GainSlope = 0 };
+        }
+        return look with
+        {
+            Refraction = 6,
+            Edge = 10,
+            RimSide = 0.07f,
+            OutlineEnds = dark ? 0 : 0.17f,
+            OutlineSide = dark ? 0.56f : 0.51f,
+            Shadow = 0.215f,
+            ShadowDy = 12
+        };
+    }
+}
+
+// 桌面玻璃色调与 native/core/render/glass_tone.h 保持一致。
+internal readonly record struct GlassTone(float Vibrancy, float Mix, Vector3 Tint, float Shade,
+    bool Curve = false, Vector3 Base = default, float Linear = 1, float Gain = 1, float GainSlope = 0, float Clear = 0)
+{
+    private static readonly BarSettings Measured = new();
     public static bool SystemDark { get; set; } = ReadSystemDark();
 
     public static bool ReadSystemDark() =>
         Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
             "SystemUsesLightTheme", 1) is int light && light == 0;
 
-    public static GlassTone For(BarSettings s, bool dark)
+    public static GlassTone For(BarSettings s, bool dark, GlassScene scene = GlassScene.Dock)
     {
         float mix = (float)(1.0 - s.Transparency);
         var tint = new Vector3(((s.Tint >> 16) & 0xFF) / 255f, ((s.Tint >> 8) & 0xFF) / 255f, (s.Tint & 0xFF) / 255f);
-        return dark ? new GlassTone(1.7f, 0.457f * mix, 0.75f * tint, 0.277f, 1)
-                    : new GlassTone(1.65f, mix, tint, 0, 0);
+        var look = GlassLook.For(scene, dark);
+        if (!look.Curve)
+            return dark ? new GlassTone(1.7f, 0.457f * mix, 0.75f * tint, 0.277f) : new GlassTone(1.65f, mix, tint, 0);
+        if (dark) tint *= 0.75f;
+        double measured = Measured.Transparency;
+        float extra = (float)Math.Max(0, (measured - s.Transparency) / measured);
+        float tintLuma = Vector3.Dot(tint, new Vector3(0.2126f, 0.7152f, 0.0722f));
+        return new GlassTone(1, dark ? 0.457f * extra : extra, tint, look.Shade, true, new Vector3(look.Base) + (tint - new Vector3(tintLuma)) * mix,
+            look.Linear, look.Gain, look.GainSlope, (float)Math.Max(0, (s.Transparency - measured) / (1 - measured)));
     }
 
     public float Channel(int c, float x)
     {
+        if (Curve)
+        {
+            float tinted = Math.Clamp(Base[c] + Linear * x - Shade * x * x, 0, 1) * (1 - Mix) + Tint[c] * Mix;
+            return tinted + (x - tinted) * Clear;
+        }
+
         float u = x * (1 - Mix) + Tint[c] * Mix;
         return u - Shade * u * u;
     }
@@ -111,39 +228,59 @@ internal readonly record struct GlassTone(float Vibrancy, float Mix, Vector3 Tin
 internal readonly record struct GlassSpec(
     float Radius, float Edge, float Refract, float Dispersion, float BlurLod, float BlurMix,
     float TintMix, Vector3 Tint, float Highlight, float Shadow, float Inset, float Dip, float Vibrancy,
-    float Shade, float RimScreen, float Rim = 1,
+    float Shade, GlassTone Tone, GlassLook Look, float WideLod, float Rim = 1,
     float WaveX = 0, float WaveWidth = 0, float WaveHeight = 0, bool FlatFace = false)
 {
     public const double InsetDip = 14; // kInsetDip in bar.cpp: room for the drop shadow
+    // SetScene 的 insetDip：各界面阴影需要的边距。
+    public static double InsetFor(GlassScene scene) => scene switch
+    {
+        GlassScene.Menu => 36,
+        GlassScene.Spotlight => 56,
+        GlassScene.Control => 12,
+        GlassScene.Notification => 28,
+        _ => InsetDip,
+    };
     public int RiseInset => (int)MathF.Ceiling(WaveHeight); // extra room above the base shape
 
     // Mirror of ParamsFor() in panel_glass_host.cpp. `scale` = target pixels per real DIP of the bar.
-    public static GlassSpec For(BarSettings s, double scale)
+    public static GlassSpec For(BarSettings s, double scale, GlassScene scene = GlassScene.Widget, bool? darkGlass = null)
     {
-        var tone = GlassTone.For(s, GlassTone.SystemDark);
-        double sigma = BarSettings.BlurSigmaDip(s.Blur) * scale;
+        bool dark = darkGlass ?? GlassTone.SystemDark;
+        var tone = GlassTone.For(s, dark, scene);
+        var look = GlassLook.For(scene, dark);
+        double spread = BarSettings.BlurSigmaDip(s.Blur) / BarSettings.BlurSigmaDip(Measured.Blur);
+        double sigma = (look.SigmaNear > 0 ? look.SigmaNear * spread : BarSettings.BlurSigmaDip(s.Blur)) * scale;
+        double shadow = look.ShadowSigma > 0
+            ? look.Shadow * Math.Min(1, s.Shadow / Measured.Shadow) + Math.Max(0, s.Shadow - Measured.Shadow)
+            : s.Shadow;
         return new GlassSpec(
             Radius: (float)(s.CornerRadius * scale),
-            Edge: (float)(s.Edge * scale),
-            Refract: (float)(s.Refraction * scale),
+            Edge: (float)(look.Edge * s.Edge / Measured.Edge * scale),
+            Refract: (float)(look.Refraction * s.Refraction / Measured.Refraction * scale),
             Dispersion: (float)s.Dispersion,
-            BlurLod: (float)Math.Max(0.0, 0.5 * Math.Log2((12 * sigma * sigma + 1) / 5)),
+            BlurLod: LodFor(sigma),
             BlurMix: (float)Math.Min(1.0, sigma / 0.6),
             TintMix: tone.Mix,
             Tint: tone.Tint,
             Highlight: (float)s.Highlight,
-            Shadow: (float)s.Shadow,
-            Inset: (float)Math.Round(InsetDip * scale),
+            Shadow: (float)shadow,
+            Inset: (float)Math.Round(InsetFor(scene) * scale),
             Dip: (float)scale,
             Vibrancy: tone.Vibrancy,
             Shade: tone.Shade,
-            RimScreen: tone.RimScreen);
+            Tone: tone,
+            Look: look with { ShadowSigma = (float)(look.ShadowSigma * scale), ShadowDy = (float)(look.ShadowDy * scale) },
+            WideLod: LodFor(look.SigmaWide * spread * scale));
     }
+
+    private static readonly BarSettings Measured = new();
+    private static float LodFor(double sigma) => (float)Math.Max(0.0, 0.5 * Math.Log2((12 * sigma * sigma + 1) / 5));
 }
 
 // One preview tile in stage DIP; the optional last tile is the bar below the widgets.
 // Angle: degrees, clockwise about its centre (a tilted capsule); the picture is turned, not rendered turned.
-internal readonly record struct GlassTile(double X, double Y, double W, double H, double Radius, double Angle = 0);
+internal readonly record struct GlassTile(double X, double Y, double W, double H, double Radius, double Angle = 0, GlassScene Scene = GlassScene.Widget);
 internal sealed record GlassOverlay(int Width, int Height, byte[] Pixels, float Luma);
 
 internal static class GlassRenderer
@@ -156,8 +293,9 @@ internal static class GlassRenderer
         for (int i = 0; i < tiles.Count; i++)
         {
             var t = tiles[i];
-            var spec = scale > 0 ? GlassSpec.For(material, scale * rs) with { Radius = (float)(t.Radius * rs) }
-                                 : GlassSpec.For(material, rs) with { Radius = (float)(t.Radius * rs), Rim = 0.12f };
+            bool dark = GlassBackdrop.Dark(material, t.Scene, () => TileLuma(bg, t, rs));
+            var spec = scale > 0 ? GlassSpec.For(material, scale * rs, t.Scene, dark) with { Radius = (float)(t.Radius * rs) }
+                                 : GlassSpec.For(material, rs, t.Scene, dark) with { Radius = (float)(t.Radius * rs), Rim = t.Scene == GlassScene.Notification ? 1 : 0.12f };
             int inset = (int)spec.Inset, w = (int)Math.Round(t.W * rs), h = (int)Math.Round(t.H * rs);
             int pw = w + 2 * inset, ph = h + 2 * inset;
             byte[] px = new byte[pw * ph * 4];
@@ -167,16 +305,25 @@ internal static class GlassRenderer
         return result;
     }
 
+    // 预览块背后画面的平均亮度。
+    private static float TileLuma(Backdrop bg, GlassTile t, double rs)
+    {
+        int x = (int)Math.Round(t.X * rs), y = (int)Math.Round(t.Y * rs);
+        int w = (int)Math.Round(t.W * rs), h = (int)Math.Round(t.H * rs);
+        int left = Math.Clamp(x, 0, bg.Width - 1), top = Math.Clamp(y, 0, bg.Height - 1);
+        return MeanLuma(bg.Base, bg.Width, left, top, Math.Clamp(x + w, left + 1, bg.Width), Math.Clamp(y + h, top + 1, bg.Height));
+    }
+
     public static float[] DrawTiles(Backdrop bg, byte[] pixels, BarSettings material, double scale, double rs,
                                     IReadOnlyList<GlassTile> tiles, GlassTile? bar)
     {
         Buffer.BlockCopy(bg.Base, 0, pixels, 0, pixels.Length);
         float[] lumas = new float[tiles.Count];
-        var spec = GlassSpec.For(material, scale * rs);
-        int inset = (int)spec.Inset;
         for (int i = 0; i < tiles.Count + (bar.HasValue ? 1 : 0); i++)
         {
             var t = i < tiles.Count ? tiles[i] : bar!.Value;
+            var spec = GlassSpec.For(material, scale * rs, t.Scene, GlassBackdrop.Dark(material, t.Scene, () => TileLuma(bg, t, rs)));
+            int inset = (int)spec.Inset;
             // Keep the same DIP-to-pixel arithmetic as GlassSpec.For with this tile's radius.
             var shape = spec with { Radius = (float)(t.Radius / scale * (scale * rs)) };
             int x = (int)Math.Round(t.X * rs), y = (int)Math.Round(t.Y * rs);
@@ -225,6 +372,23 @@ internal static class GlassRenderer
         int xs = Math.Max(0, -winX), xe = Math.Min(winW, bg.Width - winX);
         int rowBase = (dstY + ly) * stride + dstX;
         bool needSharp = p.BlurMix < 1f, needSoft = p.BlurMix > 0f;
+        var look = p.Look;
+        float hair = 0.5f * p.Dip, wideLod = Math.Clamp(p.WideLod, 0, bg.Mips.Length - 1);
+        bool lined = MathF.Max(look.OutlineSide, look.OutlineEnds) > 0;
+        float reach = lined ? MathF.Max(1.5f, 2 * hair + 1) : 1.5f;
+
+        float WideShadow(float x, float yy, float distance)
+        {
+            float v = Math.Clamp(Sd(x, WaveY(x, yy - look.ShadowDy, by, p), bx, by, r) / look.ShadowSigma, -6, 6);
+            float from = inset * 0.55f, to = MathF.Max(inset - 0.5f, 1), g = Sat((distance - from) / MathF.Max(to - from, 1e-3f));
+            return p.Shadow / (1 + MathF.Exp(v * (1.5976f + 0.07056f * v * v))) * (1 - g * g * (3 - 2 * g));
+        }
+
+        Vector3 Soft(float x, float yy)
+        {
+            var near = Blurred(bg, x, yy, lod);
+            return look.WideMix > 0 ? Vector3.Lerp(near, Blurred(bg, x, yy, wideLod), look.WideMix) : near;
+        }
 
         for (int lx = xs; lx < xe; lx++)
         {
@@ -232,10 +396,10 @@ internal static class GlassRenderer
             float y = WaveY(cx, cy, by, p);
             float d = Sd(cx, y, bx, by, r);
             float ds = Sd(cx, WaveY(cx, cy - inset * 0.25f, by, p), bx, by, r);
-            float shadowA = d >= 0 ? p.Shadow * MathF.Exp(-MathF.Max(ds, 0) * shadowK) : 0;
+            float shadowA = d < 0 ? 0 : p.Look.ShadowSigma > 0 ? WideShadow(cx, cy, d) : p.Shadow * MathF.Exp(-MathF.Max(ds, 0) * shadowK);
             int di = (rowBase + lx) * 4;
 
-            if (d > 1.5f)
+            if (d > reach)
             {
                 if (shadowA > 0.002f)
                 {
@@ -269,6 +433,12 @@ internal static class GlassRenderer
                 aa = MathF.Max((MathF.Abs(ex) + MathF.Abs(ey)) / 2, 1e-3f);
             }
             float cov = p.WaveHeight > 0 && d < -2 ? 1 : Sat(0.5f - edgeDistance / aa);
+            if (lined && d > -2)
+            {
+                float inner = Sat(0.5f + hair - d), both = Sat(0.5f + 2 * hair - d);
+                float strength = look.OutlineSide + (look.OutlineEnds - look.OutlineSide) * ny * ny;
+                shadowA = 1 - (1 - shadowA) * (1 - Sat(inner * strength + (both - inner) * look.OutlineFar));
+            }
             if (cov <= 0)
             {
                 if (overlay) { dst[di + 3] = To8(shadowA); continue; }
@@ -301,29 +471,39 @@ internal static class GlassRenderer
             if (needSoft)
             {
                 float qx = ix + ox, qy = iy + oy;
-                soft = Blurred(bg, qx, qy, lod);
+                soft = Soft(qx, qy);
                 if (p.Dispersion != 0 && (ox != 0 || oy != 0))
                 {
-                    soft.X = Blurred(bg, qx + ox * p.Dispersion, qy + oy * p.Dispersion, lod).X;
-                    soft.Z = Blurred(bg, qx - ox * p.Dispersion, qy - oy * p.Dispersion, lod).Z;
+                    soft.X = Soft(qx + ox * p.Dispersion, qy + oy * p.Dispersion).X;
+                    soft.Z = Soft(qx - ox * p.Dispersion, qy - oy * p.Dispersion).Z;
                 }
             }
             var col = sharp + (soft - sharp) * p.BlurMix;
 
-            // Colour: saturation, tint, and in the dark appearance the bright parts pressed down.
+            // Colour: the measured curve of the interface, or saturation, tint and the bright parts pressed down.
             float luma = Vector3.Dot(col, new Vector3(0.2126f, 0.7152f, 0.0722f));
-            col = Vector3.Clamp(new Vector3(luma) + (col - new Vector3(luma)) * p.Vibrancy, Vector3.Zero, Vector3.One);
-            col += (p.Tint - col) * p.TintMix;
-            col -= p.Shade * col * col;
+            if (p.Tone.Curve)
+            {
+                var tone = p.Tone.Base + new Vector3(p.Tone.Linear * luma - p.Shade * luma * luma);
+                var toned = tone + (col - new Vector3(luma)) * MathF.Max(0, p.Tone.Gain - p.Tone.GainSlope * luma);
+                toned = Vector3.Clamp(toned, Vector3.Zero, Vector3.One);
+                col = Vector3.Lerp(Vector3.Lerp(toned, p.Tint, p.TintMix), col, p.Tone.Clear);
+            }
+            else
+            {
+                col = Vector3.Clamp(new Vector3(luma) + (col - new Vector3(luma)) * p.Vibrancy, Vector3.Zero, Vector3.One);
+                col += (p.Tint - col) * p.TintMix;
+                col -= p.Shade * col * col;
+            }
 
-            float rimLine = 0.30f * Sat(1 - depth / MathF.Max(p.Dip, 1e-3f));
+            float rimLine = look.RimAmp * Sat(1 - depth / MathF.Max(look.RimWidth * p.Dip, 1e-3f));
             float t2 = t * t;
-            float light = p.Highlight * (p.Rim * rimLine + 0.082f * t2 * t2 * faceLight);
-            if (p.RimScreen > 0)
+            float light = p.Highlight * (p.Rim * rimLine + look.Glow * t2 * t2 * faceLight);
+            light *= (look.RimSide + (1 - look.RimSide) * ny * ny) * look.RimScale;
+            if (look.RimPower > 0)
             {
                 var room = Vector3.Clamp(Vector3.One - col, Vector3.Zero, Vector3.One);
-                var screen = 1.3f * new Vector3(MathF.Pow(room.X, 1.5f), MathF.Pow(room.Y, 1.5f), MathF.Pow(room.Z, 1.5f));
-                col += light * (Vector3.One + (screen - Vector3.One) * p.RimScreen);
+                col += light * new Vector3(MathF.Pow(room.X, look.RimPower), MathF.Pow(room.Y, look.RimPower), MathF.Pow(room.Z, look.RimPower));
             }
             else
             {

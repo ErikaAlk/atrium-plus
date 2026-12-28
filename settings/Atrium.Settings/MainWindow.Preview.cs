@@ -98,13 +98,13 @@ public sealed partial class MainWindow
         }
         var backCard = NotifyBackCard;
         var frontCard = NotifyFrontCard;
-        const double Pad = GlassSpec.InsetDip;
-        backCard.Width = back.W + 2 * Pad; backCard.Height = back.H + 2 * Pad;
-        frontCard.Width = front.W + 2 * Pad; frontCard.Height = front.H + 2 * Pad;
+        double pad = GlassSpec.InsetFor(GlassScene.Notification);
+        backCard.Width = back.W + 2 * pad; backCard.Height = back.H + 2 * pad;
+        frontCard.Width = front.W + 2 * pad; frontCard.Height = front.H + 2 * pad;
         UpdateNotifyText(s);
         NotifyBackText.Visibility = corner ? Visibility.Visible : Visibility.Collapsed;
-        Canvas.SetLeft(backCard, back.X - Pad); Canvas.SetTop(backCard, back.Y - Pad);
-        Canvas.SetLeft(frontCard, front.X - Pad); Canvas.SetTop(frontCard, front.Y - Pad);
+        Canvas.SetLeft(backCard, back.X - pad); Canvas.SetTop(backCard, back.Y - pad);
+        Canvas.SetLeft(frontCard, front.X - pad); Canvas.SetTop(frontCard, front.Y - pad);
         _notifyEntrancePending |= animate;
         if (_notifyEntrancePending && _notifyPreviewRendered)
         {
@@ -126,13 +126,13 @@ public sealed partial class MainWindow
         NotifyCaption.Text = s.NotifyAlways ? Loc.T(caption) : Loc.F(caption, s.NotifyTimeout);
 
         // Their glass: rendered over the picture where they rest; each card carries its own piece.
-        PostTiles(NotifyCards, w, h, 1, [back, front], null, f =>
+        PostTiles(NotifyCards, w, h, 1, [back with { Scene = GlassScene.Notification }, front with { Scene = GlassScene.Notification }], null, f =>
         {
             NotifyBackImage.Source = f.Overlay(0);
             NotifyFrontImage.Source = f.Overlay(1);
             _notifyPreviewRendered = true;
-            bool dark = _notifyDark ? f.Lumas[1] >= 0.42f : f.Lumas[1] > 0.50f;
-            bool backDark = _notifyBackDark ? f.Lumas[0] >= 0.42f : f.Lumas[0] > 0.50f;
+            bool DarkInk(bool was, float luma) => s.TextColor switch { "dark" => true, "light" => false, _ => was ? luma >= 0.42f : luma > 0.50f };
+            bool dark = DarkInk(_notifyDark, f.Lumas[1]), backDark = DarkInk(_notifyBackDark, f.Lumas[0]);
             if (dark != _notifyDark || backDark != _notifyBackDark)
             {
                 _notifyDark = dark;
@@ -213,7 +213,7 @@ public sealed partial class MainWindow
         NotifyBar.Clip = new RectangleGeometry { Rect = new Rect(0, 0, w, h) };
         double scale = Math.Min(1.0, (w - 48) / (HeroReferenceW + 2 * GlassSpec.InsetDip)) * (small ? SmallNotifyBar : 1);
         var bar = BarLayout(CurrentSettings, w, h, scale, false);
-        var tile = new GlassTile(bar.BarX, bar.BarY, bar.BarW, bar.BarH, bar.Radius);
+        var tile = new GlassTile(bar.BarX, bar.BarY, bar.BarW, bar.BarH, bar.Radius, Scene: GlassScene.Dock);
         PostTiles(NotifyBar, w, h, scale, [tile], null, f =>
         {
             var glass = f.Overlays![0];
@@ -243,7 +243,7 @@ public sealed partial class MainWindow
 
     private void UpdateNotifyText(BarSettings settings)
     {
-        NotifyFrontText.Margin = NotifyBackText.Margin = new Thickness(GlassSpec.InsetDip);
+        NotifyFrontText.Margin = NotifyBackText.Margin = new Thickness(GlassSpec.InsetFor(GlassScene.Notification));
         ApplyNotifyCardIconLayout(settings.NotifyShowIcon, _notifyCardScale, NotifyFrontText, NotifyFrontIcon, NotifyFrontDot, NotifyFrontApp,
             NotifyFrontTime, NotifyFrontTitle, NotifyFrontBody);
         ApplyNotifyCardIconLayout(settings.NotifyShowIcon, _notifyCardScale, NotifyBackText, NotifyBackIcon, NotifyBackDot, NotifyBackApp,
@@ -527,8 +527,8 @@ public sealed partial class MainWindow
             return;
         }
         // The default popup still opens from the taskbar bell.
-        var anchor = new Vector2((float)(Canvas.GetLeft(NotifyFrontCard) + NotifyFrontCard.Width - GlassSpec.InsetDip - CurrentSettings.Height / 2 - 4),
-                                 (float)(Canvas.GetTop(NotifyFrontCard) + NotifyFrontCard.Height - GlassSpec.InsetDip));
+        var anchor = new Vector2((float)(Canvas.GetLeft(NotifyFrontCard) + NotifyFrontCard.Width - GlassSpec.InsetFor(GlassScene.Notification) - CurrentSettings.Height / 2 - 4),
+                                 (float)(Canvas.GetTop(NotifyFrontCard) + NotifyFrontCard.Height - GlassSpec.InsetFor(GlassScene.Notification)));
         ReplayNotification(NotifyCards, anchor, NotifyBackCard, NotifyFrontCard);
     }
 
@@ -1103,12 +1103,12 @@ public sealed partial class MainWindow
             double barH = Math.Min(stageH - 20 * kh, 560 * kh);
             double gap = Math.Max(2, CurrentSettings.Margin * k);
             double bx = edge == "left" ? gap : stageW - barW - gap;
-            return new GlassTile(bx, (stageH - barH) / 2, barW, barH, barW / 2);
+            return new GlassTile(bx, (stageH - barH) / 2, barW, barH, barW / 2, Scene: GlassScene.Dock);
         }
         double bw = Math.Min(stageW - 20 * k, 560 * k), bh = Math.Max(4, CurrentSettings.Height * kh);
         double mg = Math.Max(2, CurrentSettings.Margin * kh);
         double by = edge == "top" ? mg : stageH - bh - mg;
-        return new GlassTile((stageW - bw) / 2, by, bw, bh, bh / 2);
+        return new GlassTile((stageW - bw) / 2, by, bw, bh, bh / 2, Scene: GlassScene.Dock);
     }
 
     private static bool TryReadWidgets(string? displayId, out List<(string Kind, string Size, int Col, int Row, IReadOnlyList<string> Cities)> widgets)

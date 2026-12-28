@@ -440,11 +440,16 @@ TEST(MessengersTest, WpnWatcherHelpers)
 TEST(MessengersTest, SecondToastDuringSelfEcho)
 {
     const ULONGLONG first = 10000, until = first + kWpnSelfEchoMs;
-    const auto due = WpnChangeDeadline(first + 1000, until, 0);
+    const auto due = WpnChangeDeadline(first + 1000, until, 0, false);
     EXPECT_EQ(due, until);
     EXPECT_EQ(NextWpnWaitMs(first + 1000, true, true, due, first, true), 1000u);
-    EXPECT_EQ(WpnChangeDeadline(until - 10, until, due), due);
-    EXPECT_EQ(WpnChangeDeadline(first + 3000, until, 0), first + 3000 + kWpnDebounceMs);
+    EXPECT_EQ(WpnChangeDeadline(until - 10, until, due, false), due);
+    EXPECT_EQ(WpnChangeDeadline(first + 3000, until, 0, false), first + 3000 + kWpnDebounceMs);
+    const auto second = WpnChangeDeadline(first + 100, until, 0, true);
+    EXPECT_LE(second, first + 150);
+    EXPECT_EQ(WpnChangeDeadline(first + 120, until, second, true), second);
+    EXPECT_EQ(WpnChangeDeadline(first + 100, 0, due, true), second);
+    EXPECT_LE(kWpnShmCheckMs + kWpnDebounceMs, 300u);
 }
 
 TEST(MessengersTest, WpnToastSignaturePrecheck)
@@ -499,7 +504,7 @@ TEST(MessengersTest, WpnToastSignaturePrecheck)
         ADD_FAILURE() << "expected initial toast signature";
         return;
     }
-    EXPECT_EQ(sig1->count, 1);
+    EXPECT_EQ(sig1->rows.size(), 1u);
 
     // Rewriting NotificationHandler and non-toast rows must not alter the toast signature (#397).
     execSql("DELETE FROM NotificationHandler;"
@@ -520,7 +525,8 @@ TEST(MessengersTest, WpnToastSignaturePrecheck)
         ADD_FAILURE() << "expected signature after toast insert";
         return;
     }
-    EXPECT_EQ(sig2->count, 2);
+    EXPECT_EQ(sig2->rows.size(), 2u);
+    EXPECT_EQ(sig2->rows.at(101), sig1->rows.at(101));
     EXPECT_NE(*sig2, *sig1);
 
     // Updating a toast payload in place changes the signature even with the same count and Id.
@@ -530,7 +536,9 @@ TEST(MessengersTest, WpnToastSignaturePrecheck)
         ADD_FAILURE() << "expected signature after toast update";
         return;
     }
-    EXPECT_EQ(sig3->count, 2);
+    EXPECT_EQ(sig3->rows.size(), 2u);
+    EXPECT_EQ(sig3->rows.at(101), sig2->rows.at(101));
+    EXPECT_NE(sig3->rows.at(104), sig2->rows.at(104));
     EXPECT_NE(*sig3, *sig2);
 
     // Deleting a toast row changes the signature.

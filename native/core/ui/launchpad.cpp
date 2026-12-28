@@ -114,9 +114,11 @@ void Launchpad::Open(RECT work, HWND previous)
     gridRevealMs_ = 0;
     pageIconIds_ = PageIconIds(page_);
     loading_ = !pageIconIds_.empty() && !catalog_.IconsReady(pageIconIds_, iconPx_); // current page icons first
+    surface_.SetScene(GlassScene::Spotlight, full_ ? 0.f : kSpotlightShadowDip);
     surface_.SetRadius(Radius());
     surface_.SetRegion({}); // Restore the full sheet before it becomes interactive.
     surface_.Show(rect, true, POINT{cx, cy}, false);
+    surface_.TakeKeyboard();
     if (mouseWatcherToken_ <= 0)
         mouseWatcherToken_ = KeyboardHook::Instance().AddMouseDownWatcher(surface_.Hwnd(), kOutsideClickMsg);
     UpdatePageTargets(false);

@@ -58,10 +58,9 @@ void SpringTo(IDCompositionAnimation* a, const motion::Spring& spring, float fro
     a->End(length, to);
 }
 
-D3D11_RECT ShapeScissorRect(const GlassParams& p, int w, int h)
+// The glass of one shape without its shadow, in window px.
+D2D1_RECT_F ShapeBounds(const GlassParams& p)
 {
-    // The shader runs only over the shape's bounds and its shadow (a tall
-    // popup with a few cards would otherwise shade every pixel per card).
     float l = p.shapeL, t = p.shapeT - p.waveHeight, r = p.shapeR, b = p.shapeB;
     if (p.tailHeight > 0)
         b += p.tailHeight;
@@ -81,13 +80,31 @@ D3D11_RECT ShapeScissorRect(const GlassParams& p, int w, int h)
         return D2D1::Point2F(u * p.fromArea._11 + v * p.fromArea._12, u * p.fromArea._21 + v * p.fromArea._22);
     };
     const auto a = toArea(l, t), c = toArea(r, b);
-    l = std::min(a.x, c.x);
-    t = std::min(a.y, c.y);
-    r = std::max(a.x, c.x);
-    b = std::max(a.y, c.y);
+    return D2D1::RectF(std::min(a.x, c.x), std::min(a.y, c.y), std::max(a.x, c.x), std::max(a.y, c.y));
+}
+
+D3D11_RECT ShapeScissorRect(const GlassParams& p, int w, int h)
+{
+    // The shader runs only over the shape's bounds and its shadow (a tall
+    // popup with a few cards would otherwise shade every pixel per card).
+    const D2D1_RECT_F r = ShapeBounds(p);
     const float m = 2 * std::max(p.inset, 1.f) + 2; // the shadow has faded out by then
-    return {LONG(std::max(0.f, std::floor(l - m))), LONG(std::max(0.f, std::floor(t - m))), LONG(std::min(float(w), std::ceil(r + m))),
-            LONG(std::min(float(h), std::ceil(b + m)))};
+    return {LONG(std::max(0.f, std::floor(r.left - m))), LONG(std::max(0.f, std::floor(r.top - m))), LONG(std::min(float(w), std::ceil(r.right + m))),
+            LONG(std::min(float(h), std::ceil(r.bottom + m)))};
+}
+
+// A piece of glass beside others, not on top of one: its wide shadow belongs under all of them.
+bool StandsApart(std::span<const GlassParams> shapes, size_t index)
+{
+    if (shapes.size() < 2 || shapes[index].shadowSigma <= 0 || shapes[index].shadow <= 0)
+        return false;
+    const D2D1_RECT_F a = ShapeBounds(shapes[index]);
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        const D2D1_RECT_F b = ShapeBounds(shapes[i]);
+        if (i != index && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)
+            return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -723,16 +740,22 @@ void GlassRenderer::RenderGlassShapes(ID3D11RenderTargetView* target, std::span<
     ctx->PSSetShaderResources(0, 1, &srv);
     ID3D11SamplerState* s = sampler_.get();
     ctx->PSSetSamplers(0, 1, &s);
-    for (const auto& p : shapes) {
+    auto draw = [&](GlassParams p, float layer) {
         const bool basic = p.partCount < 0.5f && p.tailHeight <= 0 && p.waveHeight <= 0;
         ctx->PSSetShader(basic ? basicPs_.get() : ps_.get(), nullptr, 0);
         const D3D11_RECT sc = ShapeScissorRect(p, w_, h_);
         if (sc.right <= sc.left || sc.bottom <= sc.top)
-            continue;
+            return;
+        p.layer = layer;
         ctx->RSSetScissorRects(1, &sc);
         ctx->UpdateSubresource(cb_.get(), 0, nullptr, &p, 0, 0);
         ctx->Draw(3, 0);
-    }
+    };
+    for (size_t i = 0; i < shapes.size(); ++i)
+        if (StandsApart(shapes, i))
+            draw(shapes[i], 1);
+    for (size_t i = 0; i < shapes.size(); ++i)
+        draw(shapes[i], StandsApart(shapes, i) ? 2.f : 0.f);
     ctx->RSSetState(nullptr);
     ID3D11ShaderResourceView* none[2] = {};
     ctx->PSSetShaderResources(0, 2, none);
