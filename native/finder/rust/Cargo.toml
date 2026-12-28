@@ -1,0 +1,19 @@
+[package]
+name = "finder_metadata"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "metadata.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+rayon = "1.11"
+sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+walkdir = "2.5"
+
+[profile.release]
+panic = "abort"

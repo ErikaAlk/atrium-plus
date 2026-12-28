@@ -38,9 +38,11 @@ struct Follow {
     float value = 0;
     double lastMs = 0;
     bool moving = false;
+    bool targetOn = false;
     float Step(bool on, double nowMs)
     {
-        const double dt = lastMs > 0 ? std::clamp(nowMs - lastMs, 0.0, 100.0) : 0;
+        const double dt = lastMs > 0 && targetOn == on ? std::max(0.0, nowMs - lastMs) : 0;
+        targetOn = on;
         lastMs = nowMs;
         const float target = on ? 1.f : 0.f;
         value = Approach(value, target, dt, on ? kHoverIn : kHoverOut);

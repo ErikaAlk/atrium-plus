@@ -6,6 +6,7 @@
 #include "desktop_backdrop.h"
 #include "glass_panel.h"
 #include "glass_renderer.h"
+#include "glass_tone.h"
 #include "gpu.h"
 
 #include <windows.h>
@@ -14,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace atrium {
@@ -23,6 +25,9 @@ namespace atrium {
 // ink again below 0.42. Light grey windows (0.5..0.65) used to keep white text.
 inline constexpr float kDarkInkAbove = 0.50f;
 inline constexpr float kLightInkBelow = 0.42f;
+// macOS 的深色菜单与聚焦搜索在任何背景上都用浅色字，曲线峰值约 0.51；调高透明度使玻璃更亮时才换深色字。
+inline constexpr float kRegularDarkInkAbove = 0.56f;
+inline constexpr float kRegularLightInkBelow = 0.52f;
 
 inline constexpr double kBackupIdleIntervalMs = 250.0;
 inline constexpr double kBackupActiveIntervalMs = 100.0;
@@ -49,9 +54,13 @@ inline DWORD ComputeIdleWaitTimeoutMs(bool anyScreenPaused, bool desktopBackdrop
     return desktopBackdropPending ? 1000 : INFINITE;
 }
 
-GlassParams ParamsFor(const Settings& s, float scale, float insetDip = 14.f, MaterialSurface surface = MaterialSurface::Global);
-float GlassLuma(const Settings& s, float backdrop, MaterialSurface surface = MaterialSurface::Global);
-void PanelParams(const Settings& s, float scale, const GlassPanel& p, std::vector<GlassParams>& out);
+GlassParams ParamsFor(const Settings& s, float scale, float insetDip = 14.f, MaterialSurface surface = MaterialSurface::Global,
+                      GlassScene scene = GlassScene::Dock, bool dark = GlassDark());
+float GlassLuma(const Settings& s, float backdrop, MaterialSurface surface = MaterialSurface::Global, GlassScene scene = GlassScene::Dock,
+                bool dark = GlassDark());
+// light：浅色玻璃所占比例，0 为深色、1 为浅色，切换途中取中间值。
+void PanelParams(const Settings& s, float scale, const GlassPanel& p, float light, std::vector<GlassParams>& out);
+GlassParams BlendLook(const GlassParams& dark, const GlassParams& light, float amount);
 
 inline bool PanelHasVisibleGlass(const GlassPanel& p)
 {
@@ -110,8 +119,6 @@ private:
         PanelState& operator=(const PanelState&) = delete;
         HWND hwnd; // frame/ink records leave with the layer, including device resets
         std::unique_ptr<GlassRenderer> renderer;
-        unsigned pop = 0;
-        bool popOpen = true;
         bool ready = false;   // presented once (the popup was told)
         unsigned shown = 0;   // GlassPanel::shown that `ready` was for
         unsigned presentedGen = 0;
@@ -123,6 +130,7 @@ private:
         // Presents of an animation, logged when it ends (smoothness checks).
         double burstStart = 0, burstLast = 0, burstGap = 0;
         int burstFrames = 0;
+        int popPhase = 0; // 1 opening, -1 closing
         // Why it was drawn again, during the burst: moved or resized, a new desktop
         // picture, what is under it changed (readback), its parameters changed.
         int burstMoved = 0, burstDesktop = 0, burstReadback = 0, burstParams = 0;
@@ -134,6 +142,12 @@ private:
         double inkBackdropMs = -1e9;
         uint64_t drawnTick = 0; // the compositor frame it was last drawn in
         bool dark = false;
+        std::optional<bool> glassDark; // 由背后画面决定的玻璃深浅，首次读到亮度前为空
+        InkFade light;                 // 浅色玻璃的比例
+        std::optional<Readback> readback; // 最近一次背后画面的亮度，文字颜色或材质改变时重新使用
+        std::wstring inkTextColor;        // 上次计算时的文字颜色与材质
+        Material inkMaterial;
+        unsigned inkGen = 0; // 上次计算时的面板版本，卡片展开或收起后重新计算
         InkGrid grid;         // ink region by region (published for the popup)
         std::vector<GlassParams> params;
     };
@@ -153,12 +167,12 @@ private:
     StepResult AcquirePanelCaptures(const std::vector<GlassPanel>& panels);
     StepResult SeedStaticSecondaryCapture(HMONITOR monitor, PanelCapture& extra, bool hasVisiblePanel);
     void FlushIdleBursts(double now);
+    static void FinishBurst(PanelState& ps);
     StepResult RenderSinglePanel(const GlassPanel& p, const Settings& settings, RECT monitorRect, float barScale, ID3D11Texture2D* source,
                                  float primarySdrWhiteScale, uint64_t tick, double now, bool& moving, bool& gpuSubmitted);
     void UpdatePanelBackdrop(PanelState& ps, const GlassPanel& p, ID3D11Texture2D* source, float primarySdrWhiteScale, RECT monitorRect, double now, bool moved,
                              bool changed, bool& newDesktop, bool& moving, bool& gpuSubmitted);
-    void UpdatePanelInk(PanelState& ps, HWND hwnd, const Settings& settings, MaterialSurface surface, float panelScale, int w, int h, double now, bool& changed,
-                        bool& under);
+    void UpdatePanelInk(PanelState& ps, const GlassPanel& p, const Settings& settings, float panelScale, int w, int h, double now, bool& changed, bool& under);
     void RecordPanelPresent(PanelState& ps, const GlassPanel& p, int w, int h, double now, double t0, double created, double t1, bool moved, bool newDesktop,
                             bool under, bool same);
 
@@ -178,6 +192,7 @@ private:
     double panelMovedMs_ = -1e9;
     double keptMs_ = -1e9;
     double slowLogged_ = -1e9;
+    double heldLogged_ = -1e9;
     bool inkDue_ = false;
     bool desktopPaused_ = false;
     bool hasActiveDesktopPanel_ = false;

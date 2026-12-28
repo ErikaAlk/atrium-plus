@@ -740,12 +740,15 @@ void Canvas::EndFade() { d2d_->PopLayer(); }
 void Canvas::Clip(D2D1_RECT_F r) { d2d_->PushAxisAlignedClip(Px(r), D2D1_ANTIALIAS_MODE_ALIASED); }
 void Canvas::Unclip() { d2d_->PopAxisAlignedClip(); }
 
-void Canvas::MaskRounded(D2D1_RECT_F r, float radius)
+void Canvas::MaskRounded(D2D1_RECT_F r, float radius) { MaskRounded(r, radius, D2D1_COMPOSITE_MODE_DESTINATION_IN); }
+
+void Canvas::MaskRounded(D2D1_RECT_F r, float radius, D2D1_COMPOSITE_MODE mode, float opacity)
 {
     const auto p = Px(r);
     const float rp = radius * scale;
     const auto& old = s_.roundedMaskRect_;
-    if (!s_.roundedMask_ || old.left != p.left || old.top != p.top || old.right != p.right || old.bottom != p.bottom || s_.roundedMaskRadius_ != rp) {
+    if (!s_.roundedMask_ || old.left != p.left || old.top != p.top || old.right != p.right || old.bottom != p.bottom || s_.roundedMaskRadius_ != rp ||
+        s_.roundedMaskOpacity_ != opacity * alpha_) {
         winrt::com_ptr<ID2D1CommandList> mask;
         if (FAILED(d2d_->CreateCommandList(mask.put())))
             return;
@@ -755,7 +758,7 @@ void Canvas::MaskRounded(D2D1_RECT_F r, float radius)
         d2d_->GetTransform(&transform);
         d2d_->SetTarget(mask.get());
         d2d_->SetTransform(D2D1::Matrix3x2F::Identity());
-        if (ID2D1SolidColorBrush* maskBrush = Brush(D2D1::ColorF(1, 1, 1, 1)))
+        if (ID2D1SolidColorBrush* maskBrush = Brush(D2D1::ColorF(1, 1, 1, opacity)))
             FillContinuousRect(d2d_, p, rp, maskBrush);
         d2d_->SetTarget(target.get());
         d2d_->SetTransform(transform);
@@ -764,8 +767,9 @@ void Canvas::MaskRounded(D2D1_RECT_F r, float radius)
         s_.roundedMask_ = std::move(mask);
         s_.roundedMaskRect_ = p;
         s_.roundedMaskRadius_ = rp;
+        s_.roundedMaskOpacity_ = opacity * alpha_;
     }
-    d2d_->DrawImage(s_.roundedMask_.get(), nullptr, nullptr, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_DESTINATION_IN);
+    d2d_->DrawImage(s_.roundedMask_.get(), nullptr, nullptr, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, mode);
 }
 
 void Canvas::Continue() { s_.frameWanted_ = true; }

@@ -16,6 +16,8 @@
 #include "render/music_bars.h"
 #include "ui/widget_faces.h"
 
+#include <algorithm>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -24,6 +26,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace atrium {
@@ -92,6 +95,8 @@ bool SeedMissingWidgetDisplays(std::vector<WidgetRecord>& widgets, std::vector<s
 WidgetDropTarget ResolveWidgetDropTarget(const std::vector<WidgetDisplay>& activeDisplays, const std::wstring& sourceDisplay, int sourceCol, int sourceRow,
                                          WidgetSize size, RECT droppedRect, POINT releasePoint, bool onRight, const std::vector<WidgetPlacement>& occupied);
 
+enum class WidgetAddResult { Disabled, Added, NoRoom, Unreadable, SaveFailed };
+
 class DesktopWidgets {
 public:
     explicit DesktopWidgets(HINSTANCE instance);
@@ -109,8 +114,7 @@ public:
     void SetLocation(const WidgetLocationConfig& location);
     // A language change: the weather's labels are fetched, so fetch them again and repaint.
     void ReloadLanguage();
-    // Adds a widget in the first free place on `displayId` (or pending widget-menu target / desktop display); false when there is no room.
-    bool Add(WidgetKind kind, WidgetSize size, const std::wstring& displayId = {});
+    WidgetAddResult Add(WidgetKind kind, WidgetSize size, const std::wstring& displayId = {});
     void ClearAddTarget();
     void OnShellRestart();
     static bool ParseNames(const std::wstring& kind, const std::wstring& size, WidgetKind& outKind, WidgetSize& outSize);
@@ -147,7 +151,8 @@ private:
     bool AddLoadedWidget(WidgetKind kind, WidgetSize size, int col, int row, const std::wstring& display, const WidgetContent& content);
     bool LoadFromJson(const std::wstring& text);
     void LoadDefaults();
-    void Save() const;
+    bool Save(bool adding = false);
+    bool CommitDraft();
     void SaveSoon(); // while typing
     Widget& Create(WidgetKind kind, WidgetSize size, int col, int row, const std::wstring& display);
     bool Has(const Widget* w) const;
@@ -251,6 +256,8 @@ private:
     HWND topmostFloor_ = nullptr; // dedicated invisible 0x0 topmost-band anchor
     HWINEVENTHOOK hook_ = nullptr, minHook_ = nullptr, showHook_ = nullptr, uncloakHook_ = nullptr;
     bool enabled_ = false;
+    bool layoutLoaded_ = false;
+    std::wstring savedLayout_, draftText_, pendingLayout_;
     bool onRight_ = false;
     bool allDisplays_ = false;
     std::wstring desktopDisplayId_;

@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -28,21 +27,21 @@ internal sealed record GlassMaterial(string Preset, double Transparency, double 
 // Mirrors native/core/settings.h (same keys, ranges and presets). Lengths in DIP.
 internal sealed partial class BarSettings
 {
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 3;
 
     // The surfaces' own materials in settings.json, by MaterialSurface (kMaterialKeys).
     public static readonly string?[] MaterialKeys = [null, "materialTaskbar", "materialStart", "materialLaunchpad", "materialSpotlight", "materialWidgets"];
 
     public string Preset { get; set; } = "liquid";
-    public double Transparency { get; set; } = 0.95;
+    public double Transparency { get; set; } = 0.75;
     public double CornerRadius { get; set; } = 30;
-    public double Blur { get; set; } = 0.50;
-    public double Refraction { get; set; } = 30;
-    public double Edge { get; set; } = 24;
-    public double Dispersion { get; set; } = 0.30;
-    public double Highlight { get; set; } = 0.80;
+    public double Blur { get; set; } = 0.22;
+    public double Refraction { get; set; } = 20;
+    public double Edge { get; set; } = 11;
+    public double Dispersion { get; set; }
+    public double Highlight { get; set; } = 1.0;
     public double Shadow { get; set; } = 0.30;
-    public uint Tint { get; set; } = 0xFFFFFF;
+    public uint Tint { get; set; } = 0x979797;
     // Their own materials, by MaterialSurface; null: the global one above (Global's is always null).
     public GlassMaterial?[] Materials { get; set; } = new GlassMaterial?[MaterialKeys.Length];
     public double Width { get; set; } = 1200;
@@ -196,6 +195,7 @@ internal sealed partial class BarSettings
     public string WidgetLocationCoords { get; set; } = "";
     public string WidgetLocationTimezone { get; set; } = "";
     public bool HideTaskbar { get; set; } = true;      // the system taskbar is hidden while Atrium runs
+    public bool Finder { get; set; }
     public bool HideTaskbarKeepWindow { get; set; }    // hidden by an empty window region, the window kept visible
     public bool GenieMinimize { get; set; }            // windows minimize into their bar icon with the genie effect
     public string GenieSpeed { get; set; } = "normal"; // fastest | fast | normal | slow
@@ -212,19 +212,21 @@ internal sealed partial class BarSettings
     // Null = the key was absent (never saved); the core then imports the Windows pins.
     public List<PinnedApp>? Pins { get; set; }
 
+    public static double BlurSigmaDip(double blur) => 32 * blur * blur;
+
     public static BarSettings Liquid() => new();
 
     public static BarSettings Frosted() => new()
     {
         Preset = "frosted",
-        Transparency = 0.80,
-        Blur = 1.0,
+        Transparency = 0.46,
+        Blur = 0.28,
         Refraction = 6,
         Edge = 10,
-        Dispersion = 0.04,
+        Dispersion = 0,
         Highlight = 0.45,
         Shadow = 0.30,
-        Tint = 0xF5F5FA,
+        Tint = 0xFDFDFD,
     };
 
     public GlassMaterial GlobalMaterial => new(Preset, Transparency, Blur, Refraction, Edge, Dispersion, Highlight, Shadow, Tint);
@@ -336,6 +338,7 @@ internal sealed partial class BarSettings
         WidgetLocationMode == o.WidgetLocationMode && WidgetLocationCountry == o.WidgetLocationCountry &&
         WidgetLocationRegion == o.WidgetLocationRegion && WidgetLocationCity == o.WidgetLocationCity &&
         WidgetLocationCoords == o.WidgetLocationCoords && WidgetLocationTimezone == o.WidgetLocationTimezone &&
+        Finder == o.Finder &&
         HideTaskbar == o.HideTaskbar && HideTaskbarKeepWindow == o.HideTaskbarKeepWindow && GenieMinimize == o.GenieMinimize && GenieSpeed == o.GenieSpeed &&
         WindowPeek == o.WindowPeek && HideBanners == o.HideBanners &&
         RemoteVisible == o.RemoteVisible && RemoteAuto == o.RemoteAuto && PauseDuringGames == o.PauseDuringGames &&
@@ -356,27 +359,7 @@ internal static class SettingsPersistence
 {
     private static readonly SemaphoreSlim WriteGate = new(1, 1);
 
-    public static void WriteAtomicText(string path, string text)
-    {
-        string full = Path.GetFullPath(path);
-        string tmp = $"{full}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            byte[] bytes = new UTF8Encoding(false).GetBytes(text);
-            using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                stream.Write(bytes, 0, bytes.Length);
-                stream.Flush(flushToDisk: true);
-            }
-            File.Move(tmp, full, overwrite: true);
-        }
-        catch
-        {
-            try { File.Delete(tmp); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            throw;
-        }
-    }
+    public static void WriteAtomicText(string path, string text) => SettingsFileSnapshot.TryWrite(path, text, null);
 
     public static bool TryBackupCorrupt(string path, int maxBackups = 3)
     {
@@ -406,69 +389,61 @@ internal static class SettingsPersistence
         return false;
     }
 
-    public static BarSettings ReadSettings(string path)
+    public static BarSettings ReadSettings(string path) =>
+        ReadSnapshot(path)?.Settings ?? throw new IOException(path);
+
+    public static SettingsFileSnapshot? ReadSnapshot(
+        string path, bool backupOnRead = true, SettingsFileSnapshot? previous = null, bool? fileExisted = null)
     {
+        using var original = SettingsFileSnapshot.OpenOriginal(path, out string? text, out bool missing);
+        if (missing) return fileExisted == true || previous?.Contents != null ? null : new(new(), null);
+        if (string.IsNullOrEmpty(text) || text[0] == '\uFEFF') return null;
         try
         {
-            if (!File.Exists(path)) return new BarSettings();
-            string text = File.ReadAllText(path, Encoding.UTF8);
-            if (text.Length == 0) return new BarSettings();
             if (JsonNode.Parse(text) is JsonObject obj)
-                return BarSettings.FromJson(obj, new());
+            {
+                double version = obj["version"] is JsonValue key && key.TryGetValue(out double v) && double.IsFinite(v) ? v : 0;
+                var parsed = BarSettings.FromJson(obj, new());
+                if (!obj.ContainsKey("hideTaskbar")) parsed.HideTaskbar = false;
+                return new(parsed, text, version);
+            }
         }
         catch (JsonException) { }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return new BarSettings(); }
-        TryBackupCorrupt(path);
-        return new BarSettings();
+        if ((previous != null || fileExisted.HasValue) && previous?.Contents != text) return null;
+        if (backupOnRead) TryBackupCorrupt(path);
+        return new(new(), text, Corrupt: true);
     }
 
     private static bool StartupDiffers(BarSettings prev, BarSettings next) =>
         prev.StartOnLogin != next.StartOnLogin || (next.StartOnLogin && prev.StartupMode != next.StartupMode);
 
     public static bool WriteSettings(
-        string path, BarSettings s, Func<string, object?[], string>? formatError = null, Func<string, bool>? backupCorrupt = null)
+        string path, BarSettings s, Func<string, object?[], string>? formatError = null, Func<string, bool>? backupCorrupt = null) =>
+        CommitSnapshot(path, s, null, formatError, backupCorrupt).StartupChanged;
+
+    internal static (SettingsFileSnapshot File, bool Conflict, bool StartupChanged) CommitSnapshot(
+        string path, BarSettings s, SettingsFileSnapshot? expected, Func<string, object?[], string>? formatError = null,
+        Func<string, bool>? backupCorrupt = null)
     {
         WriteGate.Wait();
         try
         {
-            bool startupChanged = StartupDiffers(new BarSettings(), s);
-            if (File.Exists(path))
+            SettingsFileSnapshot ReadCurrent() =>
+                ReadSnapshot(path, backupOnRead: false, previous: expected) ?? throw new SettingsReadException(Format(formatError,
+                    "The settings file could not be read. Saving is disabled until the file can be loaded."));
+            var disk = ReadCurrent();
+            if (expected != null && disk.Contents != expected.Contents) return (disk, true, false);
+            if (disk.Version > BarSettings.CurrentVersion)
             {
-                string text = File.ReadAllText(path, Encoding.UTF8);
-                if (text.Length > 0)
-                {
-                    JsonObject? obj = null;
-                    try { obj = JsonNode.Parse(text) as JsonObject; }
-                    catch (JsonException) { }
-                    if (obj == null)
-                    {
-                        bool backedUp = backupCorrupt != null ? backupCorrupt(path) : TryBackupCorrupt(path);
-                        if (!backedUp)
-                        {
-                            throw new IOException(Format(
-                                formatError,
-                                "Could not back up corrupt settings file {0} before saving; original file was kept.",
-                                path));
-                        }
-                    }
-                    else
-                    {
-                        if (obj["version"] is JsonValue verNode && verNode.TryGetValue(out double ver) &&
-                            double.IsFinite(ver) && ver > BarSettings.CurrentVersion)
-                        {
-                            throw new IOException(Format(
-                                formatError,
-                                "Could not save {0}: settings file uses a newer format version (v{1} > v{2}). Update Atrium before saving.",
-                                path, ver, BarSettings.CurrentVersion));
-                        }
-                        startupChanged = StartupDiffers(BarSettings.FromJson(obj, new()), s);
-                    }
-                }
+                throw new IOException(Format(formatError,
+                    "Could not save {0}: settings file uses a newer format version (v{1} > v{2}). Update Atrium Plus before saving.",
+                    path, disk.Version, BarSettings.CurrentVersion));
             }
-            string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            WriteAtomicText(path, s.ToJson().ToJsonString());
-            return startupChanged;
+            if (disk.Corrupt && !(backupCorrupt != null ? backupCorrupt(path) : TryBackupCorrupt(path)))
+                throw new IOException(Format(formatError, "Could not back up corrupt settings file {0} before saving; original file was kept.", path));
+            string json = s.ToJson().ToJsonString();
+            if (!SettingsFileSnapshot.TryWrite(path, json, disk)) return (ReadCurrent(), true, false);
+            return (new(s, json, BarSettings.CurrentVersion), false, StartupDiffers(disk.Settings, s));
         }
         finally
         {

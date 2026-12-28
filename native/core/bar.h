@@ -104,6 +104,7 @@ public:
 
     // UI thread only.
     void Apply(const Settings& s);
+    void Apply(const Settings& s, const std::vector<TaskItem>& items, const std::vector<DisplayInfo>& displays, bool refresh, bool workAreaOnly);
     void SetItems(std::vector<TaskItem> items);
     void Relayout();
     // Topology, resolution or work-area changed. A work area alone (Windows' taskbar shown or
@@ -112,7 +113,7 @@ public:
     void RestartCapture()
     {
         ++displayGeneration_;
-        Publish(false);
+        Publish();
     }
     void OnTaskbarCreated();
     bool DesktopBackdropPaused() const { return desktopBackdropPaused_.load(std::memory_order_acquire); }
@@ -124,6 +125,7 @@ public:
     // bar goes now, with it, rather than show again for a moment once it lands. For `ms`, then as usual.
     void ExpectCover(UINT ms);
     const std::vector<TaskItem>& Items() const { return items_; }
+    const std::optional<std::vector<PinnedApp>>& DisplayedPins() const { return settings_.pins; }
     void SetVisible(bool visible);
     bool Visible() const { return visible_; }
     // On screen now: module on and not slid away for auto-hide (the bubble
@@ -206,8 +208,8 @@ public:
     // The overflow entry: apps that did not fit, in bar order.
     std::function<void(const std::vector<std::wstring>& keys, RECT anchor)> onOverflow;
     // Drag and drop of an app to visible position `toIndex` (0-based, in the
-    // list without the dragged item). The bar already shows the new order.
-    std::function<void(const std::wstring& key, int toIndex)> onReorder;
+    // list without the dragged item). Accept the change before updating the visible order.
+    std::function<bool(const std::wstring& key, int toIndex)> onReorder;
     // Files dragged from Explorer: hovering an app brings it to the front,
     // dropping opens the files with it.
     std::function<void(const std::wstring& key)> onFileDragHover;
@@ -248,7 +250,7 @@ private:
     static constexpr float kTooltipTailH = design::kControlTooltipTail, kTooltipTailHalfW = design::kSpaceM, kTooltipTailInset = design::kSpaceS;
 
     struct Snapshot {
-        Settings settings;
+        std::shared_ptr<const Settings> settings;
         BarScene scene;
         RECT window{};     // visual window, screen px
         RECT monitor{};    // monitor rect, screen px
@@ -299,7 +301,8 @@ private:
     void HandleTouchUp(HWND h, uint32_t id, POINT pt, ULONGLONG now);
     void HandleTouchCancel(HWND h);
     void HandleTouchHold(HWND h);
-    void ReadDisplays();
+    void ReadDisplays(std::vector<DisplayInfo> displays = ConnectedDisplays());
+    void RefreshDisplays(const std::vector<DisplayInfo>& displays, bool workAreaOnly);
     struct RelayoutTarget;
     struct LayoutMetrics;
     HMONITOR ResolveRelayoutMonitor(MONITORINFO& mi);
@@ -314,9 +317,9 @@ private:
     POINT LayoutPoint(POINT client) const;
     RECT EdgeZone() const;
     std::wstring HitTest(POINT pt) const;
-    // Copies scene state to the render thread; `bar` false: only the popups'
-    // glass changed (the bar is not drawn again for it).
-    void Publish(bool bar = true);
+    // 面板或音乐单独变化时，复用任务栏场景。
+    enum class Change { Bar, Panel, Music };
+    void Publish(Change change = Change::Bar);
     void UpdateTooltips();   // refreshes the text of a visible tooltip
     void HideTooltip();
     void ShowTooltip();      // above the hovered item, after a short delay
@@ -392,6 +395,7 @@ private:
     D2D1_SIZE_F tooltipSize_{};
     float tooltipTailX_ = 0;
     Settings settings_;
+    bool settingsChanged_ = true;
     std::vector<TaskItem> items_;
     std::vector<TaskItem> allItems_; // unfiltered task model, shared by every display
     bool filterTasks_ = false;

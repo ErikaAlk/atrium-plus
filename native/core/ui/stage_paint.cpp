@@ -265,7 +265,9 @@ bool StageManager::StepFlight(Canvas& c, Flight& f)
     if (!f.toStrip && t >= kRestoreAt && !f.restored) {
         f.restored = true;
         restoring_[f.window] = GetTickCount64();
-        EnqueueAction({f.activate ? Action::Kind::Activate : Action::Kind::ShowQuietly, f.window});
+        Action action{f.activate ? Action::Kind::Activate : Action::Kind::ShowQuietly, f.window};
+        action.owner = f.restoreOwner;
+        EnqueueAction(action);
     }
     const double over = f.elapsed - kFlightMs - kFlightHoldMs;
     if (!f.toStrip && over > 0)
@@ -300,7 +302,8 @@ void StageManager::PaintFlights(Canvas& c)
         }
         // Up again: its own animations back, unless minimizing it on the stage sends its picture
         // into the strip (then it stays without, and is looked at as the stage's from now).
-        if (!it->toStrip && minimizeToStrip_ && enabled_ && !IsIconic(it->window)) {
+        if (!it->toStrip && minimizeToStrip_ && enabled_ && it->restoreOwner == StageWindowOwner(it->window) && IsWindowVisible(it->window) &&
+            !IsIconic(it->window)) {
             RECT r{};
             if (FAILED(DwmGetWindowAttribute(it->window, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r))))
                 GetWindowRect(it->window, &r);

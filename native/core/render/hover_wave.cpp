@@ -36,13 +36,16 @@ bool HoverWave::Update(const BarScene& scene, double dtMs)
     const bool hoverRise = hovering && !(above && scene.earlyRise);
     mag_ = std::max(1.f, scene.magnify);
     range_ = std::max(1.f, scene.magnifyRange);
-    if (hoverMagnify || hoverRise)
-        centre_ = scene.pointerX;
-    else if (scene.nearX >= 0)
-        centre_ = scene.nearX;
+    const float previousCentre = centre_;
+    const float target = hoverMagnify || hoverRise ? scene.pointerX : scene.nearX;
+    if (target >= 0) {
+        centre_ = amount_ == 0 && rise_ == 0 ? target : motion::Approach(centre_, target, dtMs, motion::kHoverIn);
+        if (std::fabs(target - centre_) < 0.25f * scene.scale)
+            centre_ = target;
+    }
     const float amount = Approach(amount_, hoverMagnify || scene.nearMagnify ? 1.f : 0.f, dtMs);
     const float rise = Approach(rise_, hoverRise || scene.nearRise ? 1.f : 0.f, dtMs);
-    const bool moving = amount != amount_ || rise != rise_;
+    const bool moving = amount != amount_ || rise != rise_ || previousCentre != centre_;
     amount_ = amount;
     rise_ = rise;
     return moving;

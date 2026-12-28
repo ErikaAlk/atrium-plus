@@ -13,9 +13,13 @@ set(shader_out ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 file(MAKE_DIRECTORY ${shader_out})
 set(shader_headers)
 function(atrium_shader source profile entry variable header)
+    if(source STREQUAL "glass.hlsl" AND profile STREQUAL "ps_5_0")
+        # Preserve floating-point evaluation order in the glass reconstruction.
+        set(shader_math /Gis)
+    endif()
     add_custom_command(
         OUTPUT ${shader_out}/${header}
-        COMMAND ${ATRIUM_FXC} /nologo /O3 /WX /T ${profile} /E ${entry} /Vn ${variable} /Fh ${shader_out}/${header} ${shader_dir}/${source}
+        COMMAND ${ATRIUM_FXC} /nologo /O3 /WX ${shader_math} /T ${profile} /E ${entry} /Vn ${variable} /Fh ${shader_out}/${header} ${shader_dir}/${source}
         DEPENDS ${shader_dir}/${source}
         COMMENT "fxc ${source} ${entry}"
         VERBATIM)
@@ -24,12 +28,14 @@ endfunction()
 atrium_shader(glass.hlsl vs_5_0 VS g_GlassVS glass_vs.h)
 atrium_shader(glass.hlsl ps_5_0 PS g_GlassPS glass_ps.h)
 atrium_shader(glass.hlsl ps_5_0 PSBasic g_GlassBasicPS glass_basic_ps.h)
-atrium_shader(compare.hlsl cs_5_0 CS g_CompareCS compare_cs.h)
+atrium_shader(compare.hlsl cs_5_0 CSChanged g_CompareCS compare_cs.h)
 atrium_shader(backdrop_edge.hlsl ps_5_0 PS g_BackdropEdgePS backdrop_edge_ps.h)
+atrium_shader(backdrop_reduce.hlsl ps_5_0 PS g_BackdropReducePS backdrop_reduce_ps.h)
 atrium_shader(backdrop_hdr.hlsl ps_5_0 PS g_BackdropHdrPS backdrop_hdr_ps.h)
 atrium_shader(genie.hlsl vs_5_0 VS g_GenieVS genie_vs.h)
 atrium_shader(genie.hlsl ps_5_0 PS g_GeniePS genie_ps.h)
 add_custom_target(atrium_shaders DEPENDS ${shader_headers})
+set_property(SOURCE render/glass_renderer.cpp APPEND PROPERTY OBJECT_DEPENDS "${shader_headers}")
 
 add_library(atrium_core_lib STATIC
     app_menus.cpp
@@ -66,6 +72,7 @@ add_library(atrium_core_lib STATIC
     shell/task_model_windows.cpp
     shell/app_processes.cpp
     shell/app_catalog.cpp
+    shell/app_version.cpp
     shell/system_search.cpp
     shell/system_search_scope.cpp
     shell/file_search.cpp
@@ -198,6 +205,11 @@ add_dependencies(atrium_core_lib atrium_shaders)
 # C++/WinRT headers come with the Windows SDK.
 target_include_directories(atrium_core_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} PRIVATE ${shader_out})
 target_compile_definitions(atrium_core_lib PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+if(MSVC AND CMAKE_GENERATOR MATCHES "^Visual Studio")
+    # 仅并行编译核心库，访达的 Windows Search 类型库需要单独导入。
+    target_compile_options(atrium_core_lib PRIVATE /MP4)
+    target_precompile_headers(atrium_core_lib PRIVATE <windows.h> <unknwn.h> <winrt/base.h> <algorithm> <functional> <memory> <string> <vector>)
+endif()
 if(ATRIUM_DEVELOPMENT)
     target_compile_definitions(atrium_core_lib PUBLIC ATRIUM_DEVELOPMENT)
 endif()
@@ -205,7 +217,7 @@ target_link_libraries(atrium_core_lib PUBLIC
     atrium_index
     windowsapp d3d11 dxgi dxguid dcomp d2d1 dwrite shcore user32 gdi32 shell32 ole32
     dwmapi version propsys shlwapi xmllite oleaut32 uuid imm32 powrprof wlanapi windowscodecs winhttp setupapi taskschd
-    iphlpapi pdh advapi32 comctl32 icu wbemuuid secur32 winsqlite3 bcrypt dxva2 wtsapi32)
+    iphlpapi pdh advapi32 comctl32 icu wbemuuid secur32 winsqlite3 bcrypt dxva2 wtsapi32 OneCoreUAP)
 
 add_executable(atrium_core WIN32 main.cpp app_launch.cpp app_runtime.cpp app_bars.cpp app_menubar.cpp app_handlers.cpp core.rc core.manifest)
 # build/win-x64/<Config>/Atrium.exe

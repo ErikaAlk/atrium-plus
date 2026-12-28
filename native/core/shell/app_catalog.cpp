@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <string_view>
+#include <utility>
 
 namespace atrium {
 
@@ -332,19 +333,85 @@ void AppCatalog::PruneIcons(bool sweepStale)
     cache_.Prune(loaded_, sweepStale, [&](const std::wstring& id) { return std::ranges::any_of(startPins_, [&](const auto& app) { return app.id == id; }); });
 }
 
+static void ArmPackagesWatch(HKEY key, HANDLE change)
+{
+    winrt::check_win32(RegNotifyChangeKeyValue(key, TRUE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC, change, TRUE));
+}
+
+void AppCatalog::WatchApps()
+{
+    for (const KNOWNFOLDERID* id : {&FOLDERID_Programs, &FOLDERID_CommonPrograms}) {
+        PWSTR path = nullptr;
+        const HRESULT hr = SHGetKnownFolderPath(*id, KF_FLAG_DEFAULT, nullptr, &path);
+        const std::wstring folder = SUCCEEDED(hr) ? path : L"";
+        CoTaskMemFree(path);
+        winrt::check_hresult(hr);
+        const HANDLE change =
+            FindFirstChangeNotificationW(folder.c_str(), TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        if (change == INVALID_HANDLE_VALUE)
+            winrt::throw_last_error();
+        programsChanges_.push_back(change);
+    }
+    constexpr wchar_t kPackagesKey[] = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+    winrt::check_win32(RegOpenKeyExW(HKEY_CURRENT_USER, kPackagesKey, 0, KEY_NOTIFY, &packagesKey_));
+    packagesChange_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!packagesChange_)
+        winrt::throw_last_error();
+    ArmPackagesWatch(packagesKey_, packagesChange_);
+}
+
+void AppCatalog::UnwatchApps()
+{
+    for (HANDLE change : programsChanges_)
+        FindCloseChangeNotification(change);
+    programsChanges_.clear();
+    RegCloseKey(packagesKey_);
+    packagesKey_ = nullptr;
+    CloseHandle(packagesChange_);
+    packagesChange_ = nullptr;
+}
+
+bool AppCatalog::TakeAppsChanged()
+{
+    bool changed = std::exchange(appsDirty_, false);
+    for (HANDLE change : programsChanges_) {
+        if (WaitForSingleObject(change, 0) == WAIT_OBJECT_0) {
+            changed = true;
+            if (!FindNextChangeNotification(change))
+                winrt::throw_last_error();
+        }
+    }
+    if (WaitForSingleObject(packagesChange_, 0) == WAIT_OBJECT_0) {
+        changed = true;
+        ArmPackagesWatch(packagesKey_, packagesChange_);
+    }
+    return changed;
+}
+
 void AppCatalog::RunRefresh(bool forceLayout, uint64_t layoutSeq)
 {
-    const ULONGLONG t0 = GetTickCount64();
-    std::vector<CatalogApp> apps = Enumerate();
-    StampInstalledApps(apps);
+    const bool appsChanged = TakeAppsChanged();
+    bool layoutChanged = false;
+    const bool layoutOk = RefreshStartLayout(forceLayout, layoutChanged);
+    if (!appsChanged && !layoutChanged && !forceLayout)
+        return;
+    std::vector<CatalogApp> apps;
+    std::vector<CatalogFolder> folders;
+    if (appsChanged || forceLayout) {
+        const ULONGLONG t0 = GetTickCount64();
+        apps = Enumerate();
+        StampInstalledApps(apps);
+        folders = ReadStartMenuFolders(apps);
+        Log(L"catalog: %zu apps in %llu ms", apps.size(), GetTickCount64() - t0);
+    } else {
+        std::lock_guard g(mutex_);
+        apps = apps_;
+        folders = startFolders_;
+    }
     auto startApps = apps;
     MergeSystemSearchApps(startApps, ReadSystemSearchApps());
-    Log(L"catalog: %zu apps in %llu ms", apps.size(), GetTickCount64() - t0);
-
-    const bool layoutOk = RefreshStartLayout(forceLayout);
     std::vector<CatalogFolder> pinGroups;
     std::vector<CatalogApp> pins = ResolveStartLayoutPins(apps, pinGroups);
-    std::vector<CatalogFolder> folders = ReadStartMenuFolders(apps);
     std::vector<CatalogIconEntry> iconEntries = BuildCatalogIconEntries(apps, pins);
     {
         std::lock_guard g(SharedCatalog().mutex);
@@ -353,6 +420,20 @@ void AppCatalog::RunRefresh(bool forceLayout, uint64_t layoutSeq)
     }
     {
         std::lock_guard g(mutex_);
+        if (appsChanged || forceLayout) {
+            std::map<std::wstring, const CatalogApp*> byId;
+            for (const auto& app : startApps)
+                byId.emplace(app.id, &app);
+            std::set<std::wstring> changed;
+            for (const auto& old : startApps_) {
+                const auto entry = byId.find(old.id);
+                if (entry == byId.end() || entry->second->target != old.target || entry->second->aumid != old.aumid ||
+                    entry->second->installed != old.installed || Fold(old.id).ends_with(L".lnk"))
+                    changed.insert(old.id);
+            }
+            for (auto it = cache_.icons.begin(); it != cache_.icons.end();)
+                it = changed.contains(it->first.first) ? cache_.EraseIcon(it) : std::next(it);
+        }
         apps_ = std::move(apps);
         startApps_ = std::move(startApps);
         startPins_ = std::move(pins);
@@ -380,7 +461,7 @@ void AppCatalog::RunRefresh(bool forceLayout, uint64_t layoutSeq)
         PruneIcons(true);
         QueuePrefetch();
     }
-    PostMessageW(notify_, msg_, 0, 0);
+    PostMessageW(notify_, msg_, 0, forceLayout ? 1 : 0);
 }
 
 void AppCatalog::RunIconJob(const IconKey& job)
@@ -394,8 +475,11 @@ void AppCatalog::RunIconJob(const IconKey& job)
             target = SystemSearchIconTarget(*app);
     }
     LoadShellImage(target, job.second, img);
+    bool notify = false;
     {
         std::lock_guard g(mutex_);
+        notify = std::ranges::any_of(cache_.visibleIcons, [&](const auto& icons) { return icons.contains(job); }) || cache_.aheadIcons.contains(job) ||
+                 cache_.startIds.contains(job.first);
         cache_.activeJob.reset();
         if (!img.Empty()) {
             cache_.InsertIcon(job, std::move(img));
@@ -406,13 +490,15 @@ void AppCatalog::RunIconJob(const IconKey& job)
         }
         PruneIcons();
     }
-    PostMessageW(notify_, msg_, 1, 0);
+    if (notify)
+        PostMessageW(notify_, msg_, 1, 0);
 }
 
 void AppCatalog::Worker()
 {
     // STA: shell item image factories of some handlers need it.
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    WatchApps();
     for (;;) {
         bool refresh = false, forceLayout = false;
         uint64_t layoutSeq = 0;
@@ -439,6 +525,7 @@ void AppCatalog::Worker()
         else
             RunIconJob(job);
     }
+    UnwatchApps();
     winrt::uninit_apartment();
 }
 

@@ -28,14 +28,14 @@ inline constexpr const wchar_t* kMenuBarFixedItems[] = {L"weather", L"bluetooth"
 // One glass material: what a preset sets. Settings keeps the global one in its own fields.
 struct Material {
     std::wstring preset = L"liquid"; // liquid | frosted | custom (informational)
-    double transparency = 0.95;      // 0 = fully tinted, 1 = clear glass
-    double blur = 0.50;              // 0 = sharp backdrop, 1 = fully frosted
-    double refraction = 30;          // max sample displacement at the rim
-    double edge = 24;                // width of the refracting rim
-    double dispersion = 0.30;        // relative channel spread of the refraction
-    double highlight = 0.80;
+    double transparency = 0.75;      // 0 = fully tinted, 1 = clear glass
+    double blur = 0.22;              // 0 = sharp backdrop, 1 = fully frosted
+    double refraction = 20;          // max sample displacement at the rim
+    double edge = 11;                // width of the refracting rim
+    double dispersion = 0;           // relative channel spread of the refraction
+    double highlight = 1.0;
     double shadow = 0.30;
-    uint32_t tint = 0xFFFFFF; // 0xRRGGBB
+    uint32_t tint = 0x979797; // 0xRRGGBB
     bool operator==(const Material&) const = default;
 };
 
@@ -47,20 +47,21 @@ inline constexpr size_t kMaterialSurfaces = 6;
 inline constexpr const wchar_t* kMaterialKeys[kMaterialSurfaces] = {
     nullptr, L"materialTaskbar", L"materialStart", L"materialLaunchpad", L"materialSpotlight", L"materialWidgets"};
 
-struct Settings {
-    static constexpr int kVersion = 2; // 2: Windows notifications on by default (v1 files are migrated)
+inline double BlurSigmaDip(double blur) { return 32 * blur * blur; }
 
-    // Material (presets change only these). Liquid follows macOS Liquid Glass:
-    // nearly clear centre, strong lensing over a wide rim, visible dispersion.
+struct Settings {
+    static constexpr int kVersion = 3; // v3 使用 macOS 27 实测的液态和磨砂预设。
+
+    // 全局材质与分区材质使用相同的液态预设。
     std::wstring preset = L"liquid"; // liquid | frosted | custom (informational)
-    double transparency = 0.95;      // 0 = fully tinted, 1 = clear glass
-    double blur = 0.50;              // 0 = sharp backdrop, 1 = fully frosted
-    double refraction = 30;          // max sample displacement at the rim
-    double edge = 24;                // width of the refracting rim
-    double dispersion = 0.30;        // relative channel spread of the refraction
-    double highlight = 0.80;
+    double transparency = 0.75;      // 0 = fully tinted, 1 = clear glass
+    double blur = 0.22;              // 0 = sharp backdrop, 1 = fully frosted
+    double refraction = 20;          // max sample displacement at the rim
+    double edge = 11;                // width of the refracting rim
+    double dispersion = 0;           // relative channel spread of the refraction
+    double highlight = 1.0;
     double shadow = 0.30;
-    uint32_t tint = 0xFFFFFF;        // 0xRRGGBB
+    uint32_t tint = 0x979797;        // 0xRRGGBB
     // Their own materials, by MaterialSurface; none: the global one above (Global's is always none).
     std::array<std::optional<Material>, kMaterialSurfaces> materials;
 
@@ -219,6 +220,7 @@ struct Settings {
     std::wstring widgetLocationTimezone; // Windows TimeZoneKeyName (e.g. "China Standard Time")
     // Windows' own shell (shell/system_chrome.h): put back when turned off or on exit.
     bool hideTaskbar = true;         // the system taskbar is hidden while Atrium runs (a new installation's default)
+    bool finder = false;
     bool hideTaskbarKeepWindow = false; // hidden by an empty window region, the window kept visible (floating tools, #153)
     bool genieMinimize = false;      // windows minimize into their bar icon with the genie effect
     std::wstring genieSpeed = L"normal"; // fastest | fast | normal | slow
@@ -247,7 +249,7 @@ struct Settings {
     static bool FromJson(const std::wstring& text, const Settings& base, Settings& out);
 };
 
-enum class SettingsFileState { Missing, Valid, Corrupt, FutureVersion };
+enum class SettingsFileState { Missing, Valid, Corrupt, FutureVersion, Unreadable };
 
 // %LOCALAPPDATA%\Atrium (or --data-dir in development builds)
 bool ParseDataDirArgument(const std::vector<std::wstring>& args, std::wstring& outDir, bool& specified);

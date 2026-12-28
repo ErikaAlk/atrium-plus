@@ -34,6 +34,13 @@ inline std::wstring ModulePath(HMODULE module = nullptr)
     }
 }
 
+inline std::wstring ExeDirectory()
+{
+    const std::wstring path = ModulePath();
+    const size_t slash = path.find_last_of(L'\\');
+    return slash == std::wstring::npos ? std::wstring{} : path.substr(0, slash);
+}
+
 inline std::wstring ProcessImagePath(HANDLE process)
 {
     if (!process)

@@ -53,7 +53,7 @@ int StartMenu::ParseIndex(const std::wstring& id, size_t prefix) { return Index(
 // again is new again.
 void StartMenu::SyncWindowsPins()
 {
-    if (!layout_.custom || !catalog_.Loaded() || pins_.empty())
+    if ((pendingSync_.on && pendingSync_.pins) || !layout_.custom || !catalog_.Loaded() || pins_.empty())
         return; // no complete list of the Windows pins (the export can fail): nothing to compare
     std::vector<std::wstring> now;
     now.reserve(pins_.size());
@@ -140,44 +140,6 @@ void StartMenu::BuildCustomTiles(const std::map<std::wstring, const CatalogApp*>
     }
 }
 
-void StartMenu::Rebuild()
-{
-    const std::wstring openKey = folder_ >= 0 && folder_ < int(tiles_.size()) ? tiles_[size_t(folder_)].key : L"";
-    std::map<std::wstring, const CatalogApp*> known;
-    for (const CatalogApp& a : apps_)
-        known.emplace(a.id, &a);
-    for (const CatalogApp& a : pins_)
-        known.emplace(a.id, &a);
-    SyncWindowsPins();
-    tiles_.clear();
-    if (!layout_.custom)
-        BuildDefaultTiles();
-    else
-        BuildCustomTiles(known);
-    std::vector<std::wstring> ids;
-    for (const Tile& t : tiles_) {
-        // A folder's apps are read ahead with the tiles': opening it must find them there.
-        if (!t.folder) {
-            ids.push_back(t.key);
-            continue;
-        }
-        for (const CatalogApp& a : t.apps)
-            ids.push_back(a.id);
-    }
-    catalog_.SetStartIds(std::move(ids));
-    folder_ = -1;
-    for (size_t i = 0; i < tiles_.size() && !openKey.empty(); ++i)
-        if (tiles_[i].key == openKey)
-            folder_ = int(i);
-    if (folder_ < 0)
-        folderClosing_ = naming_ = false;
-    if (allApps_)
-        list_ = AllApps();
-    if (!query_.empty())
-        results_ = Results();
-    page_ = std::clamp(page_, 0, Pages() - 1);
-}
-
 std::vector<StartMenu::Row> StartMenu::Results() const
 {
     std::vector<Row> out;
@@ -233,6 +195,7 @@ void StartMenu::SetPage(int page)
     page = std::clamp(page, 0, Pages() - 1);
     if (page == page_)
         return;
+    ClearItemHits();
     page_ = page;
     if (sel_ >= 0 && sel_ / PerPage() != page_ && !Listing())
         sel_ = -1;

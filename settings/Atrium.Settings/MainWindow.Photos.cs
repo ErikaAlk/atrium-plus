@@ -61,6 +61,8 @@ public sealed partial class MainWindow
         if (tag == Photo.Selected) { ThawAllBut(null); return; }
         await FreezeAsync("hero", HeroFrame, 1, selection, expectedGeneration);
         if (selection != _photoSelection) return;
+        await FreezeAsync("finder", FinderFrame, 1, selection, expectedGeneration);
+        if (selection != _photoSelection) return;
         await FreezeAsync("notify", NotifyStage, 1, selection, expectedGeneration);
         if (selection != _photoSelection) return;
         await FreezeAsync("widgets", WidgetStage, 1, selection, expectedGeneration);
@@ -71,6 +73,7 @@ public sealed partial class MainWindow
         if (selection != _photoSelection || _session.Closed) return;
         if (!Photo.Select(tag)) { ThawAllBut(null); return; }
         EnsureSharedPhoto();
+        if (FinderFrame.Visibility == Visibility.Visible) ShowFinderPreview();
         PhotoChanged?.Invoke();
         UpdateHero();
         // Never keep a snapshot up for long, whatever happens to the decode.

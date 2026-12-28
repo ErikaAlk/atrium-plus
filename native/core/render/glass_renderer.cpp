@@ -8,6 +8,7 @@
 #include "glass_vs.h"
 #include "backdrop_edge_ps.h"
 #include "backdrop_hdr_ps.h"
+#include "backdrop_reduce_ps.h"
 #include "../motion.h"
 
 #include <algorithm>
@@ -57,10 +58,9 @@ void SpringTo(IDCompositionAnimation* a, const motion::Spring& spring, float fro
     a->End(length, to);
 }
 
-D3D11_RECT ShapeScissorRect(const GlassParams& p, int w, int h)
+// The glass of one shape without its shadow, in window px.
+D2D1_RECT_F ShapeBounds(const GlassParams& p)
 {
-    // The shader runs only over the shape's bounds and its shadow (a tall
-    // popup with a few cards would otherwise shade every pixel per card).
     float l = p.shapeL, t = p.shapeT - p.waveHeight, r = p.shapeR, b = p.shapeB;
     if (p.tailHeight > 0)
         b += p.tailHeight;
@@ -80,13 +80,31 @@ D3D11_RECT ShapeScissorRect(const GlassParams& p, int w, int h)
         return D2D1::Point2F(u * p.fromArea._11 + v * p.fromArea._12, u * p.fromArea._21 + v * p.fromArea._22);
     };
     const auto a = toArea(l, t), c = toArea(r, b);
-    l = std::min(a.x, c.x);
-    t = std::min(a.y, c.y);
-    r = std::max(a.x, c.x);
-    b = std::max(a.y, c.y);
+    return D2D1::RectF(std::min(a.x, c.x), std::min(a.y, c.y), std::max(a.x, c.x), std::max(a.y, c.y));
+}
+
+D3D11_RECT ShapeScissorRect(const GlassParams& p, int w, int h)
+{
+    // The shader runs only over the shape's bounds and its shadow (a tall
+    // popup with a few cards would otherwise shade every pixel per card).
+    const D2D1_RECT_F r = ShapeBounds(p);
     const float m = 2 * std::max(p.inset, 1.f) + 2; // the shadow has faded out by then
-    return {LONG(std::max(0.f, std::floor(l - m))), LONG(std::max(0.f, std::floor(t - m))), LONG(std::min(float(w), std::ceil(r + m))),
-            LONG(std::min(float(h), std::ceil(b + m)))};
+    return {LONG(std::max(0.f, std::floor(r.left - m))), LONG(std::max(0.f, std::floor(r.top - m))), LONG(std::min(float(w), std::ceil(r.right + m))),
+            LONG(std::min(float(h), std::ceil(r.bottom + m)))};
+}
+
+// A piece of glass beside others, not on top of one: its wide shadow belongs under all of them.
+bool StandsApart(std::span<const GlassParams> shapes, size_t index)
+{
+    if (shapes.size() < 2 || shapes[index].shadowSigma <= 0 || shapes[index].shadow <= 0)
+        return false;
+    const D2D1_RECT_F a = ShapeBounds(shapes[index]);
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        const D2D1_RECT_F b = ShapeBounds(shapes[i]);
+        if (i != index && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)
+            return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -134,6 +152,7 @@ void GlassRenderer::InitPipeline(bool overlay)
     Check(dev->CreatePixelShader(g_GlassBasicPS, sizeof(g_GlassBasicPS), nullptr, basicPs_.put()));
     Check(dev->CreatePixelShader(g_BackdropEdgePS, sizeof(g_BackdropEdgePS), nullptr, edgePs_.put()));
     Check(dev->CreatePixelShader(g_BackdropHdrPS, sizeof(g_BackdropHdrPS), nullptr, hdrPs_.put()));
+    Check(dev->CreatePixelShader(g_BackdropReducePS, sizeof(g_BackdropReducePS), nullptr, reducePs_.put()));
     Check(dev->CreateComputeShader(g_CompareCS, sizeof(g_CompareCS), nullptr, cs_.put()));
 
     D3D11_BUFFER_DESC cbd{sizeof(GlassParams), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
@@ -143,16 +162,15 @@ void GlassRenderer::InitPipeline(bool overlay)
     Check(dev->CreateBuffer(&ccbd, nullptr, edgeCb_.put()));
     D3D11_BUFFER_DESC hcbd{sizeof(HdrBackdropParams), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
     Check(dev->CreateBuffer(&hcbd, nullptr, hdrCb_.put()));
-    // Out[0] changed pixels, Out[1] max difference (per-tile slots unused here).
-    D3D11_BUFFER_DESC ob{4 * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
+    D3D11_BUFFER_DESC ob{sizeof(UINT), D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, sizeof(UINT)};
     Check(dev->CreateBuffer(&ob, nullptr, cmpOut_.put()));
-    D3D11_BUFFER_DESC sb{4 * 4, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
+    D3D11_BUFFER_DESC sb{sizeof(UINT), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
     for (auto& s : slots_)
         Check(dev->CreateBuffer(&sb, nullptr, s.counters.put()));
     D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
     ud.Format = DXGI_FORMAT_UNKNOWN;
     ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-    ud.Buffer.NumElements = 4;
+    ud.Buffer.NumElements = 1;
     Check(dev->CreateUnorderedAccessView(cmpOut_.get(), &ud, cmpUav_.put()));
 
     D3D11_SAMPLER_DESC sd{};
@@ -227,13 +245,15 @@ GlassRenderer::GlassRenderer(Gpu gpu, HWND hwnd, int width, int height, bool top
     waitable_ = paced->GetFrameLatencyWaitableObject(); // NOLINT(cppcoreguidelines-prefer-member-initializer): made with the swap chain
 
     try {
-        auto dxgi = gpu_.device.as<IDXGIDevice>();
-        Check(DCompositionCreateDevice(dxgi.get(), IID_PPV_ARGS(dcomp_.put())));
-        Check(dcomp_->CreateTargetForHwnd(hwnd, topmost, target_.put()));
-        Check(dcomp_->CreateVisual(visual_.put()));
-        Check(visual_->SetContent(swap_.get()));
-        Check(target_->SetRoot(visual_.get()));
-        Check(dcomp_->Commit());
+        if (hwnd) {
+            auto dxgi = gpu_.device.as<IDXGIDevice>();
+            Check(DCompositionCreateDevice(dxgi.get(), IID_PPV_ARGS(dcomp_.put())));
+            Check(dcomp_->CreateTargetForHwnd(hwnd, topmost, target_.put()));
+            Check(dcomp_->CreateVisual(visual_.put()));
+            Check(visual_->SetContent(swap_.get()));
+            Check(target_->SetRoot(visual_.get()));
+            Check(dcomp_->Commit());
+        }
 
         CreateSizeDependent();
     } catch (const winrt::hresult_error&) {
@@ -298,7 +318,7 @@ void GlassRenderer::CreateSizeDependent()
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     td.SampleDesc.Count = 1;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    reductionLevels_.clear();
     roi_ = nullptr;
     roiSrv_ = nullptr;
     roiRtv_ = nullptr;
@@ -318,6 +338,18 @@ void GlassRenderer::CreateSizeDependent()
     gridMip_ = 0;
     while (gridMip_ + 1 < created.MipLevels && (rw >> gridMip_) > 96)
         ++gridMip_;
+    // 模糊半径随显示缩放比例变化，较高的缩放比例会读取第六层之后的图像。
+    for (UINT level = 1; level < created.MipLevels; ++level) {
+        auto& pass = reductionLevels_.emplace_back();
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = td.Format;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MostDetailedMip = level - 1;
+        sd.Texture2D.MipLevels = 1;
+        Check(dev->CreateShaderResourceView(roi_.get(), &sd, pass.source.put()));
+        rd.Texture2D.MipSlice = level;
+        Check(dev->CreateRenderTargetView(roi_.get(), &rd, pass.target.put()));
+    }
     gridW_ = std::max(1, int(rw >> gridMip_));
     gridH_ = std::max(1, int(rh >> gridMip_));
     D3D11_TEXTURE2D_DESC gd{UINT(gridW_), UINT(gridH_), 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
@@ -334,7 +366,7 @@ void GlassRenderer::CreateSizeDependent()
     Check(dev->CreateTexture2D(&td, nullptr, presented_.put()));
     Check(dev->CreateShaderResourceView(presented_.get(), nullptr, presentedSrv_.put()));
 
-    const UINT cp[4] = {rw, rh, 1, 1u << 30}; // one tile covering everything
+    const UINT cp[4] = {rw, rh, 0, 0};
     gpu_.context->UpdateSubresource(cmpCb_.get(), 0, nullptr, cp, 0, 0);
     glassCache_ = nullptr;
     glassCacheRtv_ = nullptr;
@@ -342,6 +374,7 @@ void GlassRenderer::CreateSizeDependent()
     cachedGlassParams_.clear();
     glassCacheValid_ = false;
     hasPresented_ = false;
+    presentedDirty_ = false;
     hasBackdrop_ = false;
     comparisonPending_ = false;
     mipsDirty_ = false;
@@ -407,6 +440,7 @@ void GlassRenderer::UpdateBackdrop(ID3D11Texture2D* frame, int x, int y, float s
         return;
     }
     mipsDirty_ = true;
+    presentedDirty_ = true;
     hasBackdrop_ = true;
     comparisonPending_ = true;
     QueueComparison();
@@ -513,7 +547,30 @@ void GlassRenderer::PrepareBackdrop()
 {
     if (!mipsDirty_)
         return;
-    gpu_.context->GenerateMips(roiSrv_.get());
+    auto* ctx = gpu_.context.get();
+    ctx->IASetInputLayout(nullptr);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(vs_.get(), nullptr, 0);
+    ctx->PSSetShader(reducePs_.get(), nullptr, 0);
+    ID3D11SamplerState* sampler = sampler_.get();
+    ctx->PSSetSamplers(0, 1, &sampler);
+    ctx->RSSetState(nullptr);
+    ctx->OMSetBlendState(nullptr, nullptr, ~0u);
+    UINT width = roiW_, height = roiH_;
+    for (const auto& pass : reductionLevels_) {
+        width = std::max(1u, width / 2);
+        height = std::max(1u, height / 2);
+        D3D11_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
+        ctx->RSSetViewports(1, &viewport);
+        ID3D11RenderTargetView* target = pass.target.get();
+        ctx->OMSetRenderTargets(1, &target, nullptr);
+        ID3D11ShaderResourceView* source = pass.source.get();
+        ctx->PSSetShaderResources(0, 1, &source);
+        ctx->Draw(3, 0);
+    }
+    ID3D11ShaderResourceView* none = nullptr;
+    ctx->PSSetShaderResources(0, 1, &none);
+    ctx->OMSetRenderTargets(0, nullptr, nullptr);
     mipsDirty_ = false;
 }
 
@@ -557,12 +614,13 @@ bool GlassRenderer::ReadSlot(int slot, Readback& out)
     if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
         return false;
     Check(hr); // a lost device is rebuilt by RenderThread, not polled indefinitely
-    out.changed = static_cast<const UINT*>(m.pData)[0] != 0;
+    const bool changed = static_cast<const UINT*>(m.pData)[0] != 0;
     ctx->Unmap(slots_[slot].counters.get(), 0);
     hr = ctx->Map(slots_[slot].grid.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
     if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
         return false; // the counter copy can finish before the luminance copy
     Check(hr);
+    out.changed |= changed;
     out.gridW = gridW_;
     out.gridH = gridH_;
     out.cellX = float(roiW_) / float(gridW_);
@@ -596,21 +654,21 @@ float Readback::RegionLuma(float x0, float y0, float x1, float y1) const
 
 std::optional<Readback> GlassRenderer::Poll()
 {
-    std::optional<Readback> merged;
+    Readback merged;
+    bool received = false;
     while (!inFlight_.empty()) {
-        Readback r;
-        if (!ReadSlot(inFlight_.front(), r))
+        if (!ReadSlot(inFlight_.front(), merged))
             break;
         inFlight_.pop_front();
-        bool changed = r.changed || (merged && merged->changed);
-        merged = r;
-        merged->changed = changed;
+        received = true;
     }
     // Poll can run after the host's batch Flush. Submit deferred work here so
     // it also completes when the desktop stops producing capture frames.
     if (QueueComparison())
         gpu_.context->Flush();
-    return merged;
+    if (received)
+        return merged;
+    return std::nullopt;
 }
 
 void GlassRenderer::EnsureBackBufferRtv()
@@ -682,16 +740,22 @@ void GlassRenderer::RenderGlassShapes(ID3D11RenderTargetView* target, std::span<
     ctx->PSSetShaderResources(0, 1, &srv);
     ID3D11SamplerState* s = sampler_.get();
     ctx->PSSetSamplers(0, 1, &s);
-    for (const auto& p : shapes) {
+    auto draw = [&](GlassParams p, float layer) {
         const bool basic = p.partCount < 0.5f && p.tailHeight <= 0 && p.waveHeight <= 0;
         ctx->PSSetShader(basic ? basicPs_.get() : ps_.get(), nullptr, 0);
         const D3D11_RECT sc = ShapeScissorRect(p, w_, h_);
         if (sc.right <= sc.left || sc.bottom <= sc.top)
-            continue;
+            return;
+        p.layer = layer;
         ctx->RSSetScissorRects(1, &sc);
         ctx->UpdateSubresource(cb_.get(), 0, nullptr, &p, 0, 0);
         ctx->Draw(3, 0);
-    }
+    };
+    for (size_t i = 0; i < shapes.size(); ++i)
+        if (StandsApart(shapes, i))
+            draw(shapes[i], 1);
+    for (size_t i = 0; i < shapes.size(); ++i)
+        draw(shapes[i], StandsApart(shapes, i) ? 2.f : 0.f);
     ctx->RSSetState(nullptr);
     ID3D11ShaderResourceView* none[2] = {};
     ctx->PSSetShaderResources(0, 2, none);
@@ -781,8 +845,10 @@ bool GlassRenderer::PresentSpan(std::span<const GlassParams> shapes, const std::
     ready_ = next.ready;
     hasPresented_ = next.hasPresented;
     lastPresentBusy_ = next.lastPresentBusy;
-    if (next.commitPresentedBackdrop)
+    if (next.commitPresentedBackdrop && presentedDirty_) {
         ctx->CopySubresourceRegion(presented_.get(), 0, 0, 0, 0, roi_.get(), 0, nullptr);
+        presentedDirty_ = false;
+    }
     if (SUCCEEDED(hr) || hr == DXGI_ERROR_WAS_STILL_DRAWING)
         return true;
     Log(L"glass: swap chain Present failed: 0x%08X", static_cast<unsigned>(hr));

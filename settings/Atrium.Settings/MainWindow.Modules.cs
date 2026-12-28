@@ -227,7 +227,10 @@ public sealed partial class MainWindow
         private Microsoft.UI.Dispatching.DispatcherQueueTimer? _replayTimer;
         private long _last;
         private int _posted, _applied;
-        private string _postedKey = "";
+        private readonly record struct FrameKey(double W, double H, double Rs, bool Moving, int Generation,
+            GlassSpec BarSpec, GlassSpec PopupSpec, GlassTile Bar);
+        private FrameKey? _postedKey;
+        private GlassTile[] _postedTiles = [];
         private bool _postedLow;
         // In motion the glass is rendered at a share of the resolution, smaller if a frame took long.
         private static readonly double[] MotionScales = [0.5, 0.35];
@@ -272,6 +275,8 @@ public sealed partial class MainWindow
         protected virtual StatusLook BarStatus() => StatusLook.Current();
         protected virtual MaterialSurface Surface => MaterialSurface.Global; // whose material the popup's glass takes
 
+        protected virtual GlassScene Glass => GlassScene.Menu; // whose optics the popup's glass takes
+
         protected bool HasFrame => _shown != null;
         protected bool OnMaterialPage => M._page == MaterialPage; // lent to the material page: its popup is shown regardless
         protected double BarHeight => M.CurrentSettings.Height;
@@ -300,7 +305,8 @@ public sealed partial class MainWindow
             visual.Opacity = 0;
             _popPending = _open;
             _shown = null;
-            _postedKey = "";
+            _applied = _posted;
+            _postedKey = null;
             Entered();
             if (Fit()) Kick();
         }
@@ -315,7 +321,7 @@ public sealed partial class MainWindow
             Left();
         }
         public void Stop() { Leave(); _worker.Stop(); }
-        public void Resize() { if (!Active) return; _postedKey = ""; if (Fit()) Kick(); }
+        public void Resize() { if (!Active) return; _postedKey = null; if (Fit()) Kick(); }
 
         public void Refresh()
         {
@@ -349,11 +355,12 @@ public sealed partial class MainWindow
             if (open != _open)
             {
                 _open = open;
+                _popPending = false;
                 if (open) PopIn();
                 else PopOut();
             }
             Refreshed();
-            _postedKey = ""; // the material or the picture may have changed
+            _postedKey = null; // the material or the picture may have changed
             Kick();
         }
 
@@ -422,25 +429,25 @@ public sealed partial class MainWindow
             if (!moving && !marks && _applied == _posted && !_postedLow) StopTicking();
         }
 
-        private static GlassTile BarTile(BarGeometry bar) => new(bar.BarX, bar.BarY, bar.BarW, bar.BarH, bar.Radius);
+        private static GlassTile BarTile(BarGeometry bar) => new(bar.BarX, bar.BarY, bar.BarW, bar.BarH, bar.Radius, Scene: GlassScene.Dock);
 
         // The glass for this frame, unless it is the one already on its way; while shapes move at a
         // lower resolution (so it keeps up with the frames), sharp again once they rest.
         private void Post(bool moving)
         {
             if (Bar == null) return;
-            var (tiles, state) = Pieces();
-            var all = new GlassTile[tiles.Length + 1];
-            all[0] = BarTile(Bar);
-            tiles.CopyTo(all, 1);
             double rs = Math.Clamp(M.Content.XamlRoot?.RasterizationScale ?? 1, 1, 2);
             if (moving && !_postedLow) _motion = 1; // a motion starts on the smaller one: the first frames come at once
             double r = moving ? rs * MotionScales[_motion] : rs;
             var bar = M.CurrentSettings.ForSurface(MaterialSurface.Taskbar);
             var popup = M.CurrentSettings.ForSurface(Surface);
-            string key = string.Join(";", all) + $"|{r}|{W}x{H}|{Photo.Generation}|{GlassSpec.For(bar, S * rs)}|{GlassSpec.For(popup, S * rs)}";
-            if (key == _postedKey) return;
+            var (pieces, state) = Pieces();
+            GlassTile[] tiles = [.. pieces.Select(t => t with { Scene = Glass })];
+            var key = new FrameKey(W, H, r, moving, Photo.Generation, GlassSpec.For(bar, S * rs, GlassScene.Dock), GlassSpec.For(popup, S * rs, Glass), BarTile(Bar));
+            if (key == _postedKey && tiles.AsSpan().SequenceEqual(_postedTiles)) return;
+            GlassTile[] all = [key.Bar, .. tiles];
             _postedKey = key;
+            _postedTiles = tiles;
             _postedLow = moving;
             _worker.Post(new GlassJob(++_posted, W, H, r, moving, S, Photo.Capture(), Photo.Generation, bar, popup, all, (Bar, state)));
         }
@@ -455,7 +462,7 @@ public sealed partial class MainWindow
             for (int i = 0; i < j.Tiles.Length; i++)
             {
                 var material = i == 0 ? j.Material : j.PopupMaterial;
-                var k = (j.Tiles[i], GlassSpec.For(material, j.Scale * j.Rs), key);
+                var k = (j.Tiles[i], GlassSpec.For(material, j.Scale * j.Rs, j.Tiles[i].Scene), key);
                 if (!_cache.TryGetValue(k, out var o) && !_warm.TryGetValue(k, out o))
                     o = GlassRenderer.CardOverlays(bg, material, j.Rs, [j.Tiles[i]], j.Scale)[0];
                 overlays[i] = next[k] = o;
@@ -471,7 +478,7 @@ public sealed partial class MainWindow
             {
                 double r = j.Rs * m;
                 if (Picture(j, r) is not { } low) continue;
-                var k = (j.Tiles[0], GlassSpec.For(j.Material, j.Scale * r), low.Item2);
+                var k = (j.Tiles[0], GlassSpec.For(j.Material, j.Scale * r, j.Tiles[0].Scene), low.Item2);
                 warm[k] = _warm.TryGetValue(k, out var o) ? o : GlassRenderer.CardOverlays(low.Item1, j.Material, r, [j.Tiles[0]], j.Scale)[0];
             }
             _warm = warm;
@@ -490,11 +497,14 @@ public sealed partial class MainWindow
             return (bg, key);
         }
 
-        private bool DarkInk(float luma) => M.CurrentSettings.TextColor == "dark" || (M.CurrentSettings.TextColor == "auto" && luma > 0.5f);
+        private bool DarkInk(float luma, float above = 0.5f) => M.CurrentSettings.TextColor == "dark" || (M.CurrentSettings.TextColor == "auto" && luma > above);
+
+        // 深色的菜单与聚焦搜索玻璃，阈值与 panel_glass_host.h 的 kRegularDarkInkAbove 相同。
+        private float PopupDarkInkAbove => GlassTone.SystemDark && Glass is GlassScene.Menu or GlassScene.Spotlight ? 0.56f : 0.5f;
 
         private void Apply(GlassFrame f)
         {
-            if (!Active || f.Id < _applied) return;
+            if (!Active || f.Id <= _applied) return;
             _applied = f.Id;
             if (f.Low) _motion = _motion == 0 && f.Ms > 16 ? 1 : _motion == 1 && f.Ms < 7 ? 0 : _motion;
             Show(_barGlass, f.Tiles[0], f.Overlays[0], f.Rs);
@@ -509,7 +519,7 @@ public sealed partial class MainWindow
                 }
                 _glass[i - 1].Visibility = Visibility.Visible;
                 Show(_glass[i - 1], f.Tiles[i], f.Overlays[i], f.Rs);
-                Ink(i - 1, DarkInk(f.Overlays[i].Luma));
+                Ink(i - 1, DarkInk(f.Overlays[i].Luma, PopupDarkInkAbove));
             }
             for (int i = f.Tiles.Length - 1; i < _glass.Count; i++)
                 _glass[i].Visibility = Visibility.Collapsed;
@@ -642,7 +652,7 @@ public sealed partial class MainWindow
                 if (!ReferenceEquals(_replayTimer, timer) || !Active || M._session.Closed) return;
                 _replayTimer = null;
                 between();
-                _postedKey = "";
+                _postedKey = null;
                 if (Active && _open) PopIn();
             };
             timer.Start();

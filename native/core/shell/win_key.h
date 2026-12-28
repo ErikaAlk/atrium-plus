@@ -55,7 +55,8 @@ inline bool IsWindowsKey(DWORD vk) { return vk == VK_LWIN || vk == VK_RWIN; }
 // runs before Windows applies that event to its asynchronous key state.
 inline bool LostWindowsKey(const WinKeyState& s, DWORD vk, bool down, bool winAsyncDown) { return s.key != 0 && (vk != s.key || down) && !winAsyncDown; }
 
-inline WinKeyAction StepWinKey(WinKeyState& s, DWORD vk, bool down, bool winAsyncDown, bool passThrough, bool modified, bool injected, bool alone, bool numbers)
+inline WinKeyAction StepWinKey(WinKeyState& s, DWORD vk, bool down, bool winAsyncDown, bool passThrough, bool modified, bool injected, bool alone, bool numbers,
+                               bool finder = false)
 {
     const bool win = IsWindowsKey(vk);
     if (win && injected)
@@ -87,10 +88,10 @@ inline WinKeyAction StepWinKey(WinKeyState& s, DWORD vk, bool down, bool winAsyn
     }
     if (!down || !s.key || s.use == WinKeyUse::Forwarded)
         return {};
-    if (numbers && vk >= '0' && vk <= '9' && !modified && !injected) {
+    if (!modified && !injected && ((numbers && vk >= '0' && vk <= '9') || (finder && vk == 'E'))) {
         s.use = WinKeyUse::BarDigit;
         s.digit = vk;
-        return {.swallow = true, .notify = true, .notifyParam = vk == '0' ? 10 : WPARAM(vk - '0')};
+        return {.swallow = true, .notify = true, .notifyParam = vk == 'E' ? 11 : vk == '0' ? 10 : WPARAM(vk - '0')};
     }
     // KwikPaste can consume the physical V before Atrium sees it. Its Start
     // suppression key is also a non-Win key and cancels a pending solo tap here.
@@ -102,7 +103,8 @@ class WinKey {
 public:
     // Posts `msg` to `notify`: wParam 0 when the Windows key was pressed alone
     // (if `alone`), 1..10 for Win + 1..9, 0 (if `numbers`).
-    WinKey(HWND notify, UINT msg, bool alone, bool numbers);
+    // Win + E 使用 11 通知访达。
+    WinKey(HWND notify, UINT msg, bool alone, bool numbers, bool finder = false);
     ~WinKey();
     WinKey(const WinKey&) = delete;
     WinKey& operator=(const WinKey&) = delete;
@@ -113,7 +115,7 @@ private:
     static bool OnKey(void* context, DWORD vk, DWORD scan, bool extended, bool down, bool injected, ULONG_PTR extraInfo);
     HWND notify_;
     UINT msg_;
-    bool alone_, numbers_;
+    bool alone_, numbers_, finder_;
     std::atomic<bool> startMenuOpen_{false};
     WinKeyState state_;
     int keyToken_ = 0; // the shared hook's registration

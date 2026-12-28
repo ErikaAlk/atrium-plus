@@ -32,7 +32,7 @@ public partial class App : Application
     internal const uint OpenPageMessage = 0x8000 + 31;
     internal const uint CloseForUninstallMessage = 0x8000 + 32;
 
-    public static string WindowTitle => Loc.T("Atrium Settings");
+    public static string WindowTitle => Loc.T("Atrium Plus Settings");
     internal static MainWindow? CurrentWindow { get; private set; }
     private static BarSettings? _pendingCurrent, _pendingSaved;
     private static Mutex? _instance;
@@ -95,8 +95,8 @@ public partial class App : Application
                 if (!same)
                 {
                     _ = MessageBox(IntPtr.Zero,
-                        Loc.T("Atrium Settings is running from another location. Close that window, then open the settings in this folder."),
-                        "Atrium", 0x40);
+                        Loc.T("Atrium Plus Settings is running from another location. Close that window, then open the settings in this folder."),
+                        "Atrium Plus", 0x40);
                     Exit();
                     return;
                 }
@@ -124,7 +124,7 @@ public partial class App : Application
     // A language change re-creates the window: every XAML string is loaded
     // again in the new language. The snapshots keep edits made while the save
     // was on its way, so the new window can show them as unsaved.
-    internal static void ReloadWindow(int page, BarSettings? current = null, BarSettings? saved = null)
+    internal static MainWindow ReloadWindow(int page, BarSettings? current = null, BarSettings? saved = null)
     {
         SyncWinUiLanguage();
         _pendingCurrent = current?.Clone();
@@ -136,10 +136,10 @@ public partial class App : Application
         CurrentWindow = window;
         window.Activate();
         old?.Close();
+        return window;
     }
 
-    // The new window takes the pending snapshots after reading the core's
-    // saved settings; they were still unsaved when the old window closed.
+    // 新窗口成功读取设置后接收旧窗口的草稿。
     internal static (BarSettings? Current, BarSettings? Saved) TakePendingState()
     {
         var state = (_pendingCurrent, _pendingSaved);
@@ -159,6 +159,7 @@ public partial class App : Application
             "notify" => 3,
             "widgets" => 4,
             "stage" => 5,
+            "finder" => 20,
             "displays" => 6,
             "system" => 7,
             "design" => 8,
@@ -246,8 +247,11 @@ public partial class App : Application
         _ = ChangeWindowMessageFilterEx(hwnd, CloseForUninstallMessage, MsgFltAllow, ref filter);
     }
 
+    private static bool _readySignaled;
+
     internal static void SignalStartupReady(bool coreReady)
     {
+        if (_readySignaled) return;
         string[] command = Environment.GetCommandLineArgs();
         if (command.Contains("--require-core-ready") && !coreReady) return;
         int index = Array.IndexOf(command, "--ready-event");
@@ -255,7 +259,7 @@ public partial class App : Application
         try
         {
             using var ready = EventWaitHandle.OpenExisting(command[index + 1]);
-            ready.Set();
+            _readySignaled = ready.Set();
         }
         catch (WaitHandleCannotBeOpenedException) { }
     }

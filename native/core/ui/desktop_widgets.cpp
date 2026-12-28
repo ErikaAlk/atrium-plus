@@ -160,9 +160,9 @@ DesktopWidgets::DesktopWidgets(HINSTANCE instance)
     SetWindowLongPtrW(host_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     PinSentinelBottom();
     ParkTopmostFloor();
-    world_.city = LocalCity();
     world_.lunar = &lunar_;
-    world_.weather = weather_->Latest(); // the last one, until the first fetch
+    world_.weather = weather_->Latest();
+    world_.city = ResolveWidgetCity();
     world_.network = network_.get();
 }
 
@@ -233,6 +233,7 @@ std::wstring DesktopWidgets::ResolveWidgetCity() const
 
 void DesktopWidgets::ReloadLanguage()
 {
+    world_.city = ResolveWidgetCity();
     if (weather_)
         weather_->Refresh();
     for (auto& w : widgets_)
@@ -311,8 +312,9 @@ void DesktopWidgets::SetEnabled(bool on)
         EndAnyEdit();
         DestroyEditHost();
         KillTimer(host_, kCaretTimer);
-        if (KillTimer(host_, kSaveTimer))
-            Save(); // typing not saved yet
+        if (KillTimer(host_, kSaveTimer) || !pendingLayout_.empty())
+            Save();
+        layoutLoaded_ = false;
         Clear();
         UpdateSources();
         ParkTopmostFloor();
@@ -387,6 +389,7 @@ void DesktopWidgets::BuildWidget(Widget& w)
     w.surface = std::make_unique<Surface>(instance_, L"Atrium Widget", false, 14.f, true);
     w.surface->SetRadius(kWidgetRadius);
     w.surface->SetMaterial(MaterialSurface::Widgets);
+    w.surface->SetScene(GlassScene::Widget, 14);
     w.surface->SetGlassless(material_ == WidgetMaterial::Color); // its own face, no glass under it
     w.surface->paint = [this, &w](Canvas& c) { Paint(w, c); };
     w.surface->message = [this, &w](UINT m, WPARAM wp2, LPARAM lp, LRESULT& r) { return Message(w, m, wp2, lp, r); };
@@ -568,8 +571,12 @@ void DesktopWidgets::Glide()
         KillTimer(host_, kGlideTimer);
 }
 
-bool DesktopWidgets::Add(WidgetKind kind, WidgetSize size, const std::wstring& displayId)
+WidgetAddResult DesktopWidgets::Add(WidgetKind kind, WidgetSize size, const std::wstring& displayId)
 {
+    if (!enabled_)
+        return WidgetAddResult::Disabled;
+    if (!layoutLoaded_)
+        return WidgetAddResult::Unreadable;
     EnsureDisplays();
     std::wstring targetId = displayId;
     if (targetId.empty() && !addTargetDisplay_.empty()) {
@@ -587,22 +594,27 @@ bool DesktopWidgets::Add(WidgetKind kind, WidgetSize size, const std::wstring& d
     if (!target)
         target = FindActiveDisplay(desktopDisplayId_);
     if (!target)
-        return false;
+        return WidgetAddResult::NoRoom;
     if (!WidgetSupports(kind, size))
         size = DefaultWidgetSize(kind);
     int c = 0, r = 0;
     if (!FreeCellNear(*target, 0, 0, size, nullptr, c, r)) {
         Log(L"widgets: no room for another");
-        return false;
+        return WidgetAddResult::NoRoom;
     }
     Create(kind, size, c, r, target->id);
-    if (std::ranges::find(seededDisplays_, target->id) == seededDisplays_.end())
+    const bool seeded = std::ranges::find(seededDisplays_, target->id) == seededDisplays_.end();
+    if (seeded)
         seededDisplays_.push_back(target->id);
-    if (enabled_)
-        Build();
-    Save();
+    if (!Save(true)) {
+        widgets_.pop_back();
+        if (seeded)
+            seededDisplays_.pop_back();
+        return WidgetAddResult::SaveFailed;
+    }
+    Build();
     Log(L"widgets: added %s %s at %d,%d", NameOf(kind), SizeName(size), c, r);
-    return true;
+    return WidgetAddResult::Added;
 }
 
 // Its window may be handling the message that asked for this.
@@ -721,6 +733,7 @@ void DesktopWidgets::LogRestackAnomaly(const WidgetStackPlan& plan, HWND fg, DWO
 
 void DesktopWidgets::Restack()
 {
+    restackPosted_ = false;
     if (!enabled_ || widgets_.empty())
         return;
     zMoving_ = true;
@@ -1125,7 +1138,6 @@ void DesktopWidgets::Paint(Widget& w, Canvas& c)
         world_.now = ResolveWidgetClockTime();
     else
         GetLocalTime(&world_.now);
-    world_.city = ResolveWidgetCity();
     if (w.kind == WidgetKind::Reminders)
         w.content.scroll = std::clamp(w.content.scroll, 0.f, ReminderScrollMax(w.content, w.size));
     if (w.kind == WidgetKind::Music)

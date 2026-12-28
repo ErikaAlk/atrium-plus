@@ -145,7 +145,7 @@ bool StartMenu::HandleMouseWheel(UINT m, WPARAM w, POINT pt)
     } else if (folder_ >= 0) {
         wheelAcc_ += m == WM_MOUSEWHEEL ? -notches : notches;
         if (std::fabs(wheelAcc_) >= 1) {
-            folderPage_ = std::clamp(folderPage_ + (wheelAcc_ > 0 ? 1 : -1), 0, FolderPages() - 1);
+            SetFolderPage(folderPage_ + (wheelAcc_ > 0 ? 1 : -1));
             wheelAcc_ = 0;
         }
     } else if (Listing()) {
@@ -212,12 +212,7 @@ void StartMenu::HandleReturnKey()
         if (sel_ >= 0)
             Activate(L"fapp:" + std::to_wstring(sel_));
     } else if (Listing()) {
-        const auto& rows = RowsShown();
-        int i = sel_;
-        if (i < 0 && !query_.empty())
-            for (int k = 0; k < int(rows.size()) && i < 0; ++k)
-                if (!rows[size_t(k)].letter)
-                    i = k;
+        const int i = SelectedRow();
         if (i >= 0)
             Activate(L"row:" + std::to_wstring(i));
     } else if (sel_ >= 0) {
@@ -238,24 +233,18 @@ bool StartMenu::HandleChar(WPARAM w, LRESULT& result)
     } else if (ch == 8) {
         if (!query_.empty()) {
             query_.pop_back();
-            results_ = Results();
             if (query_.empty())
                 Restage();
         }
-        sel_ = -1;
-        scroll_ = scrollTarget_ = 0;
-        surface_.Invalidate();
+        RefreshSearch();
     } else if (ch >= 32 && query_.size() < 64) {
         searchFocused_ = true;
         CloseFolder();
         if (query_.empty())
             Restage();
         query_ += ch;
-        results_ = Results();
-        sel_ = -1;
-        scroll_ = scrollTarget_ = 0;
         powerOpen_ = false;
-        surface_.Invalidate();
+        RefreshSearch();
         PlaceIme();
     }
     return true;

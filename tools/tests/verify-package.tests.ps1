@@ -752,7 +752,7 @@ internal static class StubSettings
     if ($CandidateZipPath) {
         $candFull = [IO.Path]::GetFullPath($CandidateZipPath)
         if (!(Test-Path -LiteralPath $candFull -PathType Leaf)) { throw "Candidate zip not found: $candFull" }
-        & $verifyScript -ZipPath $candFull
+        & $verifyScript -ZipPath $candFull -RequireFinder
         if ($LASTEXITCODE) { throw "Read-only verify-package failed on candidate zip: $candFull" }
         Assert-SentinelUnchanged 'read-only candidate verify'
         if (!$hostRunning) {

@@ -97,7 +97,8 @@ private:
 class WindowSnapshots {
 public:
     // Results are announced with `message` posted to `notify`, then Take()n.
-    WindowSnapshots(HWND notify, UINT message);
+    enum class Source { Print, Compositor };
+    WindowSnapshots(HWND notify, UINT message, Source source = Source::Print);
     ~WindowSnapshots();
     WindowSnapshots(const WindowSnapshots&) = delete;
     WindowSnapshots& operator=(const WindowSnapshots&) = delete;
@@ -144,6 +145,7 @@ private:
     HWND notify_ = nullptr;
     UINT message_ = 0;
     bool stop_ = false;
+    Source source_;
     HANDLE stopEvent_ = nullptr;
     HANDLE doneEvent_ = nullptr;
     std::thread worker_;

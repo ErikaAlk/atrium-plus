@@ -114,7 +114,7 @@ void TaskModel::Impl::BringToFront(HWND h, bool allowStep)
     // A closed-to-tray window must be restored by its app, not by the task switcher.
     if (!IsWindowVisible(h))
         return;
-    if (allowStep && IsIconic(h) && g_restoring && g_restoring(h, [h] { Raise(h); }))
+    if (allowStep && IsIconic(h) && g_restoring && g_restoring(h, [h] { Raise(h, true); }))
         return;
     Raise(h);
 }
@@ -207,7 +207,7 @@ void TaskModel::Impl::ProcessPendingCloses()
     }
 }
 
-void TaskModel::Impl::Raise(HWND h)
+void TaskModel::Impl::Raise(HWND h, bool postRestore)
 {
     Impl* self = g_self;
     detail::RaiseTaskWindow(
@@ -216,7 +216,8 @@ void TaskModel::Impl::Raise(HWND h)
             if (self)
                 self->DeferActivate(target);
         },
-        [self](HWND target) { return self && std::ranges::any_of(self->pendingRestores, [target](const PendingRestore& p) { return p.window == target; }); });
+        [self](HWND target) { return self && std::ranges::any_of(self->pendingRestores, [target](const PendingRestore& p) { return p.window == target; }); },
+        postRestore);
 }
 
 void TaskModel::Impl::FinishExplorerLaunch()

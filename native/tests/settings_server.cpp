@@ -24,11 +24,9 @@ struct TempDir {
     fs::path path;
     explicit TempDir(const wchar_t* prefix)
     {
-        wchar_t base[MAX_PATH]{};
-        GetTempPathW(MAX_PATH, base);
-        path = fs::path(base) / (std::wstring(prefix) + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-        std::error_code ec;
-        fs::create_directories(path, ec);
+        path = fs::current_path() / (std::wstring(prefix) + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+        if (!fs::create_directory(path))
+            std::terminate();
     }
     ~TempDir()
     {

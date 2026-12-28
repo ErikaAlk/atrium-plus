@@ -32,7 +32,8 @@ std::wstring FileStamp(const std::wstring& path)
     WIN32_FILE_ATTRIBUTE_DATA a{};
     if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a))
         return L"-";
-    return std::to_wstring(a.ftLastWriteTime.dwLowDateTime) + L"." + std::to_wstring(a.nFileSizeLow);
+    return std::to_wstring(a.ftLastWriteTime.dwHighDateTime) + L"." + std::to_wstring(a.ftLastWriteTime.dwLowDateTime) + L"." +
+           std::to_wstring(a.nFileSizeHigh) + L"." + std::to_wstring(a.nFileSizeLow);
 }
 
 struct WallpaperScreen {
@@ -45,15 +46,16 @@ std::vector<WallpaperScreen> QueryWallpaperScreens(IDesktopWallpaper* dw)
     std::vector<WallpaperScreen> screens;
     UINT n = 0;
     dw->GetMonitorDevicePathCount(&n);
+    screens.reserve(n);
     for (UINT i = 0; i < n; ++i) {
         LPWSTR id = nullptr, path = nullptr;
         RECT r{};
-        if (SUCCEEDED(dw->GetMonitorDevicePathAt(i, &id)) && SUCCEEDED(dw->GetMonitorRECT(id, &r)) && r.right > r.left) {
+        if (SUCCEEDED(dw->GetMonitorDevicePathAt(i, &id)) && SUCCEEDED(dw->GetMonitorRECT(id, &r)) && !IsRectEmpty(&r)) {
             dw->GetWallpaper(id, &path);
             std::wstring p = path ? path : L"";
             if (p.empty() || GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES)
                 p = TranscodedWallpaper(); // the picture Windows shows (Spotlight, a file moved away)
-            screens.push_back({r, p});
+            screens.push_back({r, std::move(p)});
         }
         CoTaskMemFree(id);
         CoTaskMemFree(path);

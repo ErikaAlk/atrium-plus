@@ -76,6 +76,9 @@ internal static partial class WidgetFaces
     };
 
     // material: glass (the glass's ink: darkInk), dusk (a dark veil, white only) or color (an opaque face).
+    private static string LocalCity() =>
+        Loc.T(WorldCities.FirstOrDefault(c => c.Zone == TimeZoneInfo.Local.Id).Name ?? "Local");
+
     // The world clocks' cities and their Windows time zones (widget_faces.cpp, WorldCities).
     private static readonly (string Name, string Zone, string Legacy)[] WorldCities =
     [
@@ -166,7 +169,7 @@ internal static partial class WidgetFaces
         switch (kind)
         {
             case "clock" when size == "small":
-                ClockFace(c, w / 2, h / 2, h / 2 - 9, now, p.Face, p.Text, true, manualCity ?? Loc.T("Beijing"), p.Sub, p);
+                ClockFace(c, w / 2, h / 2, h / 2 - 9, now, p.Face, p.Text, true, manualCity ?? LocalCity(), p.Sub, p);
                 break;
             case "clock":
                 {
@@ -187,7 +190,7 @@ internal static partial class WidgetFaces
             case "digital":
                 {
                     double leftW = size == "small" ? w - 2 * Pad : 150;
-                    Text(c, manualCity ?? Loc.T("Local"), Pad + 2, Pad, Pad + leftW, Pad + 18, Design.TypeBody, p.Sub, 2, 0, p);
+                    Text(c, manualCity ?? LocalCity(), Pad + 2, Pad, Pad + leftW, Pad + 18, Design.TypeBody, p.Sub, 2, 0, p);
                     // Match the core's fixed daily size, with one DIP of glyph-rounding headroom.
                     double fit = TextWidth("00:00", Design.TypeHero, "TitleFont");
                     double timeW = leftW - 1;

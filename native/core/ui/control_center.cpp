@@ -30,6 +30,7 @@ constexpr UINT WM_CC_AUDIO = WM_APP + 0x54;    // lParam AudioRead*
 constexpr UINT WM_CC_DISPLAYS = WM_APP + 0x55; // the wireless displays in range changed
 constexpr UINT WM_CC_PROJECTED = WM_APP + 0x56; // wParam (gen << 1) | ok, lParam std::wstring* the display (null: stopped)
 constexpr UINT WM_CC_RADIO_SET = WM_APP + 0x57, WM_CC_OUTPUT_SET = WM_APP + 0x58, WM_CC_MODE = WM_APP + 0x59;
+constexpr UINT WM_CC_VOLUME = WM_APP + 0x6F;
 constexpr UINT WM_CC_MON_BRIGHT = WM_APP + 0x5B; // a single display's brightness write completed
 } // namespace
 
@@ -92,6 +93,7 @@ void ControlCenter::OpenUri(const wchar_t* uri)
 
 ControlCenter::ControlCenter(HINSTANCE instance) : surface_(instance, L"Atrium Control Center", true), stopEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr))
 {
+    surface_.SetScene(GlassScene::Control, 12);
     surface_.paint = [this](Canvas& c) { Paint(c); };
     surface_.message = [this](UINT m, WPARAM w, LPARAM l, LRESULT& r) { return Message(m, w, l, r); };
     surface_.onDismiss = [this] { Close(); };
@@ -584,11 +586,12 @@ void ControlCenter::Activate(const std::wstring& id)
     } else if (id == L"mute") {
         if (status_.audio) {
             status_.muted = !status_.muted;
-            fastWorker_.Post({}, [] { ToggleMute(); });
+            fastWorker_.Post({}, [this] {
+                ToggleMute();
+                PostResult(WM_CC_VOLUME, [] {});
+            });
         }
         surface_.Invalidate();
-        if (onChanged)
-            onChanged();
     } else if (id.starts_with(L"mod:")) {
         FlipModule(id.substr(4));
     } else if (id == L"stage") {
@@ -798,13 +801,17 @@ bool ControlCenter::HandleWorkerMessage(UINT m, WPARAM w)
         else
             wifiWriteDone_ = false;
         return true;
+    case WM_CC_VOLUME:
+        if (onVolumeChanged)
+            onVolumeChanged();
+        return true;
     case WM_CC_OUTPUT_SET:
         outputWriteBusy_ = false;
         if (!outputIntent_.empty())
             WriteOutput();
         else {
-            if (onChanged)
-                onChanged();
+            if (onVolumeChanged)
+                onVolumeChanged();
             if (surface_.Visible())
                 ReadAudio(true);
         }
@@ -905,8 +912,6 @@ bool ControlCenter::HandleMouseWheel(WPARAM w, POINT pt)
     } else if (status_.audio && (hit == L"slider" || hit == L"mute" || hit == L"sound-page") &&
                SetVolumeIf(std::clamp(status_.volume + 2 * notches, 0, 100), notches > 0)) {
         surface_.Invalidate();
-        if (onChanged)
-            onChanged();
     }
     return true;
 }
@@ -966,7 +971,10 @@ bool ControlCenter::SetVolumeIf(int v, bool unmute)
         return false;
     status_.volume = v;
     status_.muted = status_.muted && !unmute;
-    fastWorker_.Post(L"vol", [v] { SetVolume(v); });
+    fastWorker_.Post(L"vol", [this, v] {
+        SetVolume(v);
+        PostResult(WM_CC_VOLUME, [] {});
+    });
     return true;
 }
 

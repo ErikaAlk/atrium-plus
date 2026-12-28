@@ -62,6 +62,7 @@ private:
     struct Hit {
         D2D1_RECT_F rect;
         std::wstring id;
+        uint64_t noticeId = 0;
     };
     // A card's displayed place; it eases towards where the layout wants it,
     // so arrivals, expanding, collapsing and closing all glide.
@@ -76,6 +77,7 @@ private:
         std::unique_ptr<Surface> surface;
         std::vector<Hit> hits;
         std::wstring hover, pressed;
+        uint64_t pressedNoticeId = 0;
         bool tracking = false;
         float scroll = 0, scrollTarget = 0, contentH = 0, viewH = 0; // the wheel sets the target; the list glides there
         float contentTop = 0; // top-right centre: cards start below the control capsule
@@ -118,14 +120,14 @@ private:
     void ShiftStack(Mode mode, size_t index, int by);
     void Sweep(); // drops the cards whose closing animation has finished
     bool Message(Mode mode, UINT m, WPARAM w, LPARAM l, LRESULT& result);
-    std::wstring HitAt(const View& v, POINT pt) const;
+    Hit HitAt(const View& v, POINT pt) const;
     bool HandleTimerMessage(Mode mode, View& v, WPARAM w);
     void HandleMouseMove(Mode mode, View& v, POINT pt);
     void HandleMouseLeave(Mode mode, View& v);
     void HandleLButtonDown(View& v, POINT pt);
     void HandleLButtonUp(Mode mode, View& v, POINT pt);
     void HandleMouseWheel(Mode mode, View& v, WPARAM w);
-    void Click(Mode mode, const std::wstring& id);
+    void Click(Mode mode, const Hit& hit);
     void Activate(uint64_t id);
     void Remove(uint64_t id);
     bool MergeOrIgnoreDuplicate(Notice& n);

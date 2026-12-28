@@ -373,7 +373,7 @@ D2D1_RECT_F PaintCardIconContent(Canvas& c, const Theme& t, const Notice& n, D2D
         kit::BadgeDotAt(c, t, D2D1::Point2F(tx + 3.f, ty + 10.f), kit::BadgeTone::Accent);
     const float titleX = tx + (n.unread ? 11.f : 0.f);
     const float timeLeft = x + w - 156.f;
-    const std::wstring heading = !n.title.empty() ? n.title : (!n.app.empty() ? n.app : std::wstring(L"Atrium"));
+    const std::wstring heading = !n.title.empty() ? n.title : (!n.app.empty() ? n.app : std::wstring(L"Atrium Plus"));
     c.Text(heading, D2D1::RectF(titleX, ty, timeLeft - 6.f, ty + 20.f), design::kTypeBody, t.text, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     c.Text(when, D2D1::RectF(timeLeft, ty + 2.f, x + w - 42.f, ty + 18.f), design::kTypeFootnote, t.faint, DWRITE_FONT_WEIGHT_NORMAL, 2);
     const std::wstring body = hideBody ? Tr(L"Content hidden") : n.body;
@@ -389,7 +389,7 @@ D2D1_RECT_F PaintCardTextContent(Canvas& c, const Theme& t, const Notice& n, D2D
     if (n.unread)
         kit::BadgeDotAt(c, t, D2D1::Point2F(tx + 3.f, ty + 8.f), kit::BadgeTone::Accent);
     const float nameX = tx + (n.unread ? 12 : 0);
-    std::wstring app = n.app.empty() ? L"Atrium" : n.app;
+    std::wstring app = n.app.empty() ? L"Atrium Plus" : n.app;
     if (n.count > 1)
         app = TrFormat(L"%s  \u00B7  %d messages", app.c_str(), n.count);
     c.Text(app, D2D1::RectF(nameX, ty, x + w - 170, ty + 16), design::kTypeFootnote, t.subtext, DWRITE_FONT_WEIGHT_SEMI_BOLD);
@@ -412,7 +412,7 @@ void Notifications::PaintCard(Canvas& c, const Notice& n, D2D1_RECT_F r, int ind
     const float cardR = CardRadius();
     std::wstring cardId = L"card:" + std::to_wstring(index), closeId = L"close:" + std::to_wstring(index);
     bool hot = v.hover == cardId || v.hover == closeId;
-    bool pressed = v.pressed == cardId || (index == v.front && v.pressed == L"stack");
+    bool pressed = (v.pressed == cardId && v.pressedNoticeId == n.id) || (index == v.front && v.pressed == L"stack");
     const kit::State cs = v.states.Of(c, cardId, hot, pressed);
     float cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
     // A pressed card gives way a little, like the glass under it.
@@ -435,13 +435,13 @@ void Notifications::PaintCard(Canvas& c, const Notice& n, D2D1_RECT_F r, int ind
     // Dismiss: a round button in the top-right corner, shown with the pointer on the card.
     if (cs.hover > 0.01f) {
         const D2D1_POINT_2F closeAt{(close.left + close.right) / 2, (close.top + close.bottom) / 2};
-        const kit::State xs = v.states.Of(c, closeId, v.hover == closeId, v.pressed == closeId);
+        const kit::State xs = v.states.Of(c, closeId, v.hover == closeId, v.pressed == closeId && v.pressedNoticeId == n.id);
         c.BeginGroup(cs.hover, 1, closeAt.x, closeAt.y);
         kit::IconButton(c, t, closeAt, design::kControlIconButtonSmall, Icon::X, kit::Style::Tinted, xs);
         c.EndGroup();
     }
     c.EndGroup();
-    v.hits.push_back({close, closeId});
+    v.hits.push_back({close, closeId, n.id});
 }
 
 struct Notifications::PaintFrame {
@@ -535,7 +535,7 @@ void Notifications::PaintCardLayer(View& v, Canvas& c, const std::vector<const N
         if (&v == &popup_ && full && (!f.stack || int(i) == v.front) && shown[i]->source == L"atrium-update" && !leaving_.contains(shown[i]->id))
             paintedUpdateId = shown[i]->id;
         if (!f.stack)
-            v.hits.push_back({r, L"card:" + std::to_wstring(i)});
+            v.hits.push_back({r, L"card:" + std::to_wstring(i), shown[i]->id});
         for (size_t h = hitsBefore; h < v.hits.size(); ++h) {
             v.hits[h].rect.top = std::max(v.hits[h].rect.top, f.listTop);
             v.hits[h].rect.bottom = std::min(v.hits[h].rect.bottom, f.listBottom);
@@ -543,7 +543,7 @@ void Notifications::PaintCardLayer(View& v, Canvas& c, const std::vector<const N
     }
     c.Unclip();
     if (f.stack && !shown.empty())
-        v.hits.push_back({D2D1::RectF(0, f.listTop, f.w, f.listBottom), shown.size() > 1 ? L"stack" : L"card:0"});
+        v.hits.push_back({D2D1::RectF(0, f.listTop, f.w, f.listBottom), shown.size() > 1 ? L"stack" : L"card:0", shown.size() > 1 ? 0 : shown.front()->id});
     if (paintedUpdateId != 0)
         pendingPresentedUpdateGen_ = updateNoticeGen_;
 }

@@ -34,7 +34,7 @@ namespace atrium {
 
 namespace {
 
-winrt::com_ptr<IAudioEndpointVolume> DefaultVolume(std::wstring* name = nullptr, std::wstring* id = nullptr)
+winrt::com_ptr<IMMDevice> DefaultDevice()
 {
     winrt::com_ptr<IMMDeviceEnumerator> devices;
     if (const HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(devices.put())); FAILED(hr) || !devices) {
@@ -46,33 +46,41 @@ winrt::com_ptr<IAudioEndpointVolume> DefaultVolume(std::wstring* name = nullptr,
         Log(L"status: GetDefaultAudioEndpoint failed (0x%08X)", unsigned(hr));
         return nullptr;
     }
+    return device;
+}
+
+winrt::com_ptr<IAudioEndpointVolume> ActivateVolume(IMMDevice* device)
+{
     winrt::com_ptr<IAudioEndpointVolume> volume;
     if (const HRESULT hr = device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_INPROC_SERVER, nullptr, volume.put_void()); FAILED(hr) || !volume) {
         Log(L"status: Activate(IAudioEndpointVolume) failed (0x%08X)", unsigned(hr));
         return nullptr;
     }
-    if (id) {
-        LPWSTR rawId = nullptr;
-        if (const HRESULT hr = device->GetId(&rawId); SUCCEEDED(hr) && rawId) {
-            *id = rawId;
-            CoTaskMemFree(rawId);
-        } else {
-            Log(L"status: default audio GetId failed (0x%08X)", unsigned(hr));
-        }
-    }
-    winrt::com_ptr<IPropertyStore> props;
-    if (name) {
-        if (const HRESULT hr = device->OpenPropertyStore(STGM_READ, props.put()); SUCCEEDED(hr) && props) {
-            PROPVARIANT v;
-            PropVariantInit(&v);
-            if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &v)) && v.vt == VT_LPWSTR && v.pwszVal)
-                *name = v.pwszVal;
-            PropVariantClear(&v);
-        } else {
-            Log(L"status: audio OpenPropertyStore failed (0x%08X)", unsigned(hr));
-        }
-    }
     return volume;
+}
+
+void ReadDeviceName(IMMDevice* device, std::wstring& name)
+{
+    winrt::com_ptr<IPropertyStore> props;
+    if (const HRESULT hr = device->OpenPropertyStore(STGM_READ, props.put()); SUCCEEDED(hr) && props) {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &v)) && v.vt == VT_LPWSTR && v.pwszVal)
+            name = v.pwszVal;
+        PropVariantClear(&v);
+    } else {
+        Log(L"status: audio OpenPropertyStore failed (0x%08X)", unsigned(hr));
+    }
+}
+
+winrt::com_ptr<IAudioEndpointVolume> DefaultVolume(std::wstring* name = nullptr)
+{
+    auto device = DefaultDevice();
+    if (!device)
+        return nullptr;
+    if (name)
+        ReadDeviceName(device.get(), *name);
+    return ActivateVolume(device.get());
 }
 
 // Forwards Core Audio's volume notifications (on its own thread) as a message.
@@ -269,6 +277,22 @@ void QueryNetwork(SystemStatus& s)
     DeriveNetworkStatus(s, online, connected, globalNet, {});
 }
 
+SystemStatus ReadPowerAndNetwork()
+{
+    SystemStatus s;
+    SYSTEM_POWER_STATUS ps{};
+    if (GetSystemPowerStatus(&ps)) {
+        // 128: no system battery; 255: unknown.
+        s.battery = ps.BatteryFlag != 128 && ps.BatteryFlag != 255 && ps.BatteryLifePercent <= 100;
+        s.batteryPercent = s.battery ? ps.BatteryLifePercent : -1;
+        s.charging = ps.ACLineStatus == 1;
+        s.batteryMinutes = s.battery && !s.charging && ps.BatteryLifeTime != DWORD(-1) ? int(ps.BatteryLifeTime / 60) : -1;
+    }
+    s.airplane = ReadAirplaneModeFast();
+    QueryNetwork(s);
+    return s;
+}
+
 } // namespace
 
 int PickPrimaryLink(const std::vector<LinkRouteInfo>& c)
@@ -305,18 +329,33 @@ void SystemStatusReader::UnwatchVolume()
     watchedEndpointId_.clear();
 }
 
-void SystemStatusReader::WatchVolume()
+void SystemStatusReader::ReadVolume(SystemStatus& status)
 {
-    std::wstring endpointId;
-    winrt::com_ptr<IAudioEndpointVolume> volume = DefaultVolume(nullptr, &endpointId);
-    if (!volume || endpointId.empty()) {
+    auto device = DefaultDevice();
+    if (!device) {
         UnwatchVolume();
         return;
     }
+    std::wstring endpointId;
+    LPWSTR rawId = nullptr;
+    if (SUCCEEDED(device->GetId(&rawId)) && rawId)
+        endpointId = rawId;
+    CoTaskMemFree(rawId);
+    if (watched_ && watchedEndpointId_ != endpointId)
+        UnwatchVolume();
+    auto volume = watched_ ? watched_ : ActivateVolume(device.get());
     float level = 0;
-    if (watched_ && endpointId == watchedEndpointId_ && SUCCEEDED(watched_->GetMasterVolumeLevelScalar(&level)))
+    BOOL mute = FALSE;
+    if (!volume || FAILED(volume->GetMasterVolumeLevelScalar(&level)) || FAILED(volume->GetMute(&mute))) {
+        UnwatchVolume();
         return;
-    UnwatchVolume();
+    }
+    ReadDeviceName(device.get(), status.audioDevice);
+    status.audio = true;
+    status.volume = int(std::lround(level * 100));
+    status.muted = mute != FALSE;
+    if (watched_ || endpointId.empty())
+        return;
     if (!callback_)
         callback_ = winrt::make<VolumeCallback>(notify_, volumeMessage_);
     if (const HRESULT hr = volume->RegisterControlChangeNotify(callback_.get()); SUCCEEDED(hr)) {
@@ -345,7 +384,13 @@ SystemStatusReader::~SystemStatusReader()
     CloseHandle(quit_);
 }
 
-void SystemStatusReader::Refresh() { SetEvent(wake_); }
+void SystemStatusReader::Refresh()
+{
+    fullRequested_.store(true, std::memory_order_release);
+    SetEvent(wake_);
+}
+
+void SystemStatusReader::RefreshVolume() { SetEvent(wake_); }
 
 void SystemStatusReader::Run()
 {
@@ -356,9 +401,14 @@ void SystemStatusReader::Run()
         return;
     }
     HANDLE events[] = {quit_, wake_};
+    SystemStatus base;
     while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
-        auto status = std::make_unique<SystemStatus>(QuerySystemStatus());
-        WatchVolume();
+        // A volume event never cancels a pending full refresh. Read audio last so
+        // a slow network query cannot overwrite a more recent slider position.
+        if (fullRequested_.exchange(false, std::memory_order_acq_rel))
+            base = ReadPowerAndNetwork();
+        auto status = std::make_unique<SystemStatus>(base);
+        ReadVolume(*status);
         if (WaitForSingleObject(quit_, 0) == WAIT_OBJECT_0)
             break;
         PostOwned(notify_, readyMessage_, 0, std::move(status));
@@ -371,19 +421,7 @@ void SystemStatusReader::Run()
 
 SystemStatus QuerySystemStatus()
 {
-    SystemStatus s;
-    SYSTEM_POWER_STATUS ps{};
-    if (GetSystemPowerStatus(&ps)) {
-        // 128: no system battery; 255: unknown.
-        s.battery = ps.BatteryFlag != 128 && ps.BatteryFlag != 255 && ps.BatteryLifePercent <= 100;
-        s.batteryPercent = s.battery ? ps.BatteryLifePercent : -1;
-        s.charging = ps.ACLineStatus == 1;
-        s.batteryMinutes = s.battery && !s.charging && ps.BatteryLifeTime != DWORD(-1) ? int(ps.BatteryLifeTime / 60) : -1;
-    } else {
-        Log(L"status: GetSystemPowerStatus failed (%lu)", GetLastError());
-    }
-    s.airplane = ReadAirplaneModeFast();
-    QueryNetwork(s);
+    SystemStatus s = ReadPowerAndNetwork();
     // Read interactive volume last: a slower network query must not
     // deliver a volume value captured before the user's latest input.
     if (auto v = DefaultVolume(&s.audioDevice)) {

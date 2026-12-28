@@ -116,6 +116,7 @@ public sealed partial class MainWindow
         private int ChosenIcon => M.CurrentSettings.StartIcon switch { "small" => 0, "large" => 2, "xlarge" => 3, _ => 1 };
         protected override bool IsOpen => true;
         protected override MaterialSurface Surface => MaterialSurface.Start;
+        protected override GlassScene Glass => GlassScene.Spotlight;
         // The scene keeps one scale whichever size is chosen, that of the large menu (large grid,
         // large icons): the bar stays put and the menu grows or shrinks beside it. A larger menu is
         // drawn smaller as a whole (MenuScale) to stay in the stage.
@@ -333,6 +334,7 @@ public sealed partial class MainWindow
 
     private sealed class StatusScene : ModuleScene
     {
+        protected override GlassScene Glass => GlassScene.Control;
         private const double CW = Design.PopupWidth, CGap = Design.PopupGap, ModuleH = Design.RowXl,
             TopH = 2 * ModuleH + CGap, SliderH = Design.RowXl, Pad = Design.PopupPadModule;
         // control::kLeadX, kTextX: every module's leading column (36 wide) and where its words start.

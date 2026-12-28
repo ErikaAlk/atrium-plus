@@ -20,6 +20,7 @@ namespace atrium {
 using namespace widget_detail;
 
 namespace {
+constexpr int kAnalog = 14, kDigital = 15;
 
 size_t StepBack(const std::wstring& text, size_t i)
 {
@@ -1096,13 +1097,16 @@ void DesktopWidgets::PickCity(Widget& w, POINT at)
 {
     if (!menu)
         return;
-    const std::vector<std::wstring> cities = WidgetCities(w.kind, w.content.cities);
+    const auto initialCities = WidgetCities(w.kind, w.content.cities);
     std::vector<MenuEntry> slots{{Tr(L"Change which city"), 0, false, false, true}};
-    for (size_t i = 0; i < cities.size(); ++i)
-        slots.push_back({Tr(cities[i].c_str()), int(i) + 1});
+    for (size_t i = 0; i < initialCities.size(); ++i)
+        slots.push_back({Tr(initialCities[i].c_str()), int(i) + 1});
     Widget* target = &w;
-    menu->Open(std::move(slots), at, MenuPlace::Below, [this, target, at, cities](int slot) {
+    menu->Open(std::move(slots), at, MenuPlace::Below, [this, target, at](int slot) {
         if (slot <= 0 || !Has(target))
+            return;
+        const auto cities = WidgetCities(target->kind, target->content.cities);
+        if (size_t(slot) > cities.size())
             return;
         std::vector<MenuEntry> list{{TrFormat(L"Change “%s” to", Tr(cities[size_t(slot - 1)].c_str())), 0, false, false, true}};
         const auto& all = WorldCities();
@@ -1114,18 +1118,42 @@ void DesktopWidgets::PickCity(Widget& w, POINT at)
             Widget& wd = *target;
             std::vector<std::wstring> chosen = cities;
             chosen[size_t(slot - 1)] = WorldCities()[size_t(pick - 1)].name;
+            if (chosen.size() < wd.content.cities.size())
+                chosen.insert(chosen.end(), wd.content.cities.begin() + chosen.size(), wd.content.cities.end());
             wd.content.cities = std::move(chosen);
             Save();
             wd.surface->Invalidate();
             Log(L"widgets: a world clock shows %s", wd.content.cities[size_t(slot - 1)].c_str());
         });
     });
+    if (w.kind == WidgetKind::Digital)
+        menu->EnableReorder([this, target](int from, int to) {
+            if (!Has(target))
+                return;
+            auto cities = WidgetCities(target->kind, target->content.cities);
+            if (from < 1 || to < 1 || size_t(std::max(from, to)) > cities.size())
+                return;
+            const int step = from < to ? 1 : -1;
+            for (int i = from - 1; i != to - 1; i += step)
+                std::swap(cities[i], cities[i + step]);
+            auto& saved = target->content.cities;
+            if (saved.size() < cities.size())
+                saved.resize(cities.size());
+            std::move(cities.begin(), cities.end(), saved.begin());
+            Save();
+            target->surface->Invalidate();
+        });
 }
 
 // What a kind adds to the menu: the photos' folder, the cities, the organizers', the reminders'.
 void DesktopWidgets::KindMenu(Widget& w, std::vector<MenuEntry>& entries, std::wstring& unpin) const
 {
     constexpr int kFolder = 5, kNextPhoto = 6, kClearDone = 7, kCities = 9; // Menu's
+    if (w.kind == WidgetKind::Clock || w.kind == WidgetKind::Digital) {
+        entries.push_back({Tr(L"Analog clock"), kAnalog, w.kind == WidgetKind::Clock});
+        entries.push_back({Tr(L"Digital clock"), kDigital, w.kind == WidgetKind::Digital});
+        entries.push_back({});
+    }
     if (w.kind == WidgetKind::Photos) {
         entries.push_back({Tr(L"Choose a photo folder…"), kFolder});
         entries.push_back({Tr(L"Next photo"), kNextPhoto});
@@ -1212,6 +1240,16 @@ void DesktopWidgets::Menu(Widget& w)
         case kLarge: Resize(wd, cmd == kSmall ? WidgetSize::Small : cmd == kMedium ? WidgetSize::Medium : WidgetSize::Large); break;
         case kFolder: PickFolder(wd); break;
         case kCities: PickCity(wd, p); break;
+        case kAnalog:
+        case kDigital: {
+            const auto kind = cmd == kAnalog ? WidgetKind::Clock : WidgetKind::Digital;
+            if (wd.kind != kind) {
+                wd.kind = kind;
+                Save();
+                wd.surface->Invalidate();
+            }
+            break;
+        }
         case kNextPhoto: LoadPhoto(wd, true); break;
         case kClearDone:
             EndEdit(wd);

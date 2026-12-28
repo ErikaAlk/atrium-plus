@@ -8,6 +8,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -26,6 +27,8 @@ struct StageDisplayTarget {
 struct StageSavedWindow {
     uintptr_t hwnd = 0;
     std::wstring key;
+    uint64_t owner = 0;
+    DWORD token = 0;
 };
 
 struct StageDisplaySavedState {
@@ -155,10 +158,22 @@ inline StageDisplaySavedState ParseSingleStageState(const winrt::Windows::Data::
             if (!o.HasKey(L"hwnd") || !o.HasKey(L"key") || o.GetNamedValue(L"hwnd").ValueType() != json::JsonValueType::Number ||
                 o.GetNamedValue(L"key").ValueType() != json::JsonValueType::String)
                 continue;
-            const auto hwndVal = static_cast<uintptr_t>(o.GetNamedNumber(L"hwnd"));
+            const double handle = o.GetNamedNumber(L"hwnd");
+            if (handle <= 0 || handle > 9007199254740991.0 || handle > double(UINTPTR_MAX) || handle != std::trunc(handle))
+                continue;
+            const auto hwndVal = static_cast<uintptr_t>(handle);
+            const auto readId = [&](const wchar_t* name) -> DWORD {
+                if (!o.HasKey(name) || o.GetNamedValue(name).ValueType() != json::JsonValueType::Number)
+                    return 0;
+                const double n = o.GetNamedNumber(name);
+                return n > 0 && n <= UINT32_MAX && n == std::trunc(n) ? DWORD(n) : 0;
+            };
+            const DWORD pid = readId(L"pid"), tid = readId(L"tid"), token = readId(L"token");
+            if ((o.HasKey(L"pid") || o.HasKey(L"tid") || o.HasKey(L"token")) && (!pid || !tid || !token))
+                continue;
             std::wstring key(o.GetNamedString(L"key"));
             if (hwndVal != 0 && !key.empty())
-                state.parked.push_back({hwndVal, std::move(key)});
+                state.parked.push_back({hwndVal, std::move(key), (uint64_t(pid) << 32) | tid, token});
         }
     }
     if (root.HasKey(L"sets") && root.GetNamedValue(L"sets").ValueType() == json::JsonValueType::Array) {
@@ -216,6 +231,11 @@ inline std::wstring SerializeStageHostStateJson(const std::unordered_map<std::ws
             json::JsonObject o;
             o.SetNamedValue(L"hwnd", json::JsonValue::CreateNumberValue(static_cast<double>(w.hwnd)));
             o.SetNamedValue(L"key", json::JsonValue::CreateStringValue(w.key));
+            if (w.owner && w.token) {
+                o.SetNamedValue(L"pid", json::JsonValue::CreateNumberValue(DWORD(w.owner >> 32)));
+                o.SetNamedValue(L"tid", json::JsonValue::CreateNumberValue(DWORD(w.owner)));
+                o.SetNamedValue(L"token", json::JsonValue::CreateNumberValue(w.token));
+            }
             parkedArr.Append(o);
         }
         json::JsonArray setsArr;

@@ -52,9 +52,24 @@ std::wstring TintText(uint32_t tint)
     return text;
 }
 
+template<typename T> void MigrateGlassPreset(T& m)
+{
+    if (m.preset != L"liquid" && m.preset != L"frosted")
+        return;
+    const Material preset = m.preset == L"liquid" ? Material{} : Material{L"frosted", 0.46, 0.28, 6, 10, 0, 0.45, 0.30, 0xFDFDFD};
+    m.transparency = preset.transparency;
+    m.blur = preset.blur;
+    m.refraction = preset.refraction;
+    m.edge = preset.edge;
+    m.dispersion = preset.dispersion;
+    m.highlight = preset.highlight;
+    m.shadow = preset.shadow;
+    m.tint = preset.tint;
+}
+
 // A surface's own material (materialTaskbar, ...): an object, its missing values the
 // global material's; null: none, the global one; anything else keeps what there was.
-void ReadMaterialsJson(const json::JsonObject& o, Settings& s)
+void ReadMaterialsJson(const json::JsonObject& o, Settings& s, bool migrate)
 {
     for (size_t i = 1; i < kMaterialSurfaces; ++i) {
         const wchar_t* key = kMaterialKeys[i];
@@ -83,6 +98,8 @@ void ReadMaterialsJson(const json::JsonObject& o, Settings& s)
         num(L"highlight", out.highlight);
         num(L"shadow", out.shadow);
         ReadTintJson(m, out.tint);
+        if (migrate && m.HasKey(L"preset"))
+            MigrateGlassPreset(out);
         s.materials[i] = std::move(out);
     }
 }
@@ -241,6 +258,7 @@ void ReadModuleSettingsJson(const json::JsonObject& o, Settings& s)
     flag(L"stageScrollWrap", s.stageScrollWrap);
     flag(L"stageNotFullscreen", s.stageNotFullscreen);
     flag(L"hideTaskbar", s.hideTaskbar);
+    flag(L"finder", s.finder);
     flag(L"hideTaskbarKeepWindow", s.hideTaskbarKeepWindow);
     flag(L"genieMinimize", s.genieMinimize);
     if (o.HasKey(L"genieSpeed") && o.GetNamedValue(L"genieSpeed").ValueType() == json::JsonValueType::String)
@@ -571,6 +589,7 @@ void WriteSystemJson(const json::JsonObject& o, const Settings& s)
     flag(L"stageNotFullscreen", s.stageNotFullscreen);
     WriteStringArrayJson(o, L"stageExcluded", s.stageExcluded);
     flag(L"hideTaskbar", s.hideTaskbar);
+    flag(L"finder", s.finder);
     flag(L"hideTaskbarKeepWindow", s.hideTaskbarKeepWindow);
     flag(L"genieMinimize", s.genieMinimize);
     str(L"genieSpeed", s.genieSpeed);
@@ -749,7 +768,10 @@ bool Settings::FromJson(const std::wstring& text, const Settings& base, Settings
         return false;
     Settings s = base;
     ReadBarSettingsJson(o, s);
-    ReadMaterialsJson(o, s); // after the global material: theirs start from it
+    const bool migrate = o.HasKey(L"version") && o.GetNamedValue(L"version").ValueType() == json::JsonValueType::Number && o.GetNamedNumber(L"version") < 3;
+    if (migrate)
+        MigrateGlassPreset(s);
+    ReadMaterialsJson(o, s, migrate); // after the global material: theirs start from it
     ReadModuleSettingsJson(o, s);
     ReadExtrasSettingsJson(o, s);
     auto num = [&](const wchar_t* k, double& v) {

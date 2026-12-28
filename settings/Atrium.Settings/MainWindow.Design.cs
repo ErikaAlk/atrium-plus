@@ -267,7 +267,7 @@ public sealed partial class MainWindow
             Place();
             if (Math.Abs(width - rendered) >= 48) Render();
         };
-        PhotoChanged += () => { if (width > 0) Render(); };
+        _refreshComparison = () => { if (width > 0) Render(); };
         _compareBuilt = true;
         return stage;
     }
@@ -292,7 +292,7 @@ public sealed partial class MainWindow
         s.Height = 60;
         s.CornerRadius = 30;
         double k = 1.4;
-        var spec = GlassSpec.For(s, k * rs);
+        var spec = GlassSpec.For(s, k * rs, GlassScene.Dock);
         int inset = (int)spec.Inset;
         int bw = (int)Math.Round((w - 80) * rs), bh = (int)Math.Round(60 * k * rs);
         int bx = (pw - bw) / 2, by = (ph - bh) / 2;

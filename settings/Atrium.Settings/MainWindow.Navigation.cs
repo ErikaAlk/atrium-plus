@@ -88,15 +88,21 @@ public sealed partial class MainWindow
     private void ShowPage(int index)
     {
         if (_page == 8 && index != 8) StopDesignAnimations();
+        if (_page == FinderPage && index != FinderPage) _finderCache = null;
         if (index != MaterialPage) ReturnLent(); // its page shows the stage lent to the material page
         _page = index;
+        CenterScroll.IsEnabled = _settingsLoaded || _mains[index] == MainAbout;
+        InspectorScroll.IsEnabled = _settingsLoaded;
         for (int i = 0; i < _mains.Length; i++)
         {
             _mains[i].Visibility = i == index ? Visibility.Visible : Visibility.Collapsed;
             if (_sides[i] is { } side) side.Visibility = i == index ? Visibility.Visible : Visibility.Collapsed;
         }
         PageTitle.Text = PageTitles[index];
-        HeroBlock.Visibility = HeroShown(index) ? Visibility.Visible : Visibility.Collapsed;
+        bool finder = _mains[index] == MainFinder;
+        HeroBlock.Visibility = HeroShown(index) || finder ? Visibility.Visible : Visibility.Collapsed;
+        HeroFrame.Visibility = finder ? Visibility.Collapsed : Visibility.Visible;
+        FinderFrame.Visibility = finder ? Visibility.Visible : Visibility.Collapsed;
         MaterialTargetBar.Visibility = index == MaterialPage ? Visibility.Visible : Visibility.Collapsed;
         LoupeToggle.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
         Loupe.Visibility = index == 0 && HeroShown(index) && LoupeSwitch.IsOn ? Visibility.Visible : Visibility.Collapsed;
@@ -123,7 +129,8 @@ public sealed partial class MainWindow
             if (fromLoad) ShowStagePreview(false);
             else StageRenderGlass(StageCanvas.Width, StageCanvas.Height);
         }
-        if (_page >= 10) ShowModulePreview(_page);
+        if (_page is >= 10 and <= SpotlightPage) ShowModulePreview(_page);
+        if (_page == FinderPage) ShowFinderPreview();
     }
 
     private void ActivatePageAfterLoad(int index)
@@ -136,8 +143,7 @@ public sealed partial class MainWindow
         if (_mains[index] == MainWidgets)
         {
             if (WidgetGallery.Children.Count == 0) BuildWidgetGallery(); // built when first shown
-            else RefreshGallery();
-            ShowWidgetMap();
+            ReloadWidgetLayout();
         }
         if (_mains[index] == MainNotify) ShowNotifyPreview(true);
         if (_mains[index] == MainStatus)
@@ -149,7 +155,12 @@ public sealed partial class MainWindow
         if (_mains[index] == MainDisplays) RefreshDisplays();
         if (_mains[index] == MainSystem) EnsureAdminCard();
         if (_mains[index] == MainMenuBar) RefreshMenuBarPreview();
-        if (index >= 10) EnterModulePage(index);
+        if (index == FinderPage)
+        {
+            RefreshFinder();
+            ShowFinderPreview();
+        }
+        if (index is >= 10 and <= SpotlightPage) EnterModulePage(index);
         else LeaveModulePages();
         if (index == MaterialPage) ShowMaterialPreview();
         ContinuousCorners.Install(_mains[index]);

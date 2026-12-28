@@ -6,8 +6,9 @@
 #include "shell/audio_meter.h"
 #include "shell/media_app.h"
 #include "shell/media_players.h"
-#include "shell/netease_tracks.h"
+#include "shell/media_wait.h"
 #include "shell/shell_icon.h"
+#include "shell/netease_tracks.h"
 #include "win32_path.h"
 
 #include <windows.h>
@@ -68,80 +69,10 @@ constexpr double kRefreshMs = 500; // the sessions read again while only the lev
 constexpr size_t kMaxArtworkBytes = 16 * 1024 * 1024;
 constexpr int kArtworkSizePx = 128;
 
-struct ScopedHandle {
-    HANDLE handle = nullptr;
-    explicit ScopedHandle(HANDLE h) : handle(h) {}
-    ScopedHandle(const ScopedHandle&) = delete;
-    ScopedHandle& operator=(const ScopedHandle&) = delete;
-    ~ScopedHandle()
-    {
-        if (handle)
-            CloseHandle(handle);
-    }
-};
-
-struct RoInitScope {
-    bool ok = SUCCEEDED(RoInitialize(RO_INIT_MULTITHREADED));
-    RoInitScope() = default;
-    RoInitScope(const RoInitScope&) = delete;
-    RoInitScope& operator=(const RoInitScope&) = delete;
-    ~RoInitScope()
-    {
-        if (ok)
-            RoUninitialize();
-    }
-};
-
-// Each wait has its own event, owned by the handler: a completion that comes after its wait gave up
-// signals nothing anyone else waits on, and never a handle closed since.
-template<typename HandlerT, typename OpT> struct AsyncWaitHandler : winrt::implements<AsyncWaitHandler<HandlerT, OpT>, HandlerT, IAgileObject> {
-    winrt::handle done{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-    HRESULT STDMETHODCALLTYPE Invoke(OpT* /*asyncInfo*/, Wf::AsyncStatus /*status*/) noexcept override
-    {
-        SetEvent(done.get());
-        return S_OK;
-    }
-};
-
-inline winrt::handle DuplicateEventHandle(HANDLE source)
-{
-    HANDLE dup = nullptr;
-    if (source && DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
-        return winrt::handle{dup};
-    return {};
-}
-
-template<typename HandlerT, typename SenderT, typename ArgsT> struct WakeEventHandler
-    : winrt::implements<WakeEventHandler<HandlerT, SenderT, ArgsT>, HandlerT, IAgileObject> {
-    winrt::handle wake;
-    std::shared_ptr<std::atomic<bool>> flag;
-    explicit WakeEventHandler(HANDLE w, std::shared_ptr<std::atomic<bool>> f = nullptr) : wake(DuplicateEventHandle(w)), flag(std::move(f)) {}
-    HRESULT STDMETHODCALLTYPE Invoke(SenderT* /*sender*/, ArgsT* /*args*/) noexcept override
-    {
-        if (flag)
-            flag->store(true, std::memory_order_release);
-        if (wake)
-            SetEvent(wake.get());
-        return S_OK;
-    }
-};
-
-template<typename HandlerT, typename OpT> bool AwaitAsync(OpT* op, HANDLE stopEvent, DWORD timeoutMs)
-{
-    if (!op)
-        return false;
-    auto handler = winrt::make_self<AsyncWaitHandler<HandlerT, OpT>>();
-    if (!handler->done || FAILED(op->put_Completed(handler.get())))
-        return false;
-    HANDLE handles[2] = {stopEvent, handler->done.get()};
-    if (WaitForMultipleObjects(2, handles, FALSE, timeoutMs) == WAIT_OBJECT_0 + 1)
-        return true;
-    // Given up (stopping, or the session never answered): the operation is not wanted any more.
-    winrt::com_ptr<Wf::IAsyncInfo> info;
-    if (SUCCEEDED(op->QueryInterface(IID_PPV_ARGS(info.put()))))
-        info->Cancel();
-    return false;
-}
+using media_wait::AwaitAsync;
+using media_wait::RoInitScope;
+using media_wait::ScopedHandle;
+using media_wait::WakeEventHandler;
 
 std::wstring HStringToWide(HSTRING hs)
 {
@@ -207,6 +138,49 @@ bool IsRpcError(HRESULT hr)
            hr == HRESULT_FROM_WIN32(RPC_S_CALL_FAILED_DNE) || hr == HRESULT_FROM_WIN32(RPC_S_SERVER_TOO_BUSY);
 }
 
+// 回调只标记新曲目。每轮失败的重试由读取线程独立安排，暂停时也能按时唤醒。
+struct MediaReadRetry {
+    unsigned attempts = 0;
+    ULONGLONG due = 0;
+
+    constexpr bool Begin(bool changed, ULONGLONG now)
+    {
+        if (changed)
+            attempts = 0;
+        else if (!due || now < due)
+            return false;
+        due = 0;
+        return true;
+    }
+    constexpr void Failed(ULONGLONG now)
+    {
+        if (attempts < 3)
+            due = now + (500ULL << attempts++);
+    }
+    static constexpr DWORD Wait(DWORD interval, ULONGLONG deadline, ULONGLONG now)
+    {
+        if (!deadline)
+            return interval;
+        return now >= deadline ? 0 : std::min(interval, DWORD(deadline - now));
+    }
+};
+
+static_assert(MediaReadRetry::Wait(INFINITE, 600, 100) == 500 && MediaReadRetry::Wait(INFINITE, 600, 601) == 0);
+static_assert(MediaReadRetry::Wait(INFINITE, 0, 100) == INFINITE && MediaReadRetry::Wait(kSampleIntervalMs, 600, 100) == kSampleIntervalMs);
+static_assert([] {
+    MediaReadRetry retry;
+    for (ULONGLONG delay : {500ULL, 1000ULL, 2000ULL}) {
+        retry.Failed(100);
+        if (retry.Begin(false, 99 + delay) || !retry.Begin(false, 100 + delay))
+            return false;
+    }
+    retry.Failed(100);
+    if (retry.due || !retry.Begin(true, 101))
+        return false;
+    retry.Failed(101);
+    return retry.due == 601 && retry.Begin(true, 110) && !retry.due;
+}());
+
 struct TrackedSession {
     winrt::com_ptr<Wmc::IGlobalSystemMediaTransportControlsSession> session;
     winrt::com_ptr<IUnknown> identity;
@@ -214,8 +188,7 @@ struct TrackedSession {
     EventRegistrationToken playbackToken{}, mediaToken{}, timelineToken{};
     std::shared_ptr<std::atomic<bool>> mediaDirty{std::make_shared<std::atomic<bool>>(true)};
     std::shared_ptr<std::atomic<bool>> timelineDirty{std::make_shared<std::atomic<bool>>(false)};
-    int mediaFailCount = 0;
-    double mediaRetryAfterMs = 0.0;
+    MediaReadRetry mediaRetry;
     double lastPlayingMs = 0.0;
     std::shared_ptr<const IconImage> artwork;
     uint64_t artworkHash = 0;
@@ -252,7 +225,7 @@ struct MediaSessionWatcher::Impl {
     {
         stop_.store(true, std::memory_order_release);
         SetEvent(stopEvent_.handle);
-        SetEvent(wake_.handle);
+        SetEvent(wake_->handle);
         if (thread_.joinable())
             thread_.join();
     }
@@ -263,7 +236,7 @@ struct MediaSessionWatcher::Impl {
             std::lock_guard lock(mutex_);
             queue_.push_back(action);
         }
-        SetEvent(wake_.handle);
+        SetEvent(wake_->handle);
     }
     void SetFilter(bool showPaused, std::wstring appMode, std::vector<std::wstring> apps)
     {
@@ -272,18 +245,18 @@ struct MediaSessionWatcher::Impl {
             filter_ = {showPaused, std::move(appMode), std::move(apps)};
             filterDirty_ = true;
         }
-        SetEvent(wake_.handle);
+        SetEvent(wake_->handle);
     }
     void SetSamplingActive(bool barVisible)
     {
         samplingActive_.store(barVisible, std::memory_order_release);
-        SetEvent(wake_.handle);
+        SetEvent(wake_->handle);
     }
     void SetCardVisible(bool visible)
     {
         const bool was = cardVisible_.exchange(visible, std::memory_order_acq_rel);
         if (visible && !was)
-            SetEvent(wake_.handle);
+            SetEvent(wake_->handle);
     }
 
 private:
@@ -292,7 +265,7 @@ private:
     std::function<void(float, bool)> onPeak_;
     std::atomic<bool> stop_{false}, samplingActive_{true}, cardVisible_{false};
     ScopedHandle stopEvent_{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-    ScopedHandle wake_{CreateEventW(nullptr, FALSE, TRUE, nullptr)};
+    std::shared_ptr<ScopedHandle> wake_ = std::make_shared<ScopedHandle>(CreateEventW(nullptr, FALSE, TRUE, nullptr));
     std::mutex mutex_;
     FilterConfig filter_;
     bool filterDirty_ = true;
@@ -302,6 +275,7 @@ private:
     winrt::com_ptr<Wmc::IGlobalSystemMediaTransportControlsSessionManager> manager_;
     EventRegistrationToken sessionsToken_{}, currentToken_{};
     int managerFailStreak_ = 0;
+    ULONGLONG nextMediaRetry_ = 0;
     std::vector<std::unique_ptr<TrackedSession>> sessions_;
     std::unordered_map<std::wstring, std::wstring> appNameCache_;
     uint64_t nextSessionUid_ = 1, artworkVersion_ = 0;
@@ -368,10 +342,10 @@ private:
 
         auto sessHandler =
             winrt::make<WakeEventHandler<SessionsChangedHandler, Wmc::IGlobalSystemMediaTransportControlsSessionManager, Wmc::ISessionsChangedEventArgs>>(
-                wake_.handle);
+                wake_);
         auto curHandler =
             winrt::make<WakeEventHandler<CurrentChangedHandler, Wmc::IGlobalSystemMediaTransportControlsSessionManager, Wmc::ICurrentSessionChangedEventArgs>>(
-                wake_.handle);
+                wake_);
         manager_->add_SessionsChanged(sessHandler.get(), &sessionsToken_);
         manager_->add_CurrentSessionChanged(curHandler.get(), &currentToken_);
         managerFailStreak_ = 0;
@@ -424,13 +398,13 @@ private:
 
             auto pbHandler =
                 winrt::make<WakeEventHandler<PlaybackChangedHandler, Wmc::IGlobalSystemMediaTransportControlsSession, Wmc::IPlaybackInfoChangedEventArgs>>(
-                    wake_.handle);
+                    wake_);
             auto mdHandler =
                 winrt::make<WakeEventHandler<MediaChangedHandler, Wmc::IGlobalSystemMediaTransportControlsSession, Wmc::IMediaPropertiesChangedEventArgs>>(
-                    wake_.handle, ts->mediaDirty);
+                    wake_, ts->mediaDirty);
             auto tlHandler = winrt::make<
                 WakeEventHandler<TimelineChangedHandler, Wmc::IGlobalSystemMediaTransportControlsSession, Wmc::ITimelinePropertiesChangedEventArgs>>(
-                wake_.handle, ts->timelineDirty);
+                wake_, ts->timelineDirty);
             s->add_PlaybackInfoChanged(pbHandler.get(), &ts->playbackToken);
             s->add_MediaPropertiesChanged(mdHandler.get(), &ts->mediaToken);
             s->add_TimelinePropertiesChanged(tlHandler.get(), &ts->timelineToken);
@@ -443,22 +417,17 @@ private:
         return true;
     }
 
-    void ReadMediaProperties(TrackedSession& ts, double nowMs)
+    void ReadMediaProperties(TrackedSession& ts)
     {
         winrt::com_ptr<MediaPropsOp> op;
         winrt::com_ptr<Wmc::IGlobalSystemMediaTransportControlsSessionMediaProperties> props;
         if (FAILED(ts.session->TryGetMediaPropertiesAsync(op.put())) || !op || !AwaitAsync<MediaPropsHandler>(op.get(), stopEvent_.handle, kAsyncTimeoutMs) ||
             stop_.load(std::memory_order_acquire) || FAILED(op->GetResults(props.put())) || !props) {
-            if (!stop_.load(std::memory_order_acquire) && ts.mediaFailCount < 3) {
-                ++ts.mediaFailCount;
-                ts.mediaRetryAfterMs = nowMs + 2000.0;
-            } else {
-                ts.mediaRetryAfterMs = 0.0;
-            }
+            if (!stop_.load(std::memory_order_acquire))
+                ts.mediaRetry.Failed(GetTickCount64());
             return;
         }
-        ts.mediaFailCount = 0;
-        ts.mediaRetryAfterMs = 0.0;
+        ts.mediaRetry = {};
 
         auto readStr = [&](HRESULT (STDMETHODCALLTYPE Wmc::IGlobalSystemMediaTransportControlsSessionMediaProperties::*fn)(HSTRING*)) {
             HSTRING hs = nullptr;
@@ -518,12 +487,10 @@ private:
         const double nowMs = ClockMs();
         const bool timelineUpdated = ts.timelineDirty->exchange(false, std::memory_order_acq_rel);
         const bool dirty = ts.mediaDirty->exchange(false, std::memory_order_acq_rel);
-        if (dirty) {
-            ts.mediaFailCount = 0;
-            ts.mediaRetryAfterMs = 0.0;
-        }
-        if (dirty || (ts.mediaRetryAfterMs > 0.0 && nowMs >= ts.mediaRetryAfterMs))
-            ReadMediaProperties(ts, nowMs);
+        if (ts.mediaRetry.Begin(dirty, GetTickCount64()))
+            ReadMediaProperties(ts);
+        if (ts.mediaRetry.due && (!nextMediaRetry_ || ts.mediaRetry.due < nextMediaRetry_))
+            nextMediaRetry_ = ts.mediaRetry.due;
 
         outSnap.sessionId = ts.id;
         outSnap.appId = ts.appId;
@@ -660,6 +627,7 @@ private:
             actions.swap(queue_);
         }
 
+        nextMediaRetry_ = 0;
         SyncSessionList();
         winrt::com_ptr<Wmc::IGlobalSystemMediaTransportControlsSession> sysCur;
         winrt::com_ptr<IUnknown> sysCurId;
@@ -744,7 +712,7 @@ private:
             if (woke && !hasCommands && hasPosted_ && WaitForSingleObject(stopEvent_.handle, kDebounceMs) == WAIT_OBJECT_0)
                 break;
             const double nowMs = ClockMs();
-            if (woke || hasCommands || nowMs - refreshedMs >= kRefreshMs) {
+            if (woke || hasCommands || nowMs - refreshedMs >= kRefreshMs || (nextMediaRetry_ && GetTickCount64() >= nextMediaRetry_)) {
                 RefreshAndPost();
                 refreshedMs = nowMs;
             }
@@ -762,8 +730,12 @@ private:
             // A player whose heart is read from its files (NetEase) tells no event when it changes: poll
             // every second while active/playing or while the card is open.
             const bool heartRead = lastPosted_.active && PlayerOf(lastPosted_.appId) == MediaPlayer::Netease && cardVisible_.load(std::memory_order_acquire);
-            const DWORD waitMs = wantSample ? kSampleIntervalMs : hasActivePlayingSession ? static_cast<DWORD>(kRefreshMs) : heartRead ? 1000 : INFINITE;
-            woke = WaitForSingleObject(wake_.handle, waitMs) == WAIT_OBJECT_0;
+            // Without a manager there are no more events to wake an idle reader.
+            const bool retry = !manager_ || managerFailStreak_ != 0;
+            const DWORD idleMs = heartRead || retry ? 1000 : INFINITE;
+            const DWORD interval = wantSample ? kSampleIntervalMs : hasActivePlayingSession ? static_cast<DWORD>(kRefreshMs) : idleMs;
+            const DWORD waitMs = MediaReadRetry::Wait(interval, nextMediaRetry_, GetTickCount64());
+            woke = WaitForSingleObject(wake_->handle, waitMs) == WAIT_OBJECT_0;
         }
         ResetManager();
         wic_ = nullptr;

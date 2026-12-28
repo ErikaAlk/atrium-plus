@@ -18,6 +18,7 @@
     <Compile Include="../../settings/Atrium.Settings/ReleaseInfo.cs" Link="ReleaseInfo.cs" />
     <Compile Include="../../settings/Atrium.Settings/ReleaseInstaller.cs" Link="ReleaseInstaller.cs" />
     <Compile Include="../../settings/Atrium.Settings/ReleaseValidation.cs" Link="ReleaseValidation.cs" />
+    <Compile Include="../../settings/Atrium.Settings/SettingsFileSnapshot.cs" Link="SettingsFileSnapshot.cs" />
     <Compile Include="../../settings/Atrium.Settings/SettingsSession.cs" Link="SettingsSession.cs" />
     <Compile Include="../../settings/Atrium.Settings/ShellIcons.cs" Link="ShellIcons.cs" />
   </ItemGroup>

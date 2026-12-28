@@ -149,6 +149,7 @@ public:
     void EndFade();
     // Apply the analytic glass outline to the content already drawn.
     void MaskRounded(D2D1_RECT_F r, float radius);
+    void MaskRounded(D2D1_RECT_F r, float radius, D2D1_COMPOSITE_MODE mode, float opacity = 1);
     ID2D1DeviceContext* D2D() const { return d2d_; }
 
 private:
@@ -164,6 +165,9 @@ private:
     winrt::com_ptr<ID2D1Image> blurTarget_;
     winrt::com_ptr<ID2D1CommandList> blurList_;
 };
+
+// The margins round a popup's content that its glass's shadow takes (GlassLook), DIP.
+inline constexpr float kMenuShadowDip = 36, kNotificationShadowDip = 28, kSpotlightShadowDip = 56;
 
 class Surface {
 public:
@@ -195,8 +199,9 @@ public:
 
     // Shows the content at `rect` (screen px), popping out of `anchor` (a
     // screen point); activatable surfaces take the foreground.
-    void Show(RECT rect, bool activate, POINT anchor, bool pop = true,
-              bool raiseTopmost = true); // pop: false appears in place (a hand-over from another popup)
+    void Show(RECT rect, bool activate, POINT anchor, bool pop = true, bool raiseTopmost = true, HWND behind = nullptr);
+    // 快捷键打开时键盘仍属于前台应用，借用它的输入队列把前台和焦点接过来。
+    void TakeKeyboard();
     void Move(RECT rect, bool keepZOrder = false);
     void RaiseTopmost();
     // Only `dip` (content coordinates) and the shadow margin round it are on screen and take
@@ -223,6 +228,10 @@ public:
     void SetGlassless(bool on);
     // Whose material its glass takes (the start menu's, the widgets', ...); the global one unless set.
     void SetMaterial(MaterialSurface material);
+    // What kind of interface it is: its glass takes that kind's optics. insetDip: the margin its shadow needs.
+    void SetScene(GlassScene scene, float insetDip);
+    // Presses on the margin reach the windows below, for a surface that stays up while others are used.
+    void SetMarginClickThrough();
     // Separate pieces of glass (content DIP), back to front; empty: the whole
     // content with the radius. Published to the glass when they change.
     void SetShapes(const std::vector<ShapeDip>& shapes, bool animating = false);
@@ -248,6 +257,9 @@ private:
     static LRESULT CALLBACK Proc(HWND, UINT, WPARAM, LPARAM);
     bool HandleFrameMessage(UINT m, WPARAM w);
     bool HandleMouse(UINT m, LPARAM& l);
+    bool OnMargin(POINT screen) const;
+    bool MarginPassesThrough(POINT screen);
+    void SetMarginOpen(bool open);
     bool HandleTouchPan(UINT m, WPARAM w, LPARAM l);
     void Paint();      // the frame now, unless one is being drawn: then the one after
     void PaintFrame();
@@ -258,8 +270,8 @@ private:
     void ResetDevice();
     void RecoverDevice();
     void RetryFrame();
-    void Place(RECT rect, bool keepZOrder = false); // texture = content + margin; desktop HWND stays stationary
-    void ApplyPlacement(bool keepZOrder = false);
+    void Place(RECT rect, bool keepZOrder = false, HWND behind = nullptr);
+    void ApplyPlacement(bool keepZOrder = false, HWND behind = nullptr);
     void ApplyRegion();
     void PublishPanel();
     void StartGlassWait();
@@ -279,6 +291,9 @@ private:
     bool clickThrough_ = false;
     bool glassless_ = false;
     MaterialSurface material_ = MaterialSurface::Global;
+    GlassScene scene_ = GlassScene::Menu;
+    bool marginClickThrough_ = false;
+    bool marginOpen_ = false; // the pointer is on the margin: the window lets it through
     float insetDip_;
     bool visible_ = false;
     bool hiding_ = false;    // closing animation running
@@ -319,7 +334,7 @@ private:
     InkGrid inkGrid_;              // the ink region by region, as published
     std::vector<InkFade> inkCells_; // and each cell's fade
     POINT anchor_{};
-    unsigned pop_ = 0;
+    double popStartMs_ = 0;
     bool popOpen_ = true;
     float rippleX_ = 0, rippleY_ = 0;
     double rippleMs_ = 0;
@@ -349,6 +364,7 @@ private:
     winrt::com_ptr<ID2D1CommandList> roundedMask_;
     D2D1_RECT_F roundedMaskRect_{};
     float roundedMaskRadius_ = 0;
+    float roundedMaskOpacity_ = 1;
     static constexpr size_t kMaxBitmapBytes = 24ULL * 1024 * 1024;
     static constexpr size_t kMaxBitmapCount = 256;
     struct CachedBitmap {

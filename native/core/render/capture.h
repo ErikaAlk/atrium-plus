@@ -1,5 +1,5 @@
 // The backdrop of the glass: one monitor, captured without Atrium's own
-// windows. Two ways:
+// windows, except the desktop widgets, which the glass above them shows. Two ways:
 //  - DXGI Desktop Duplication (preferred): Atrium's windows are excluded from
 //    it alone (WCA_EXCLUDED_FROM_DDA), so screenshots and recordings that use
 //    Windows.Graphics.Capture or GDI still see them;
@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <vector>
 
 namespace atrium {
 
@@ -47,6 +48,8 @@ public:
     virtual ~BackdropSource() = default;
     // The newest frame since the last call, or null; valid until Release().
     virtual ID3D11Texture2D* Acquire() = 0;
+    // 连续取得两张画面时，只有系统能确认指定区域未更新才返回 true。坐标相对于显示器。
+    virtual bool Unchanged(const RECT&) { return false; }
     virtual void Release() = 0;
     virtual bool RequiresPolling() const { return false; }
     // The source stopped (the display mode changed, the secure desktop came): make a new one.
@@ -63,7 +66,7 @@ public:
 
 class MonitorCapture : public BackdropSource {
 public:
-    MonitorCapture(Gpu gpu, HMONITOR monitor, HANDLE frameEvent);
+    MonitorCapture(Gpu gpu, HMONITOR monitor, HANDLE frameEvent, HWND excludedWindow = nullptr);
     ~MonitorCapture() override;
     MonitorCapture(const MonitorCapture&) = delete;
     MonitorCapture& operator=(const MonitorCapture&) = delete;
@@ -81,6 +84,7 @@ private:
 
     Gpu gpu_;
     HMONITOR monitor_ = nullptr;
+    HWND excludedWindow_ = nullptr;
     HANDLE frameEvent_ = nullptr;
     bool paused_ = false;
     bool lost_ = false;
@@ -115,6 +119,8 @@ public:
     DuplicationCapture& operator=(const DuplicationCapture&) = delete;
 
     ID3D11Texture2D* Acquire() override;
+    ID3D11Texture2D* AcquireFor(UINT timeoutMs);
+    bool Unchanged(const RECT& area) override;
     void Release() override;
     bool RequiresPolling() const override { return !paused_ && dup_ != nullptr; }
     bool Lost() const override { return lost_; }
@@ -125,6 +131,10 @@ public:
 
 private:
     winrt::com_ptr<IDXGIOutputDuplication> dup_;
+    UINT metadataBytes_ = 0;
+    bool requireFullFrame_ = true;
+    std::vector<DXGI_OUTDUPL_MOVE_RECT> moves_;
+    std::vector<RECT> dirty_;
     winrt::com_ptr<ID3D11Texture2D> texture_;
     HMONITOR monitor_ = nullptr;
     bool acquired_ = false;
@@ -146,6 +156,7 @@ bool PreferPowerSavingGpu();
 // backdrop); out of every other capture too unless `visible`. In remote-control
 // mode out of none: the glass shows the wallpaper and nothing reads the screen.
 void SetCaptureExclusion(HWND hwnd, bool visible);
+void ClearCaptureExclusion(HWND hwnd);
 
 // Remote-control mode (setting remoteVisible): remote-control apps capture the
 // screen with Desktop Duplication, which must then see Atrium too.

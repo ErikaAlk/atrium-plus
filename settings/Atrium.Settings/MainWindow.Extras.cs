@@ -439,8 +439,7 @@ public sealed partial class MainWindow
         Check(_stLayout, s.FolderStackLayout == "column" ? "column" : "fan");
         int max = StackMaxima.MinBy(n => Math.Abs(n - s.FolderStackMax));
         Check(_stMax, max.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        FillStackList(isFile: false);
-        FillStackList(isFile: true);
+        RefreshStackLists();
         _loading = was;
     }
 
@@ -452,13 +451,44 @@ public sealed partial class MainWindow
 
     private StackItemsGroup? StackGroup(bool isFile) => isFile ? _stFilesGroup : _stFoldersGroup;
 
+    private Dictionary<string, bool> _stackTypes = new(StringComparer.OrdinalIgnoreCase);
+    private int _stackRequest;
+
+    private async void RefreshStackLists()
+    {
+        int request = ++_stackRequest;
+        string[] entries = [.. CurrentSettings.FolderStacks, .. CurrentSettings.FolderStackFiles];
+        var active = entries.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in _stackIconCache.Keys.Where(path => !active.Contains(path)).ToArray())
+            _stackIconCache.Remove(path);
+        FillStackList(false);
+        FillStackList(true);
+        var types = await Task.Run(() =>
+        {
+            var result = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            foreach (string path in entries)
+            {
+                if (request != _stackRequest) break;
+                if (File.Exists(path)) result[path] = true;
+                else if (Directory.Exists(path)) result[path] = false;
+            }
+            return result;
+        });
+        if (_session.Closed || request != _stackRequest) return;
+        _stackTypes = types;
+        FillStackList(false);
+        FillStackList(true);
+        _stScene?.Refresh();
+    }
+
     private void FillStackList(bool isFile)
     {
         var group = StackGroup(isFile);
         if (group == null) return;
         var items = StackItems(isFile);
         var vms = StackVms(isFile);
-        if (!vms.Select(v => v.FullPath).SequenceEqual(items))
+        if (!vms.Select(v => v.FullPath).SequenceEqual(items) ||
+            vms.Any(vm => vm.FallbackIcon != (IsStackFile(vm.FullPath, isFile) ? Icon.File : Icon.Folder)))
         {
             vms.Clear();
             foreach (string path in items)
@@ -557,12 +587,7 @@ public sealed partial class MainWindow
         if (source != null) vm.Icon = source;
     }
 
-    internal static bool IsStackFile(string path, bool defaultIsFile)
-    {
-        if (File.Exists(path)) return true;
-        if (Directory.Exists(path)) return false;
-        return defaultIsFile;
-    }
+    private bool IsStackFile(string path, bool defaultIsFile) => _stackTypes.GetValueOrDefault(path, defaultIsFile);
 
     internal static string StackItemName(string path, bool isFile)
     {
@@ -616,7 +641,7 @@ public sealed partial class MainWindow
                 _stackIconCache[path] = source;
             }
         }
-        if (source != null && picture.Tag as string == path)
+        else if (picture.Tag as string == path)
         {
             picture.Source = source;
             picture.Visibility = Visibility.Visible;
@@ -656,7 +681,7 @@ public sealed partial class MainWindow
             CurrentSettings.ShowFolderStacks = true; // an entry added is a stack wanted
             LoadExtras();
         }
-        FillStackList(isFile);
+        RefreshStackLists();
         Changed();
     }
 

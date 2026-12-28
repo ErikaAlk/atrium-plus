@@ -25,7 +25,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>..\..\assets\atrium.ico</ApplicationIcon>
     <Version>3.3.0</Version>
-    <Product>Atrium Desktop</Product>
+    <Product>Atrium Plus</Product>
     <Copyright>MIT License</Copyright>
     <SatelliteResourceLanguages>zh-Hans;en;ru;tr</SatelliteResourceLanguages>
   </PropertyGroup>
@@ -40,6 +40,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="..\..\assets\finder\foreground.png" LogicalName="Finder.foreground.png" />
     <Content Include="..\..\assets\atrium.ico" Link="Assets\atrium.ico" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\assets\atrium-256.png" Link="Assets\atrium-256.png" CopyToOutputDirectory="PreserveNewest" />
     <!-- The Stage Manager page's windows and icons (drawn by the export-stage-art option of a development build). -->

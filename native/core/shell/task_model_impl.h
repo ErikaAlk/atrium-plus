@@ -97,7 +97,7 @@ struct TaskModel::Impl {
     static BOOL CALLBACK CollectWindow(HWND h, LPARAM lp);
     static void Minimize(HWND h);
     static void BringToFront(HWND h, bool allowStep = true);
-    static void Raise(HWND h);
+    static void Raise(HWND h, bool postRestore = false);
 
     void OnEvent(DWORD event, HWND hwnd);
     void NoteForeground(HWND fg);
@@ -119,11 +119,10 @@ struct TaskModel::Impl {
     std::vector<const TaskScanRec*> SortScanByActivity() const;
     void RecordWindowInGroup(const TaskScanRec& r, size_t pinCount, HWND fg, std::vector<TaskItem>& out, std::unordered_map<std::wstring, TaskMeta>& newMeta,
                              std::unordered_map<std::wstring, size_t>& at, std::unordered_map<std::wstring, ULONGLONG>& firstSeen,
-                             std::unordered_map<std::wstring, std::wstring>& firstTitle, std::unordered_set<std::wstring>& running) const;
+                             std::unordered_map<std::wstring, std::wstring>& firstTitle) const;
     void RetainHiddenProcessTargets(std::unordered_map<std::wstring, TaskMeta>& newMeta) const;
     std::vector<TaskItem> AssembleOrderedItems(std::vector<TaskItem>& out, std::unordered_map<std::wstring, size_t>& at,
-                                               const std::unordered_set<std::wstring>& running, std::unordered_map<std::wstring, ULONGLONG>& firstSeen,
-                                               size_t pinCount);
+                                               std::unordered_map<std::wstring, ULONGLONG>& firstSeen, size_t pinCount);
     bool CommitRebuildResult(std::vector<TaskItem> result);
     bool Rebuild();
 

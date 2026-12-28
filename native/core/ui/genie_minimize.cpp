@@ -3,6 +3,9 @@
 #include "clock.h"
 #include "log.h"
 #include "shell/process_integrity.h"
+#include "shell/games.h"
+#include "shell/task_model.h"
+#include "ui/finder_minimize_message.h"
 
 #include <dwmapi.h>
 
@@ -17,7 +20,40 @@
 
 namespace atrium {
 
+struct GenieThumbnailHost {
+    HWND host = nullptr;
+    HTHUMBNAIL thumbnail = nullptr;
+    WindowSnapshotKey source{};
+    ULONGLONG requested = 0;
+    uint64_t requestId = 0;
+
+    ~GenieThumbnailHost()
+    {
+        if (thumbnail)
+            DwmUnregisterThumbnail(thumbnail);
+        if (host)
+            DestroyWindow(host);
+    }
+};
+
 namespace {
+
+constexpr wchar_t kThumbnailHostClass[] = L"AtriumGenieThumbnailHost";
+constexpr ULONGLONG kThumbnailTimeoutMs = 3000, kThumbnailRetryMs = 60000;
+
+RECT RestoredFrame(HWND window)
+{
+    WINDOWPLACEMENT placement{sizeof(placement)};
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetWindowPlacement(window, &placement) || !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor))
+        return {};
+    if (placement.flags & WPF_RESTORETOMAXIMIZED)
+        return monitor.rcWork;
+    RECT frame = placement.rcNormalPosition;
+    if (!(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
+        OffsetRect(&frame, monitor.rcWork.left - monitor.rcMonitor.left, monitor.rcWork.top - monitor.rcMonitor.top);
+    return frame;
+}
 
 constexpr UINT WM_GENIE_PICTURE = WM_APP + 0x5E;
 constexpr UINT WM_GENIE_RESTORE = WM_APP + 0x5F;
@@ -215,7 +251,7 @@ LRESULT CALLBACK GenieMinimize::OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, 
 GenieMinimize::GenieMinimize(HINSTANCE instance, std::function<std::optional<RECT>(HWND)> target, std::function<bool(HWND)> skip)
     : instance_(instance),
       surface_(instance, L"Atrium Genie", false, 0, false, true),
-      snapshots_(surface_.Hwnd(), WM_GENIE_PICTURE),
+      snapshots_(surface_.Hwnd(), WM_GENIE_PICTURE, WindowSnapshots::Source::Compositor),
       target_(std::move(target)),
       skip_(std::move(skip))
 {
@@ -224,6 +260,14 @@ GenieMinimize::GenieMinimize(HINSTANCE instance, std::function<std::optional<REC
     surface_.SetRegionNone(); // over everything and out of the way until something pours
     surface_.paint = [this](Canvas& c) { Paint(c); };
     surface_.message = [this](UINT m, WPARAM w, LPARAM, LRESULT&) {
+        if (m == FinderWillMinimizeMessage()) {
+            const HWND window = reinterpret_cast<HWND>(w);
+            if (enabled_ && window && window == held_ && window == GetForegroundWindow()) {
+                Arm(Frame(window));
+                Prime(window);
+            }
+            return true;
+        }
         if (m == WM_TIMER && w == kWatchTimer) {
             Watch();
         } else if (m == WM_TIMER && w == kIdleTimer) {
@@ -236,6 +280,10 @@ GenieMinimize::GenieMinimize(HINSTANCE instance, std::function<std::optional<REC
             RunRestores();
         } else if (m == WM_GENIE_PICTURE) {
             for (WindowSnapshots::Result& r : snapshots_.Take()) {
+                if (thumbnailHost_ && r.window == thumbnailHost_->host && r.requestId == thumbnailHost_->requestId) {
+                    TakeThumbnail(r);
+                    continue;
+                }
                 WindowSnapshotKey key{};
                 const bool canCache = r.large.ok && pictureMeta_.contains(r.window) && r.key.pid != 0 &&
                                       QueryWindowSnapshotKey(r.window, ++nextPictureGen_, key) && SnapshotMatchesLiveIdentity(r.key, key);
@@ -388,6 +436,10 @@ void GenieMinimize::Shutdown()
     transitionHolds_.clear();
     pictureCache_.Clear();
     pictureMeta_.clear();
+    backgroundWindows_.clear();
+    backgroundIndex_ = 0;
+    thumbnailHost_.reset();
+    thumbnailAttempts_.clear();
     front_ = nullptr;
     surface_.SetRegionNone();
     surface_.Hide(false);
@@ -540,6 +592,113 @@ void GenieMinimize::PruneWatchMeta(HWND root)
     });
 }
 
+void GenieMinimize::UpdateTasks(const std::vector<TaskItem>& items)
+{
+    backgroundWindows_.clear();
+    std::erase_if(thumbnailAttempts_, [](const auto& entry) { return !IsWindow(entry.first) || !IsIconic(entry.first); });
+    if (!enabled_)
+        return;
+    for (const auto& item : items)
+        backgroundWindows_.insert(backgroundWindows_.end(), item.windows.begin(), item.windows.end());
+}
+
+// 启动前已最小化的窗口没有前台快照。用屏幕外的 DWM 缩略图预先准备还原动画。
+void GenieMinimize::WarmMinimized(const WindowSnapshotKey& key, ULONGLONG now)
+{
+    const HWND window = key.window;
+    const auto attempt = thumbnailAttempts_.find(window);
+    if (attempt != thumbnailAttempts_.end() && now - attempt->second < kThumbnailRetryMs)
+        return;
+    thumbnailAttempts_[window] = now;
+    if (IsGameWindow(window) || WindowHasHigherIntegrity(window))
+        return;
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = instance_;
+    wc.lpszClassName = kThumbnailHostClass;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        return;
+    auto host = std::make_unique<GenieThumbnailHost>();
+    host->host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kThumbnailHostClass, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance_, nullptr);
+    if (!host->host || FAILED(DwmRegisterThumbnail(host->host, window, &host->thumbnail)))
+        return;
+    SIZE size{};
+    if (FAILED(DwmQueryThumbnailSourceSize(host->thumbnail, &size)) || size.cx <= 0 || size.cy <= 0 || size.cx > 16384 || size.cy > 16384)
+        return;
+    const int x = GetSystemMetrics(SM_XVIRTUALSCREEN) - size.cx - 64, y = GetSystemMetrics(SM_YVIRTUALSCREEN) - size.cy - 64;
+    if (!SetWindowPos(host->host, nullptr, x, y, size.cx, size.cy, SWP_NOZORDER | SWP_NOACTIVATE))
+        return;
+    DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_DEFAULT;
+    WINDOWPLACEMENT placement{sizeof(placement)};
+    if (GetWindowPlacement(window, &placement) && (placement.flags & WPF_RESTORETOMAXIMIZED))
+        corner = DWMWCP_DONOTROUND;
+    else
+        DwmGetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+    DwmSetWindowAttribute(host->host, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+    DWM_THUMBNAIL_PROPERTIES properties{};
+    properties.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE;
+    properties.rcDestination = {0, 0, size.cx, size.cy};
+    properties.opacity = 255;
+    properties.fVisible = TRUE;
+    if (FAILED(DwmUpdateThumbnailProperties(host->thumbnail, &properties)))
+        return;
+    ShowWindow(host->host, SW_SHOWNOACTIVATE);
+    host->source = key;
+    host->requested = now;
+    host->requestId = ++nextSnapshotRequestId_;
+    thumbnailHost_ = std::move(host);
+    snapshots_.Request(thumbnailHost_->host, 64, 64, 0, LargePictureMax(window), false, thumbnailHost_->requestId);
+}
+
+void GenieMinimize::TakeThumbnail(WindowSnapshots::Result& result)
+{
+    auto host = std::move(thumbnailHost_);
+    const HWND window = host->source.window;
+    WindowSnapshotKey key{};
+    if (!result.large.ok || !IsIconic(window) || !QueryWindowSnapshotKey(window, ++nextPictureGen_, key) || !SnapshotMatchesLiveIdentity(host->source, key) ||
+        pictureCache_.Find(window, key.pid) || (skip_ && skip_(window)) || !target_ || !target_(window))
+        return;
+    const RECT frame = RestoredFrame(window);
+    if (IsRectEmpty(&frame))
+        return;
+    PictureMeta& meta = EnsureProcessMeta(window, key);
+    if (!pictureCache_.Put(key, frame, std::make_shared<const WindowPicture>(std::move(result.large))))
+        return;
+    meta.frame = frame;
+    meta.pictureId = ++nextPictureId_;
+    meta.poured = true;
+    meta.taken = GetTickCount64();
+    thumbnailAttempts_.erase(window);
+}
+
+void GenieMinimize::WarmBackground(HWND root, ULONGLONG now)
+{
+    if (thumbnailHost_ || backgroundWindows_.empty() || !flights_.empty() || !hwFlights_.empty() || primed_ ||
+        pictureCache_.TotalBytes() >= kPictureBudget * 3 / 4)
+        return;
+    if (backgroundIndex_ >= backgroundWindows_.size())
+        backgroundIndex_ = 0;
+    const HWND window = backgroundWindows_[backgroundIndex_++];
+    WindowSnapshotKey key{};
+    if (window == root || (skip_ && skip_(window)) || !target_ || !target_(window) || !QueryWindowSnapshotKey(window, 0, key) ||
+        key.pid == GetCurrentProcessId() || pictureCache_.Find(window, key.pid))
+        return;
+    if (IsIconic(window)) {
+        WarmMinimized(key, now);
+        return;
+    }
+    if (!Minimizable(window))
+        return;
+    PictureMeta& meta = EnsureProcessMeta(window, key);
+    if (now - meta.taken < kFarMs)
+        return;
+    meta.taken = now;
+    if (IsGameWindow(window) || WindowHasHigherIntegrity(window))
+        return;
+    meta.frame = Frame(window);
+    snapshots_.Request(window, 64, 64, 0, LargePictureMax(window));
+}
+
 // The window in front: its picture kept fresh, and its own minimize animation off once there is one.
 void GenieMinimize::Watch()
 {
@@ -547,6 +706,8 @@ void GenieMinimize::Watch()
         return;
     HWND root = ResolveWatchTarget();
     const ULONGLONG now = GetTickCount64();
+    if (thumbnailHost_ && (now - thumbnailHost_->requested >= kThumbnailTimeoutMs || !IsIconic(thumbnailHost_->source.window)))
+        thumbnailHost_.reset();
     if (root != front_) {
         if (!held_ || !HasActiveHardwareMinimize(held_))
             Release(held_, !(skip_ && skip_(held_)));
@@ -556,8 +717,10 @@ void GenieMinimize::Watch()
     PruneWatchMeta(root);
     if (primed_ && (primed_ != root || now > primedUntil_))
         Unprime();
-    if (!root)
+    if (!root) {
+        WarmBackground(root, now);
         return;
+    }
     WindowSnapshotKey key{};
     if (!QueryWindowSnapshotKey(root, 0, key))
         return;
@@ -585,13 +748,16 @@ void GenieMinimize::Watch()
     GetCursorPos(&pt);
     const float s = float(GetDpiForWindow(root)) / 96.f;
     const RECT& r = meta.frame;
-    const bool atButtons = PtInRect(&r, pt) && pt.y < r.top + LONG(56 * s) && pt.x > r.right - LONG(200 * s);
+    const bool atButtons = PtInRect(&r, pt) && pt.y < r.top + LONG(56 * s) && (pt.x > r.right - LONG(200 * s) || pt.x < r.left + LONG(200 * s));
     if (atButtons && held_ == root) {
         Arm(r);
         Prime(root);
     }
-    if (now - frontSince_ < kDrawnMs || (fits && now - meta.taken < (atButtons ? kNearMs : kFarMs)) || (!fits && now - meta.taken < kDrawnMs))
+    if (now - frontSince_ < kDrawnMs || (fits && now - meta.taken < (atButtons ? kNearMs : kFarMs)) || (!fits && now - meta.taken < kDrawnMs)) {
+        if (fits && !atButtons)
+            WarmBackground(root, now);
         return;
+    }
     meta.taken = now;
     snapshots_.Request(root, 64, 64, 0, LargePictureMax(root));
 }

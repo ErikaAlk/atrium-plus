@@ -50,11 +50,12 @@ bool IsSystemStartMenuWindow(HWND window)
     return IsSystemStartMenuProcessName(base);
 }
 
-WinKey::WinKey(HWND notify, UINT msg, bool alone, bool numbers)
+WinKey::WinKey(HWND notify, UINT msg, bool alone, bool numbers, bool finder)
     : notify_(notify),
       msg_(msg),
       alone_(alone),
       numbers_(numbers),
+      finder_(finder),
       keyToken_(KeyboardHook::Instance().Add(&WinKey::OnKey, this))
 {
     Log(L"winkey: watching the Windows key (%s%s%s)", alone_ ? L"start menu" : L"", alone_ && numbers_ ? L", " : L"", numbers_ ? L"Win + digits" : L"");
@@ -75,9 +76,16 @@ bool WinKey::OnKey(void* context, DWORD vk, DWORD scan, bool extended, bool down
     const bool startOpen = self->startMenuOpen_.load(std::memory_order_acquire);
     const HWND fg = (freshWin && !startOpen) ? GetForegroundWindow() : nullptr;
     const bool passThrough = fg != nullptr && (WindowHasHigherIntegrity(fg) || IsSystemStartMenuWindow(fg));
-    const bool modified = (freshWin || (down && state.key && vk >= '0' && vk <= '9')) &&
+    const bool modified = (freshWin || (down && state.key && ((vk >= '0' && vk <= '9') || vk == 'E'))) &&
                           ((GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_MENU)) & 0x8000) != 0;
-    const WinKeyAction action = StepWinKey(state, vk, down, winAsync, passThrough, modified, injected, self->alone_, self->numbers_);
+    bool openFinder = false;
+    if (self->finder_ && state.key && state.use != WinKeyUse::Forwarded && vk == 'E' && down && !modified && !injected) {
+        wchar_t verb[64]{};
+        DWORD size = sizeof(verb);
+        openFinder = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", nullptr, RRF_RT_REG_SZ, nullptr, verb, &size) == ERROR_SUCCESS &&
+                     !_wcsicmp(verb, L"Atrium.Finder");
+    }
+    const WinKeyAction action = StepWinKey(state, vk, down, winAsync, passThrough, modified, injected, self->alone_, self->numbers_, openFinder);
     if (action.maskRelease) {
         // Keep the placeholder and release in a single batch. If Windows blocks
         // SendInput (for example after a focus change), pass the physical release.

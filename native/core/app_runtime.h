@@ -152,7 +152,7 @@ struct AppState {
     bool imeBubble = true;                  // imeBubble, as last applied
     bool moonriseOn = true;                 // moonrise, as last applied
     HANDLE guard = nullptr;                 // the guard process (EnsureGuard)
-    bool winKeyStart = false, winNumbers = false; // what it watches
+    bool winKeyStart = false, winNumbers = false, winFinder = false;
     bool widgetsOn = false;
     std::wstring desktopDisplay; // effective setting, also available during display broadcasts
     std::vector<DisplayInfo> cachedDisplays;
@@ -218,8 +218,9 @@ void ShowStartMenu(POINT pt);
 void ShowItemMenu(const std::wstring& key, POINT pt);
 void ShowCatalogMenu(const CatalogApp& app, POINT pt, std::function<void(bool)> done, std::vector<AppMenuExtra> extras);
 void ShowOverflow(const std::vector<std::wstring>& keys, RECT anchor);
-void Reorder(const std::wstring& key, int to);
+bool Reorder(const std::wstring& key, int to);
 
+void SyncGlassAppearance();
 void ApplySettings(const Settings& s);
 void SyncRemoteCompatibility();
 void SyncGamePause(bool manualResume = false, bool fromTimer = false, const std::vector<TaskItem>* allTasks = nullptr);
@@ -249,7 +250,8 @@ void HandleAgentDragOverMessage(WPARAM w);
 void HandleAgentDragLeaveMessage();
 void HandleAgentDropFilesMessage(LPARAM l);
 
-void InitializeSubsystems(HINSTANCE instance, Settings& settings);
+struct SettingsDocument;
+void InitializeSubsystems(HINSTANCE instance, SettingsDocument& initial);
 void InitializeMenuBar(HINSTANCE instance); // app_menubar.cpp
 void ConfigureMenuBar(MenuBar& bar);
 void SyncMenuBars(const Settings& settings, bool refresh = false);

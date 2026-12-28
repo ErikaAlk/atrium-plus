@@ -82,7 +82,7 @@ public sealed partial class MainWindow
         Loupe.Background = _loupeBrush;
         _renderWorker = new LatestWorker<RenderJob>(RenderFrame);
         _swatchWorker = new LatestWorker<BarSettings>(job => RenderSwatch(job, SwatchCustom));
-        _previewRunning = new PinVm(this, new PinnedApp("Atrium", Environment.ProcessPath!, "", ""))
+        _previewRunning = new PinVm(this, new PinnedApp("Atrium Plus", Environment.ProcessPath!, "", ""))
         {
             Icon = new BitmapImage(new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "atrium-256.png"))) { DecodePixelWidth = 96 },
         };
@@ -244,7 +244,7 @@ public sealed partial class MainWindow
     private void UpdateHero()
     {
         UpdateReadout();
-        if (HeroBlock.Visibility != Visibility.Visible || _renderWorker == null) return;
+        if (HeroFrame.Visibility != Visibility.Visible || HeroBlock.Visibility != Visibility.Visible || _renderWorker == null) return;
         var bar = ComputeLayout(CurrentSettings);
         if (bar == null) return;
         bool loupe = Loupe.Visibility == Visibility.Visible;
@@ -428,7 +428,7 @@ public sealed partial class MainWindow
         // rises with 跟随鼠标拱起 + 栏上方提前拱起 (hoverRise + riseNear), whether or not the
         // icons take the wave with it.
         double waveRise = j.S.HoverRise && j.S.RiseNear ? Math.Clamp(j.S.Magnify, 1, 2) - 1 : 0;
-        GlassSpec Spec(double ppd) => GlassSpec.For(j.S, bar.S * ppd) with
+        GlassSpec Spec(double ppd) => GlassSpec.For(j.S, bar.S * ppd, GlassScene.Dock) with
         {
             WaveX = (float)((bar.Centre - bar.BarX - bar.BarW / 2) * ppd),
             WaveWidth = (float)(bar.Range * (1 + bar.K / 2) * ppd),
@@ -489,6 +489,7 @@ public sealed partial class MainWindow
     private void ApplyFrames()
     {
         Interlocked.Exchange(ref _uiPending, 0);
+        if (_session.Closed) return;
         if (Interlocked.Exchange(ref _photoPending, null) is { } bg)
         {
             _photoBmp = new WriteableBitmap(bg.Width, bg.Height);
@@ -571,7 +572,7 @@ public sealed partial class MainWindow
         var s = material.Clone();
         s.Height = 60;
         s.CornerRadius = 30;
-        var spec = GlassSpec.For(s, 0.6 * Rs);
+        var spec = GlassSpec.For(s, 0.6 * Rs, GlassScene.Dock);
         int inset = (int)spec.Inset;
         int bw = (int)Math.Round(170 * Rs), bh = (int)Math.Round(36 * Rs);
         int bx = (w - bw) / 2, by = (h - bh) / 2;

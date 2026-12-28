@@ -127,7 +127,14 @@ private:
     uint64_t layoutRefreshRequestedSeq_ = 0, layoutRefreshCompletedSeq_ = 0, layoutRefreshSucceededSeq_ = 0;
     void QueuePrefetch(); // under mutex_
     void PruneIcons(bool sweepStale = false); // under mutex_
-    bool RefreshStartLayout(bool force); // worker only
+    bool RefreshStartLayout(bool force, bool& changed); // worker only
+    void WatchApps();
+    void UnwatchApps();
+    bool TakeAppsChanged();
+    std::vector<HANDLE> programsChanges_;
+    HKEY packagesKey_ = nullptr;
+    HANDLE packagesChange_ = nullptr;
+    bool appsDirty_ = true;
     std::vector<CatalogApp> ResolveStartLayoutPins(const std::vector<CatalogApp>& apps, std::vector<CatalogFolder>& pinGroups) const;
     void RunRefresh(bool forceLayout, uint64_t layoutSeq);
     void RunIconJob(const IconKey& job);

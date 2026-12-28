@@ -114,9 +114,11 @@ void Launchpad::Open(RECT work, HWND previous)
     gridRevealMs_ = 0;
     pageIconIds_ = PageIconIds(page_);
     loading_ = !pageIconIds_.empty() && !catalog_.IconsReady(pageIconIds_, iconPx_); // current page icons first
+    surface_.SetScene(GlassScene::Spotlight, full_ ? 0.f : kSpotlightShadowDip);
     surface_.SetRadius(Radius());
     surface_.SetRegion({}); // Restore the full sheet before it becomes interactive.
     surface_.Show(rect, true, POINT{cx, cy}, false);
+    surface_.TakeKeyboard();
     if (mouseWatcherToken_ <= 0)
         mouseWatcherToken_ = KeyboardHook::Instance().AddMouseDownWatcher(surface_.Hwnd(), kOutsideClickMsg);
     UpdatePageTargets(false);
@@ -283,6 +285,12 @@ void Launchpad::Finish()
 
 void Launchpad::Refresh(bool listChanged)
 {
+    if (listChanged) {
+        for (const auto& key : cachedIconKeys_)
+            surface_.ForgetImage(key);
+        cachedIconKeys_.clear();
+        prewarmed_ = {};
+    }
     if (!surface_.Visible() || closing_)
         return;
     if (listChanged) {
@@ -292,33 +300,50 @@ void Launchpad::Refresh(bool listChanged)
         }
         auto apps = LaunchableApps();
         const bool changed = apps.size() != apps_.size() || !std::equal(apps.begin(), apps.end(), apps_.begin(), [](const CatalogApp& a, const CatalogApp& b) {
-                                 return a.id == b.id && a.name == b.name && a.system == b.system && a.microsoft == b.microsoft;
+                                 return a.id == b.id && a.name == b.name && a.system == b.system && a.microsoft == b.microsoft && a.target == b.target &&
+                                        a.aumid == b.aumid && a.args == b.args && a.workDir == b.workDir && a.installed == b.installed &&
+                                        a.searchAliases == b.searchAliases;
                              });
         if (changed) {
+            const bool initial = apps_.empty();
+            const auto& shown = Shown();
+            const std::wstring selected = sel_ >= 0 && size_t(sel_) < shown.size() ? shown[size_t(sel_)].id : L"";
             BuildStartFolderMap();
             apps_ = std::move(apps);
             Split();
+            hover_ = pressed_ = -1;
+            hoverHit_ = kGlass;
+            states_.Clear();
+            hits_.clear();
             if (!openFolder_.empty()) {
                 const auto* folder = FolderApps(openFolder_);
                 if (!folder || folder->empty())
                     openFolder_.clear();
             }
             if (!query_.empty())
-                Filter();
-            page_ = std::min(page_, Pages() - 1);
+                Filter(initial);
+            if (!initial) {
+                sel_ = RestoreLaunchpadSelection(Shown(), selected, grid_.perPage, page_);
+                pageShown_ = float(page_);
+                pageSpeed_ = 0;
+            }
             UpdatePageTargets(true);
         }
     }
     surface_.Invalidate();
 }
 
-void Launchpad::Filter()
+void Launchpad::Filter(bool resetSelection)
 {
     shown_.clear();
-    const AppCatalog::PreparedQuery q = AppCatalog::PrepareQuery(query_);
-    for (const auto& app : apps_)
-        if (!Hidden(app.id) && AppCatalog::MatchesPrepared(app, q))
-            shown_.push_back(app);
+    if (!query_.empty()) {
+        const AppCatalog::PreparedQuery q = AppCatalog::PrepareQuery(query_);
+        for (const auto& app : apps_)
+            if (!Hidden(app.id) && AppCatalog::MatchesPrepared(app, q))
+                shown_.push_back(app);
+    }
+    if (!resetSelection)
+        return;
     page_ = 0;
     pageShown_ = pageSpeed_ = 0;
     sel_ = query_.empty() || shown_.empty() ? -1 : 0; // Enter opens the best match
@@ -501,6 +526,7 @@ void Launchpad::Paint(Canvas& c)
         c.ink = {};
     }
     const Theme& t = c.theme;
+    const bool firstFrame = lastPaint_ == openedMs_;
     const float dt = float(std::clamp(c.now - lastPaint_, 0.0, 100.0)) / 1000.f;
     lastPaint_ = c.now;
     glideMs_ = dt * 1000;
@@ -527,7 +553,7 @@ void Launchpad::Paint(Canvas& c)
     if (loading_ && !closing_) {
         if (pageIconIds_.empty() || catalog_.IconsReady(pageIconIds_, iconPx_) || c.now - openedMs_ > kLoadWaitMs) {
             loading_ = false;
-            revealedMs_ = c.now;
+            revealedMs_ = firstFrame ? openedMs_ : c.now;
         }
         c.Continue();
     }
@@ -542,6 +568,8 @@ void Launchpad::Paint(Canvas& c)
     catDragPills_.clear();
     PaintSearch(c, t, a);
     if (loading_) {
+        for (const auto& id : pageIconIds_)
+            visibleIcons_.emplace_back(id, iconPx_);
         PaintSpinner(c, t, a);
     } else {
         PaintRevealedSheet(c, t);
@@ -717,9 +745,10 @@ void Launchpad::PaintIcon(Canvas& c, const Theme& t, const std::wstring& id, D2D
     visibleIcons_.emplace_back(id, px);
     if (c.Cached(key))
         c.Image(key, IconImage{}, r);
-    else if (IconImage image = catalog_.Icon(id, px); !image.Empty())
+    else if (IconImage image = catalog_.Icon(id, px); !image.Empty()) {
+        cachedIconKeys_.insert(key);
         c.Image(key, image, r);
-    else
+    } else
         kit::IconPlaceholder(c, t, r);
 }
 

@@ -10,6 +10,7 @@
 #include "../motion.h"
 #include "../settings.h"
 #include "glass_renderer.h"
+#include "glass_tone.h"
 #include "panel_glass_host.h"
 #include "paint.h"
 
@@ -362,7 +363,8 @@ bool BarPainter::StepSingleItemMotion(const BarScene& scene, const std::wstring&
     m.inScene = true;
     const float backing = snap ? m.backingTarget : Approach(m.backing, m.backingTarget, dt, 22);
     const bool hovered = scene.hoverKey == key || scene.dragKey == key;
-    const float h = Approach(m.hover, hovered ? 1.f : 0.f, dt, hovered ? motion::kHoverIn : motion::kHoverOut);
+    const float previousHover = m.hover.value;
+    m.hover.Step(hovered, nowMs);
     const float p = Approach(m.press, scene.pressedKey == key && scene.dragKey != key ? 1.f : 0.f, dt, 30);
     const float a = Approach(m.appear, 1.f, dt, 10);
     const float l = Approach(m.lift, scene.dragKey == key ? 1.f : 0.f, dt, 22);
@@ -377,11 +379,10 @@ bool BarPainter::StepSingleItemMotion(const BarScene& scene, const std::wstring&
         m.alertSince = -1;
     // The lit plate pulses softly for its first seconds, then stays lit until the app is opened.
     bool moving = lit && nowMs - m.alertSince < kAlertPulseMs;
+    moving |= m.hover.moving || previousHover != m.hover.value || p != m.press || a != m.appear || l != m.lift || d != m.dot || al != m.alert;
     moving |= backing != m.backing;
     m.backing = backing;
-    moving |= h != m.hover || p != m.press || a != m.appear || l != m.lift || d != m.dot || al != m.alert;
     m.alert = al;
-    m.hover = h;
     m.press = p;
     m.appear = a;
     m.lift = l;
@@ -428,7 +429,8 @@ bool BarPainter::PruneLeavingItems(const BarScene& scene, double dt, bool snap, 
         if (!m.leaving && last != lastApps_.end() && !snap) {
             m.leaving = true;
             m.ghost = last->second;
-            m.hover = m.press = m.lift = 0;
+            m.hover = {};
+            m.press = m.lift = 0;
             m.hop = 0;
         }
         lastApps_.erase(it->first);
@@ -508,8 +510,27 @@ BarAnimation BarPainter::Animate(const BarScene& scene, double nowMs, uint64_t s
     StepWave(scene, dt, anim);
 
     anim.body |= StepItemMotions(scene, nowMs, dt, snap);
+    const auto hovered = std::ranges::find(scene.items, scene.hoverKey, &SceneItem::key);
+    const bool showPlate = hovered != scene.items.end() && scene.dragKey.empty() && scene.magnify <= 1.001f;
+    const float previousAlpha = appHover_.value;
+    appHover_.Step(showPlate, nowMs);
+    anim.body |= appHover_.moving || appHover_.value != previousAlpha;
+    if (showPlate) {
+        const float target = motion_.at(hovered->key).x;
+        if (snap || previousAlpha == 0)
+            appHoverX_ = target;
+        else if (appHoverKey_ == hovered->key)
+            slide(appHoverX_, target, anim.body);
+        anim.body |= appHoverX_ != target;
+        appHoverKey_ = hovered->key;
+        const float half = (hovered->plate.right - hovered->plate.left) / 2;
+        appHoverPlate_ = {appHoverX_ - half, hovered->plate.top, appHoverX_ + half, hovered->plate.bottom};
+    }
     anim.body |= PruneLeavingItems(scene, dt, snap, rebuildLastApps);
-    anim.body |= StepStatusRing(statusMotion_, scene.status, nowMs, dt);
+    if (!scene.statusIcons && std::ranges::find(scene.extras, L"#status", &SceneItem::key) != scene.extras.end())
+        anim.body |= StepStatusRing(statusMotion_, scene.status, nowMs, dt);
+    else
+        statusMotion_ = {};
 
     constexpr double kImeFadeMs = 180;
     const float prevImeFade = imeFade_;
@@ -622,9 +643,7 @@ bool BarPainter::StatusInk(const BarScene& scene, const Readback& backdrop, cons
 
 bool BarPainter::UpdateDotInk(const BarScene& scene, const Readback& backdrop, const Settings& settings, double nowMs)
 {
-    const Material material = settings.MaterialFor(MaterialSurface::Taskbar);
-    float mix = float(1 - material.transparency);
-    float tint = (0.2126f * float((material.tint >> 16) & 255) + 0.7152f * float((material.tint >> 8) & 255) + 0.0722f * float(material.tint & 255)) / 255.f;
+    const GlassTone tone = ToneFor(settings.MaterialFor(MaterialSurface::Taskbar), GlassDark());
     const EdgeFrame frame = BarFrameFor(scene);
     bool moving = false;
     for (const auto& item : scene.items) {
@@ -635,7 +654,7 @@ bool BarPainter::UpdateDotInk(const BarScene& scene, const Readback& backdrop, c
             auto dot = RunningDot(scene, item, m);
             D2D1_POINT_2F p = frame.ToArea(D2D1::Point2F(dot.point.x, dot.point.y + std::round(frame_.slideY)));
             float x = p.x + GlassRenderer::kPad, y = p.y + GlassRenderer::kPad;
-            float luma = backdrop.RegionLuma(x - dot.radiusX, y - dot.radiusY, x + dot.radiusX, y + dot.radiusY) * (1 - mix) + tint * mix;
+            float luma = tone.Luma(backdrop.RegionLuma(x - dot.radiusX, y - dot.radiusY, x + dot.radiusX, y + dot.radiusY));
             if (!m.darkDot && luma > 0.50f)
                 m.darkDot = true;
             else if (m.darkDot && luma < 0.42f)
@@ -661,7 +680,7 @@ bool BarPainter::TryDrawMusicClip(ID2D1DeviceContext2* d2d, const BarScene& scen
     const Motion& m = itMotion->second;
     const float plateCx = (itExtra->plate.left + itExtra->plate.right) / 2;
     const float plateW = std::max(1.f, itExtra->plate.right - itExtra->plate.left);
-    if (m.hover != 0.f || m.press != 0.f || m.lift != 0.f || m.alert != 0.f || m.hop != 0.f || m.leaving || m.appear < 0.999f ||
+    if (m.hover.value != 0.f || m.press != 0.f || m.lift != 0.f || m.alert != 0.f || m.hop != 0.f || m.leaving || m.appear < 0.999f ||
         (m.placed && std::fabs(m.x - plateCx) > 0.01f))
         return false;
     if (wave_.Height(1.f) > 0.001f || std::fabs(wave_.MapX(plateCx) - plateCx) > 0.01f || std::fabs(wave_.Scale(plateCx, plateW) - 1.f) > 0.001f)
@@ -738,6 +757,12 @@ void BarPainter::DrawContent(ID2D1DeviceContext2* d2d, const BarScene& scene, In
     d2d->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE); // premultiplied target: no ClearType
 
     usedBitmaps_.clear();
+    if (appHover_.value > 0 && scene.magnify <= 1.001f) {
+        auto color = wash;
+        color.a *= appHover_.value;
+        brush->SetColor(color);
+        FillContinuousRect(d2d, BarFrameFor(scene).ToArea(appHoverPlate_), scene.plateRadius, brush.get());
+    }
     for (const auto& it : scene.extras)
         DrawItem(d2d, scene, it, brush.get(), inkFor(darkText), BarWashColor(darkText));
     for (const auto& [key, m] : motion_)
@@ -771,8 +796,8 @@ void BarPainter::DrawContent(ID2D1DeviceContext2* d2d, const BarScene& scene, In
         const D2D1_POINT_2F clockShift = BarVectorToArea(frame, shift, 0);
         d2d->SetTransform(D2D1::Matrix3x2F::Translation(clockShift.x, clockShift.y));
         DrawStatusBacking(d2d, brush.get(), clock, scene.plateRadius, m.backing);
-        if (m.hover > 0.001f || m.press > 0.001f) {
-            const D2D1_COLOR_F hv = FadeColor(BarWashColor(darkText), motion::EaseOut(m.hover));
+        if (m.hover.value > 0.001f || m.press > 0.001f) {
+            const D2D1_COLOR_F hv = FadeColor(BarWashColor(darkText), m.hover.value);
             brush->SetColor(kit::Mix(hv, BarPressColor(darkText), m.press));
             FillContinuousRect(d2d, clock, scene.plateRadius, brush.get());
         }
@@ -812,7 +837,7 @@ void BarPainter::DrawItem(ID2D1DeviceContext2* d2d, const BarScene& scene, const
     const D2D1_RECT_F icon = D2D1::RectF(it.icon.left + dx, it.icon.top, it.icon.right + dx, it.icon.bottom);
     const float size = icon.right - icon.left, bx = (icon.left + icon.right) / 2, bottom = icon.bottom;
     const float grow = wave_.Scale(bx, std::max(1.f, plate.right - plate.left)), cx = MapX(bx);
-    const float hover = motion::EaseOut(m.hover), lift = motion::EaseOut(m.lift);
+    const float hover = m.hover.value, lift = motion::EaseOut(m.lift);
     const EdgeFrame frame = BarFrameFor(scene);
     const D2D1_RECT_F plateArea = frame.ToArea(plate), iconArea = frame.ToArea(icon);
     const D2D1_POINT_2F plateAnchor = frame.ToArea(D2D1::Point2F(bx, plate.bottom));
@@ -822,7 +847,9 @@ void BarPainter::DrawItem(ID2D1DeviceContext2* d2d, const BarScene& scene, const
         d2d->SetTransform(D2D1::Matrix3x2F::Scale(grow, grow, plateAnchor) * D2D1::Matrix3x2F::Translation(plateShift.x, plateShift.y));
         DrawStatusBacking(d2d, brush, plateArea, scene.plateRadius, m.backing * m.appear);
     }
-    DrawItemPlates(d2d, scene, brush, wash, plateArea, plateAnchor, plateShift, grow, magnifying, hover, lift, m.alert, m.appear, m.alertSince, lastMs_);
+    const float individualWash = it.key.starts_with(L"#") ? hover : 0.f;
+    DrawItemPlates(d2d, scene, brush, wash, plateArea, plateAnchor, plateShift, grow, magnifying, individualWash, lift, m.alert, m.appear, m.alertSince,
+                   lastMs_);
 
     const float k = grow * (magnifying ? 1.f : 1 + 0.06f * hover) * (1 + 0.08f * lift) * (1 - 0.08f * m.press) * (0.85f + 0.15f * m.appear) *
                     (m.leaving ? 0.45f + 0.55f * m.appear : 1.f);

@@ -143,7 +143,7 @@ void OpenSettingsImpl(const wchar_t* page, bool showErrorUi)
     }
     Log(L"settings: Atrium.Settings.exe not found next to %s", dir.c_str());
     if (showErrorUi) {
-        MessageBoxW(nullptr, Tr(L"Atrium.Settings.exe was not found. Make sure the Settings folder in the installation directory is complete."), L"Atrium",
+        MessageBoxW(nullptr, Tr(L"Atrium.Settings.exe was not found. Make sure the Settings folder in the installation directory is complete."), L"Atrium Plus",
                     MB_ICONWARNING);
     }
 }
@@ -171,7 +171,7 @@ std::thread StartLogonUpdate(const Settings& settings)
 std::optional<int> HandleLaunchCommand(const CoreLaunchOptions& launch, HINSTANCE instance)
 {
     if (launch.uninstall) {
-        if (MessageBoxW(nullptr, Tr(L"Uninstall Atrium? Your personal settings and desktop widget layout will be kept."), L"Atrium",
+        if (MessageBoxW(nullptr, Tr(L"Uninstall Atrium Plus? Your personal settings and desktop widget layout will be kept."), L"Atrium Plus",
                         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) != IDYES)
             return 0;
         wchar_t system[MAX_PATH]{};
@@ -198,7 +198,7 @@ std::optional<int> HandleLaunchCommand(const CoreLaunchOptions& launch, HINSTANC
 bool ReplaceOtherInstanceIfConfirmed(HWND other, bool same, const std::wstring& selfExe)
 {
     if (!same && other &&
-        MessageBoxW(nullptr, Tr(L"Atrium is running from another location. Quit it and use the version in this folder?"), L"Atrium",
+        MessageBoxW(nullptr, Tr(L"Atrium Plus is running from another location. Quit it and use the version in this folder?"), L"Atrium Plus",
                     MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) != IDYES) {
         return false;
     }

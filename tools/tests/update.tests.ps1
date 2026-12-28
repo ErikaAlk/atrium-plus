@@ -16,7 +16,13 @@ function Populate-App([string]$Dir, [hashtable]$Mode) {
     Set-Content -LiteralPath (Join-Path $Dir 'mode.txt') -Value $lines -Encoding ASCII
     Set-Content -LiteralPath (Join-Path $sDir 'mode.txt') -Value $lines -Encoding ASCII
 }
-function Write-TestManifest([string]$Dir, [string]$Version = '2.8.0') { Write-SharedPackageManifest $Dir $Version }
+function Write-TestManifest([string]$Dir, [string]$Version = '2.8.0') {
+    Write-SharedPackageManifest $Dir $Version
+    if ((Split-Path -Leaf $Dir) -eq 'package-background') {
+        $statePath = Join-Path (Split-Path -Parent $Dir) 'ready.json'
+        @{ Directory = $Dir; Version = $Version } | ConvertTo-Json | Set-Content -LiteralPath $statePath -Encoding UTF8
+    }
+}
 function Wait-Log([string]$LogPath, [string]$Pattern) {
     $until = [DateTime]::UtcNow.AddSeconds(5)
     while ([DateTime]::UtcNow -lt $until) {
@@ -471,15 +477,21 @@ static class Stub {
         [void](Write-Utf8Bytes (Join-Path $c.Install 'retired-dir\old.txt') 'retire-dir')
         [void](Write-Utf8Bytes (Join-Path $c.Package 'Settings\shared.dll') 'shared-v2')
         [void](Write-Utf8Bytes (Join-Path $c.Package 'Settings\new-only.dll') 'added-v2')
+        $license = Join-Path $project 'LICENSE'
+        Copy-Item -LiteralPath $license -Destination $c.Install
+        Copy-Item -LiteralPath $license -Destination $c.Package
         Write-TestManifest $c.Install '2.8.0'; Write-TestManifest $c.Package '2.9.0'
         $bRoot = Write-Utf8Bytes (Join-Path $c.Install 'user-note.txt') 'keep-user-note'
         $bSet = Write-Utf8Bytes (Join-Path $c.Install 'Settings\custom.ini') 'keep-custom'
         $bLoc = Write-Utf8Bytes (Join-Path $c.Install 'locales\user.json') '{"u":1}'
         [void]$tracked.Add((Start-Process -FilePath (Join-Path $c.Install 'Atrium.exe') -WindowStyle Hidden -PassThru))
         Wait-Log $c.Log 'v1:Atrium\.exe:start'
-        Invoke-Updater $c
+        # 允许核验相同的文件，但禁止替换它。
+        $lockedLicense = [IO.File]::OpenRead((Join-Path $c.Install 'LICENSE'))
+        try { Invoke-Updater $c } finally { $lockedLicense.Dispose() }
         $res = Get-Content -LiteralPath $c.Result -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($res.error -ne '') { throw "Case 7a failed: $($res.error)" }
+        Assert-SameBytes (Join-Path $c.Install 'LICENSE') ([IO.File]::ReadAllBytes($license)) 'Case 7a'
         if ((Test-Path -LiteralPath (Join-Path $c.Install 'Settings\old-only.dll')) -or
             (Test-Path -LiteralPath (Join-Path $c.Install 'retired-dir'))) { throw 'Case 7a: retired file/dir remained' }
         if (!(Test-Path -LiteralPath (Join-Path $c.Install 'Settings\new-only.dll'))) { throw 'Case 7a: new file missing' }

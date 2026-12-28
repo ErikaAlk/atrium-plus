@@ -85,6 +85,7 @@ private:
     bool OnTimerMessage(WPARAM w);
     void OnMouseDownMessage(POINT pt);
     void OnMouseUpMessage(UINT m, POINT pt);
+    void EndPress();
     void OnOutsideMouseDown(LPARAM l);
     void HandleDeactivate(HWND activating);
     void HandleSettleTimer();
@@ -127,6 +128,7 @@ private:
     RECT tipCell_{};
     std::optional<TrayIcon> lastClick_;
     std::optional<TrayIcon> pressedIcon_;
+    bool refreshPending_ = false;
     POINT lastAt_{};
     ULONGLONG lastWhen_ = 0;
     bool tracking_ = false;

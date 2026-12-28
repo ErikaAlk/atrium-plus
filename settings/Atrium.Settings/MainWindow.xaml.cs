@@ -22,16 +22,16 @@ public sealed partial class MainWindow : Window, IDisposable
     // One slider tile: its group, UI range, and the mapping between the stored
     // value and the slider value (percentages are stored as 0..1).
     private sealed record SliderDef(string Group, string Title, double Min, double Max, double Step, string Unit,
-        Func<BarSettings, double> Get, Action<BarSettings, double> Set, bool Material);
+        Func<BarSettings, double> Get, Action<BarSettings, double> Set, bool Material, bool ShowInFinder = false);
 
     private static SliderDef[] Sliders =>
     [
         new("clarity", Loc.T("Transparency"), 0, 100, 1, "%",
-            s => s.Transparency * 100, (s, v) => s.Transparency = v / 100, true),
+            s => s.Transparency * 100, (s, v) => s.Transparency = v / 100, true, ShowInFinder: true),
         new("clarity", Loc.T("Blur"), 0, 100, 1, "%",
-            s => s.Blur * 100, (s, v) => s.Blur = v / 100, true),
+            s => s.Blur * 100, (s, v) => s.Blur = v / 100, true, ShowInFinder: true),
         new("edge", Loc.T("Refraction"), 0, 60, 1, "px",
-            s => s.Refraction, (s, v) => s.Refraction = v, true),
+            s => s.Refraction, (s, v) => s.Refraction = v, true, ShowInFinder: true),
         new("edge", Loc.T("Refraction edge"), 1, 80, 1, "px",
             s => s.Edge, (s, v) => s.Edge = v, true),
         new("edge", Loc.T("Dispersion"), 0, 50, 1, "%",
@@ -70,7 +70,7 @@ public sealed partial class MainWindow : Window, IDisposable
         Loc.T("Material"), Loc.T("Shape"), Loc.T("Taskbar"), Loc.T("Notifications"), Loc.T("Widgets"),
         Loc.T("Stage Manager"), Loc.T("Displays"), Loc.T("System"), Loc.T("Design language"), Loc.T("About"),
         Loc.T("Start menu"), Loc.T("Tray"), Loc.T("Status bar"), Loc.T("Time"), Loc.T("Input method"), Loc.T("Now Playing"), Loc.T("File Stacks"),
-        Loc.T("Launchpad"), Loc.T("Menu bar"), Loc.T("Spotlight"),
+        Loc.T("Launchpad"), Loc.T("Menu bar"), Loc.T("Spotlight"), Loc.T("Finder"),
     ];
 
     private readonly CoreClient _client = new();
@@ -78,7 +78,7 @@ public sealed partial class MainWindow : Window, IDisposable
     private readonly List<(SliderDef Def, SliderTile Tile)> _rows = [];
     private SliderTile? _widthTile;
     private readonly List<(uint Rgb, Button Button, FrameworkElement Ring)> _tintButtons = [];
-    private bool _loading;
+    private bool _loading, _settingsLoaded;
     private bool _previewBusy, _previewPending;
     private Task<bool>? _saveTask;
     private bool _closePending, _closeAfterCore;
@@ -154,7 +154,7 @@ public sealed partial class MainWindow : Window, IDisposable
         _updateMessage = (handle, message, wparam, lparam, id, data) =>
         {
             if (message == App.OpenPageMessage) { if (wparam.ToUInt64() < (ulong)_mains.Length) SelectPage((int)wparam.ToUInt64()); return IntPtr.Zero; }
-            if (message == App.CloseForUninstallMessage) { _client.Dispose(); Close(); return IntPtr.Zero; }
+            if (message == App.CloseForUninstallMessage) { _ = CloseRequestedAsync(); return IntPtr.Zero; }
             if (message == 0x02E0) UpdateWindowMinimumSize((uint)(wparam.ToUInt64() & 0xFFFF), lparam);
             if (message is 0x007E or 0x02E0 || (message == 0x001A && wparam.ToUInt64() == 0x002F))
             {
@@ -195,13 +195,13 @@ public sealed partial class MainWindow : Window, IDisposable
         [
             MainMaterial, MainShape, MainDock, MainNotify, MainWidgets, MainStage, MainDisplays, MainSystem, DesignStack, MainAbout,
             MainStart, MainTray, MainStatus, MainClock, MainIme, ExtrasPage(NowPlayingPage), ExtrasPage(StacksPage), ExtrasPage(LaunchpadPage), MainMenuBar,
-            ExtrasPage(SpotlightPage),
+            ExtrasPage(SpotlightPage), MainFinder,
         ];
         _sides =
         [
             SideMaterial, SideShape, SideDock, SideNotify, SideWidgets, SideStage, null, null, null, null,
             SideStart, SideTray, SideStatus, SideClock, SideIme, ExtrasSide(NowPlayingPage), ExtrasSide(StacksPage), ExtrasSide(LaunchpadPage), SideMenuBar,
-            ExtrasSide(SpotlightPage),
+            ExtrasSide(SpotlightPage), SideFinder,
         ];
         InitDisplays();
         InitUpdates();
@@ -218,7 +218,7 @@ public sealed partial class MainWindow : Window, IDisposable
             if (_page == 4) RefreshGallery();
             if (_page == 3) ShowNotifyPreview(false);
             if (_page == 5) ShowStagePreview(false);
-            if (_page >= 10) ShowModulePreview(_page);
+            if (_page is >= 10 and <= SpotlightPage) ShowModulePreview(_page);
             if (MaterialScenePage >= 0) ShowModulePreview(MaterialScenePage);
         };
         MainAbout.PathLabel.Text = CoreClient.SettingsPath;
@@ -309,6 +309,7 @@ public sealed partial class MainWindow : Window, IDisposable
             tile.UserValueChanged += v => OnSliderChanged(d, v);
             tile.Engaged += on => OnEngage(d.Title, on);
             _rows.Add((d, tile));
+            if (d.ShowInFinder) AddFinderSlider(d);
             if (d.Group == "width") _widthTile = tile;
             int at = first ? placed.GetValueOrDefault(d.Group) : panel.Children.Count;
             panel.Children.Insert(at, tile);
@@ -456,6 +457,8 @@ public sealed partial class MainWindow : Window, IDisposable
         UpdateBarModule();
         SideWidgets.Load(CurrentSettings);
         SideStage.Load(CurrentSettings);
+        FinderSwitch.IsOn = CurrentSettings.Finder;
+        RefreshFinder();
         RebuildExcluded();
         MainSystem.Load(CurrentSettings);
         MainAbout.Load(CurrentSettings);
@@ -685,6 +688,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void Changed()
     {
+        if (!_settingsLoaded) return;
         _session.MarkEdited();
         UpdateButtons();
         RefreshLoadedPreviews(false);
@@ -692,11 +696,19 @@ public sealed partial class MainWindow : Window, IDisposable
     }
 
     // Title-bar actions appear while there is something to save, and briefly after a save.
+    private bool CanSaveSettings => _settingsLoaded && !_coreChanging && !_reconnecting && _client.CanSave;
+
+    private void UpdateSaveAvailability()
+    {
+        bool canEdit = _settingsLoaded && _session.HasUnsavedChanges && _saveTask == null;
+        RevertButton.IsEnabled = canEdit;
+        SaveButton.IsEnabled = canEdit && CanSaveSettings && !_session.HasPinOverflow;
+    }
+
     private void UpdateButtons()
     {
         bool dirty = _session.Initialized && _session.HasUnsavedChanges;
-        bool canEdit = dirty && _saveTask == null;
-        RevertButton.IsEnabled = canEdit; SaveButton.IsEnabled = canEdit && !_session.HasPinOverflow;
+        UpdateSaveAvailability();
         _flashId++;
         DirtyText.Text = Loc.T("Unsaved");
         DirtyDot.Fill = Tokens.Brush("OrangeBrush");
@@ -744,7 +756,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private async Task<bool> SaveAsync()
     {
-        if (!_session.Initialized) return false;
+        if (!_session.Initialized || !CanSaveSettings) return false;
         if (_saveTask != null)
         {
             if (!await _saveTask) return false;
@@ -759,8 +771,7 @@ public sealed partial class MainWindow : Window, IDisposable
             if (ReferenceEquals(_saveTask, task)) _saveTask = null;
             if (!_session.Closed)
             {
-                RevertButton.IsEnabled = _session.Initialized && _session.HasUnsavedChanges;
-                SaveButton.IsEnabled = _session.Initialized && _session.HasUnsavedChanges && !_session.HasPinOverflow;
+                UpdateSaveAvailability();
             }
         }
     }
@@ -770,7 +781,9 @@ public sealed partial class MainWindow : Window, IDisposable
         if (_session.HasPinOverflow) { ShowPinOverflow(); return false; }
         // What is saved is this snapshot: edits made while it is on its way stay unsaved.
         var sent = _session.Draft.Clone();
-        bool languageChanged = sent.Language != _session.Saved.Language;
+        bool restoreFinder = !sent.Finder && _session.Saved.Finder;
+        if (restoreFinder && !await RunFinderAssociationAsync(false, verifyOnly: true)) return false;
+        if (_session.Closed) return false;
         var result = await _client.CommitAsync(sent.Clone(), _session.InstanceId, _session.Revision);
         if (_session.Closed) return false;
         if (result.IsConflict && result.ServerSaved != null)
@@ -778,24 +791,40 @@ public sealed partial class MainWindow : Window, IDisposable
             _session.ApplyConflict(result.ServerSaved, result.Revision, result.InstanceId);
             LoadIntoControls();
             UpdateButtons();
-            if (_session.HasPinOverflow) { ShowPinOverflow(); ShowStatus(_client.Connected); return false; }
+            if (_session.HasPinOverflow) { UseSavedLanguage().ShowPinOverflow(); return false; }
+            SchedulePreview();
             if (_session.HasUnsavedChanges)
             {
-                SchedulePreview();
-                ShowMessage(InfoBarSeverity.Warning, Loc.T("Settings changed elsewhere"),
+                UseSavedLanguage().ShowMessage(InfoBarSeverity.Warning, Loc.T("Settings changed elsewhere"),
                     Loc.T("The core settings changed before saving. Your unsubmitted edits were kept; review them and click Save again."));
-                ShowStatus(_client.Connected);
                 return false;
             }
         }
         else if (!result.Succeeded) { ShowMessage(InfoBarSeverity.Error, Loc.T("Could not save"), result.Error ?? Loc.T("Could not save")); return false; }
         else { _session.ApplyCommitSuccess(sent, result.InstanceId, result.Revision); }
-        // The settings window's XAML is Chinese source text: re-create it in
-        // the new language, carrying edits made while the save was in flight.
-        if (languageChanged)
+        if (restoreFinder && !_session.Saved.Finder && !await RunFinderAssociationAsync(false))
         {
-            Loc.Apply(sent.Language);
-            App.ReloadWindow(7, _session.Draft, _session.Saved);
+            var recovery = await _client.KeepAssociatedFinderEnabledAsync();
+            if (_session.Closed) return false;
+            if (recovery != null)
+            {
+                _session.ApplyReconnectSnapshot(recovery.Saved, recovery.Current, recovery.InstanceId, recovery.Revision, _session.DraftVersion);
+                LoadIntoControls();
+            }
+            RefreshFinder();
+            UpdateButtons();
+            var window = UseSavedLanguage();
+            window.ShowMessage(InfoBarSeverity.Error, Loc.T("Could not change folder associations"), recovery == null
+                ? Loc.T("Finder could not be re-enabled. Restore the Windows folder associations before opening folders.")
+                : Loc.T("Finder remains enabled because Windows could not restore the previous folder associations."));
+            return false;
+        }
+        if (_session.Closed) return false;
+        RefreshFinder();
+        var windowAfterSave = _closePending && !_session.HasUnsavedChanges ? this : UseSavedLanguage();
+        if (windowAfterSave != this)
+        {
+            if (result.Warning is { } message) windowAfterSave.ShowMessage(InfoBarSeverity.Warning, Loc.T("Settings saved"), message);
             return true;
         }
         Status.IsOpen = false;
@@ -878,7 +907,11 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void InitTheme()
     {
-        _colorsChanged = (_, _) => DispatcherQueue.TryEnqueue(FollowSystemTheme);
+        _colorsChanged = (_, _) => DispatcherQueue.TryEnqueue(() =>
+        {
+            FollowGlassAppearance();
+            FollowSystemTheme();
+        });
         _colors.ColorValuesChanged += _colorsChanged;
         FollowSystemTheme();
     }
@@ -888,6 +921,20 @@ public sealed partial class MainWindow : Window, IDisposable
         if (_colorsChanged == null) return;
         _colors.ColorValuesChanged -= _colorsChanged;
         _colorsChanged = null;
+    }
+
+    private Action? _refreshComparison;
+
+    private void FollowGlassAppearance()
+    {
+        bool dark = GlassTone.ReadSystemDark();
+        if (_session.Closed || dark == GlassTone.SystemDark) return;
+        GlassTone.SystemDark = dark;
+        _swatchSettings = null;
+        _refreshComparison?.Invoke();
+        foreach (var preview in _galleryStages) preview.RenderedMaterial = null;
+        _fixedSwatchWorker?.Post(new SwatchPhoto(Photo.Generation, Photo.Capture()));
+        RefreshLoadedPreviews(true);
     }
 
     private void FollowSystemTheme()

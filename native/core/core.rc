@@ -15,13 +15,13 @@ BEGIN
     BEGIN
         BLOCK "080404b0"
         BEGIN
-            VALUE "CompanyName", "Atrium contributors"
-            VALUE "FileDescription", "Atrium"
+            VALUE "CompanyName", "ErikaAlk"
+            VALUE "FileDescription", "Atrium Plus"
             VALUE "FileVersion", "3.3.0"
             VALUE "InternalName", "Atrium"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "Atrium.exe"
-            VALUE "ProductName", "Atrium"
+            VALUE "ProductName", "Atrium Plus"
             VALUE "ProductVersion", "3.3.0"
         END
     END

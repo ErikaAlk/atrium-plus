@@ -29,12 +29,12 @@
 
 namespace atrium {
 
-inline constexpr DWORD kWpnDebounceMs = 200;
+inline constexpr DWORD kWpnDebounceMs = 40;
 inline constexpr ULONGLONG kWpnSelfEchoMs = 2000;
 inline constexpr ULONGLONG kWpnIdleFallbackMs = 300000;
 inline constexpr ULONGLONG kWpnRecentFallbackMs = 60000;
 inline constexpr ULONGLONG kWpnNoWatchPollMs = 15000;
-inline constexpr ULONGLONG kWpnShmCheckMs = 1000;
+inline constexpr ULONGLONG kWpnShmCheckMs = 250;
 inline constexpr ULONGLONG kWpnDeniedRetryMs = 30000;
 inline constexpr ULONGLONG kWpnWatchRetryMs = 60000;
 
@@ -63,8 +63,7 @@ inline ULONGLONG WpnFailureBackoffMs(int failures) { return failures <= 0 ? 0 : 
 inline bool ShouldLogWpnFailure(int failures) { return failures <= 3 || failures % 100 == 0; }
 
 struct WpnToastSignature {
-    uint64_t hash = 0;
-    int count = 0;
+    std::map<uint32_t, uint64_t> rows;
     bool operator==(const WpnToastSignature&) const = default;
 };
 
@@ -82,10 +81,11 @@ struct WpnShmStamp {
 
 std::optional<WpnShmStamp> ReadWpnShmStamp(const std::wstring& shmPath);
 
-// A second toast can arrive during the listener's own writes. Check once when the quiet period ends.
-inline ULONGLONG WpnChangeDeadline(ULONGLONG now, ULONGLONG suppressUntil, ULONGLONG pending)
+// With a baseline signature, ExecutePoll can filter our own writes without delaying another toast.
+inline ULONGLONG WpnChangeDeadline(ULONGLONG now, ULONGLONG suppressUntil, ULONGLONG pending, bool hasSignature)
 {
-    return pending ? pending : std::max(now + kWpnDebounceMs, suppressUntil);
+    const auto due = hasSignature ? now + kWpnDebounceMs : std::max(now + kWpnDebounceMs, suppressUntil);
+    return pending ? std::min(pending, due) : due;
 }
 
 inline DWORD NextWpnWaitMs(ULONGLONG nowTick, bool watchActive, bool hasPendingDirPoll, ULONGLONG pendingPollAt, ULONGLONG lastPollAt, bool hasActiveToast)
@@ -117,6 +117,11 @@ public:
     NotificationListener& operator=(const NotificationListener&) = delete;
     void SetAlways(bool on) { always_.store(on, std::memory_order_relaxed); }
     bool AccessAllowed() const { return accessAllowed_.load(std::memory_order_acquire); }
+    void OnFlash()
+    {
+        if (AccessAllowed())
+            SetEvent(wake_);
+    }
 
 private:
     void Run();

@@ -54,10 +54,11 @@ public sealed partial class MainWindow
     // Each group under its name; the control above narrows the gallery to one group.
     private void BuildWidgetGallery()
     {
+        var choices = WidgetChoices;
         foreach (string category in WidgetCategoryNames)
         {
             var grid = new ResponsiveGrid { MinCellWidth = 180, Gap = 12 };
-            foreach (var choice in WidgetChoices.Where(c => c.Category == category))
+            foreach (var choice in choices.Where(c => c.Category == category))
                 grid.Children.Add(GalleryCard(choice));
             var section = new StackPanel { Spacing = 8 };
             section.Children.Add(new TextBlock
@@ -310,7 +311,7 @@ public sealed partial class MainWindow
 
     // `material`: the settings the glass is drawn with (by default the global material's); `lastMaterial`,
     // with overlays only: the last tile's.
-    private int PostTiles(object target, double w, double h, double k, IReadOnlyList<GlassTile> tiles, GlassTile? bar,
+    private int PostTiles(object target, double w, double h, double k, List<GlassTile> tiles, GlassTile? bar,
                           Action<TileFrame> done, bool overlays = false, bool scaled = false, BarSettings? material = null,
                           BarSettings? lastMaterial = null)
     {

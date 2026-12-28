@@ -11,13 +11,13 @@
                 <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                 <Image x:Name="AboutLogo" Width="96" Height="96" VerticalAlignment="Center" />
                 <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
-                    <TextBlock Text="Atrium Desktop" Style="{StaticResource LargeTitleStyle}" />
+                    <TextBlock Text="Atrium Plus" Style="{StaticResource LargeTitleStyle}" />
                     <TextBlock x:Name="VersionText" Style="{StaticResource RowNoteStyle}" Typography.NumeralAlignment="Tabular" />
                     <TextBlock Style="{StaticResource RowNoteStyle}" Margin="0,8,0,0"
                                Text="A native glass desktop for Windows 11: a floating taskbar and desktop widgets with real-time refraction" />
                     <TextBlock Style="{StaticResource RowNoteStyle}" Margin="0,8,0,0">
-                        <Hyperlink NavigateUri="https://github.com/wynter-yaxley/atrium-desktop"
-                                   UnderlineStyle="None">github.com/wynter-yaxley/atrium-desktop</Hyperlink>
+                        <Hyperlink NavigateUri="https://github.com/ErikaAlk/atrium-plus"
+                                   UnderlineStyle="None">github.com/ErikaAlk/atrium-plus</Hyperlink>
                     </TextBlock>
                 </StackPanel>
             </Grid>

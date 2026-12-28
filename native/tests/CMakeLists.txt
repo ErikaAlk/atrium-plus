@@ -18,6 +18,24 @@ FetchContent_MakeAvailable(googletest)
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/W4;/WX;/permissive-;/utf-8;/DUNICODE;/D_UNICODE>")
 
 include(GoogleTest)
+
+add_executable(app_registration_tests start_shortcut.cpp)
+target_link_libraries(app_registration_tests PRIVATE atrium_core_lib)
+add_dependencies(app_registration_tests atrium_core)
+add_test(NAME app_registration COMMAND app_registration_tests "$<TARGET_FILE:atrium_core>" --development)
+
+foreach(probe IN ITEMS window_snapshot_probe desktop_damage_probe desktop_backdrop_probe)
+    add_executable(${probe} ${probe}.cpp)
+    target_link_libraries(${probe} PRIVATE atrium_core_lib)
+endforeach()
+add_executable(window_picture_tests window_picture.cpp)
+target_link_libraries(window_picture_tests PRIVATE atrium_core_lib)
+add_test(NAME window_picture COMMAND window_picture_tests)
+add_executable(backdrop_compare_tests backdrop_compare.cpp)
+add_dependencies(backdrop_compare_tests atrium_shaders)
+target_include_directories(backdrop_compare_tests PRIVATE "${CMAKE_BINARY_DIR}/core/shaders")
+target_link_libraries(backdrop_compare_tests PRIVATE d3d11 windowsapp)
+add_test(NAME backdrop_compare COMMAND backdrop_compare_tests)
 add_executable(atrium_unit_tests
     gtest_mta_env.cpp
     app_catalog_rules.cpp

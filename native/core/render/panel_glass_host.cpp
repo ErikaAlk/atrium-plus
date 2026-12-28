@@ -2,6 +2,7 @@
 
 #include "../clock.h"
 #include "../log.h"
+#include "../motion.h"
 #include "panel_capture_bounds.h"
 
 #include <algorithm>
@@ -18,6 +19,55 @@ namespace {
 // settled: cell by cell all along, the widgets were painted at every frame of it, and the render thread
 // (the bar's too) was held up to 50 ms.
 constexpr double kDesktopSettleMs = 250;
+
+// Animate the material boundary in screen coordinates. Scaling the composed
+// glass visual would also move already sampled desktop pixels with the panel.
+bool AnimatePanelGlass(const GlassPanel& panel, double now, std::vector<GlassParams>& shapes)
+{
+    if (panel.popStartMs == 0)
+        return false;
+    const float elapsed = float(std::max(0.0, now - panel.popStartMs));
+    if (panel.popOpen && elapsed >= 600)
+        return false;
+    float scale = 0.92f, velocity = 0;
+    if (panel.popOpen)
+        motion::kPop.Step(scale, velocity, 1.f, elapsed / 1000.f);
+    else
+        scale = 1.f - 0.05f * motion::EaseOut(elapsed / 130.f);
+    const float opacity = panel.popOpen ? motion::EaseOut(elapsed / 160.f) : 1.f - motion::EaseOut(elapsed / 120.f);
+    auto x = [&](float value) { return panel.popX + (value - panel.popX) * scale; };
+    auto y = [&](float value) { return panel.popY + (value - panel.popY) * scale; };
+    for (GlassParams& g : shapes) {
+        g.shapeL = x(g.shapeL);
+        g.shapeR = x(g.shapeR);
+        g.shapeT = y(g.shapeT);
+        g.shapeB = y(g.shapeB);
+        g.radius *= scale;
+        g.edge *= scale;
+        g.inset *= scale;
+        g.shadowSigma *= scale;
+        g.shadowDy *= scale;
+        g.melt *= scale;
+        g.tailX = x(g.tailX);
+        g.tailHalfWidth *= scale;
+        g.tailHeight *= scale;
+        g.tailInset *= scale;
+        g.rippleX = x(g.rippleX);
+        g.rippleY = y(g.rippleY);
+        g.rippleR *= scale;
+        g.fade = 1.f - (1.f - g.fade) * opacity;
+        for (int i = 0; i < int(g.partCount); ++i) {
+            auto& bounds = g.parts[i];
+            bounds[0] = x(bounds[0]);
+            bounds[1] = y(bounds[1]);
+            bounds[2] = x(bounds[2]);
+            bounds[3] = y(bounds[3]);
+            for (float& radius : g.partRadii[i])
+                radius *= scale;
+        }
+    }
+    return elapsed < (panel.popOpen ? 600.f : 130.f);
+}
 
 RECT PanelCaptureRect(const GlassPanel& p)
 {
@@ -46,8 +96,8 @@ bool CopySecondaryRegion(const Gpu& gpu, ID3D11Texture2D* src, ID3D11Texture2D* 
     return true;
 }
 
-void UpdatePanelInkGrid(const Readback& rb, const Settings& settings, MaterialSurface surface, float panelScale, int w, int h, InkGrid& current, bool& dark,
-                        bool& inkOwed)
+void UpdatePanelInkGrid(const Readback& rb, const Settings& settings, MaterialSurface surface, GlassScene scene, bool glassDark, float panelScale, int w, int h,
+                        InkGrid& current, bool& dark, bool& inkOwed)
 {
     const float padX = float(rb.origin.x), padY = float(rb.origin.y);
     const float cell = std::max(8.f, 20.f * panelScale);
@@ -59,6 +109,8 @@ void UpdatePanelInkGrid(const Readback& rb, const Settings& settings, MaterialSu
     grid.dark.resize(size_t(grid.w) * size_t(grid.h));
     const std::wstring& tc = settings.textColor;
     const bool sameSize = current.w == grid.w && current.h == grid.h;
+    const bool regular = glassDark && (scene == GlassScene::Menu || scene == GlassScene::Spotlight);
+    const float darkAbove = regular ? kRegularDarkInkAbove : kDarkInkAbove, lightBelow = regular ? kRegularLightInkBelow : kLightInkBelow;
     int darkCells = 0;
     for (int y = 0; y < grid.h; ++y) {
         for (int x = 0; x < grid.w; ++x) {
@@ -69,10 +121,10 @@ void UpdatePanelInkGrid(const Readback& rb, const Settings& settings, MaterialSu
                 d = tc == L"dark";
             } else {
                 const float x0 = float(x) * grid.cellX, y0 = float(y) * grid.cellY;
-                const float lum = GlassLuma(settings, rb.RegionLuma(x0 + padX, y0 + padY, x0 + grid.cellX + padX, y0 + grid.cellY + padY), surface);
-                if (!was && lum > kDarkInkAbove)
+                const float lum = GlassLuma(settings, rb.RegionLuma(x0 + padX, y0 + padY, x0 + grid.cellX + padX, y0 + grid.cellY + padY), surface, scene, glassDark);
+                if (!was && lum > darkAbove)
                     d = true;
-                else if (was && lum < kLightInkBelow)
+                else if (was && lum < lightBelow)
                     d = false;
             }
             grid.dark[i] = d ? 1 : 0;
@@ -86,49 +138,108 @@ void UpdatePanelInkGrid(const Readback& rb, const Settings& settings, MaterialSu
     }
 }
 
+// 可见玻璃背后的平均亮度，不含阴影边距和动画预留的空白。
+float BackdropLuma(const Readback& rb, const GlassPanel& p, int w, int h)
+{
+    const float x = float(rb.origin.x), y = float(rb.origin.y);
+    float sum = 0, area = 0;
+    for (const GlassShape& s : p.shapes) {
+        const float left = std::max(s.left, 0.f), top = std::max(s.top, 0.f), right = std::min(s.right, float(w)), bottom = std::min(s.bottom, float(h));
+        if (s.fade >= 1 || right <= left || bottom <= top)
+            continue;
+        const float size = (right - left) * (bottom - top);
+        sum += size * rb.RegionLuma(x + left, y + top, x + right, y + bottom);
+        area += size;
+    }
+    return area > 0 ? sum / area : rb.RegionLuma(x + p.inset, y + p.inset, x + float(w) - p.inset, y + float(h) - p.inset);
+}
+
+// 三次 B 样条在第 L 层的方差为 (5 × 4^L − 1) / 12 平方像素。
+float LodFor(double sigma) { return float(std::max(0.0, 0.5 * std::log2((12 * sigma * sigma + 1) / 5))); }
+
 } // namespace
 
-GlassParams ParamsFor(const Settings& settings, float scale, float insetDip, MaterialSurface surface)
+GlassParams ParamsFor(const Settings& settings, float scale, float insetDip, MaterialSurface surface, GlassScene scene, bool dark)
 {
-    const Material s = settings.MaterialFor(surface);
+    // 各界面的参数对应液态预设；滑块按与该预设的比例调整。
+    const Material s = settings.MaterialFor(surface), measured;
+    const GlassLook look = LookFor(scene, dark);
     GlassParams p{};
     p.radius = float(settings.cornerRadius * scale);
-    p.edge = float(s.edge * scale);
-    p.refract = float(s.refraction * scale);
+    p.edge = float(look.edge * s.edge / measured.edge * scale);
+    p.refract = float(look.refraction * s.refraction / measured.refraction * scale);
     p.dispersion = float(s.dispersion);
-    // Blur strength is mostly the mip level; mixing a sharp and a blurred sample
-    // only at the low end avoids double images at medium settings.
-    p.blurMix = float(std::min(1.0, s.blur * 4.0));
-    p.blurLod = float(1.0 + 4.5 * s.blur);
-    p.tintMix = float(1.0 - s.transparency);
-    p.tintR = float((s.tint >> 16) & 0xFF) / 255.f;
-    p.tintG = float((s.tint >> 8) & 0xFF) / 255.f;
-    p.tintB = float(s.tint & 0xFF) / 255.f;
+    const double spread = BlurSigmaDip(s.blur) / BlurSigmaDip(measured.blur);
+    const double sigma = (look.sigmaNear > 0 ? look.sigmaNear * spread : BlurSigmaDip(s.blur)) * scale;
+    p.blurMix = float(std::min(1.0, sigma / 0.6));
+    p.blurLod = LodFor(sigma);
+    p.wideMix = look.wideMix;
+    p.wideLod = LodFor(look.sigmaWide * spread * scale);
+    const GlassTone tone = ToneFor(s, dark, scene);
+    p.tintMix = tone.mix;
+    p.tintR = tone.tint[0];
+    p.tintG = tone.tint[1];
+    p.tintB = tone.tint[2];
     p.tintA = 1;
+    p.vibrancy = tone.vibrancy;
+    p.shade = tone.shade;
+    p.toneCurve = tone.curve ? 1.f : 0.f;
+    std::ranges::copy(tone.base, p.toneBase);
+    p.toneLinear = tone.linear;
+    p.gain = tone.gain;
+    p.gainSlope = tone.gainSlope;
+    p.clear = tone.clear;
+    p.rimAmp = look.rimAmp;
+    p.rimWidth = look.rimWidth;
+    p.rimPower = look.rimPower;
+    p.rimScale = look.rimScale;
+    p.rimSide = look.rimSide;
+    p.glow = look.glow;
+    p.outlineSide = look.outlineSide;
+    p.outlineEnds = look.outlineEnds;
+    p.outlineFar = look.outlineFar;
     p.highlight = float(s.highlight);
     p.shadow = float(s.shadow);
-    p.lightX = -0.6f;
-    p.lightY = -0.8f;
+    if (look.shadowSigma > 0) {
+        p.shadow = float(look.shadow * std::min(1.0, s.shadow / measured.shadow) + std::max(0.0, s.shadow - measured.shadow));
+        p.shadowSigma = look.shadowSigma * scale;
+        p.shadowDy = look.shadowDy * scale;
+    }
+    p.dip = scale;
     p.inset = insetDip * scale;
     return p;
 }
 
-// Luminance of what the glass shows (backdrop mixed with the tint), the
-// bar's rule for its ink.
-float GlassLuma(const Settings& settings, float backdrop, MaterialSurface surface)
+// 前景颜色使用与着色器相同的玻璃亮度曲线。
+float GlassLuma(const Settings& settings, float backdrop, MaterialSurface surface, GlassScene scene, bool dark)
 {
-    const Material s = settings.MaterialFor(surface);
-    const float tm = float(1.0 - s.transparency);
-    const float tintLuma = (0.2126f * float((s.tint >> 16) & 0xFF) + 0.7152f * float((s.tint >> 8) & 0xFF) + 0.0722f * float(s.tint & 0xFF)) / 255.f;
-    return backdrop * (1 - tm) + tintLuma * tm;
+    return ToneFor(settings.MaterialFor(surface), dark, scene).Luma(backdrop);
 }
 
-// The popups' glass: exactly the bar's material (D26), one set of parameters
-// per piece of glass in the window.
-void PanelParams(const Settings& s, float scale, const GlassPanel& p, std::vector<GlassParams>& out)
+GlassParams BlendLook(const GlassParams& dark, const GlassParams& light, float amount)
+{
+    GlassParams p = dark;
+    for (float GlassParams::*field :
+         {&GlassParams::edge,       &GlassParams::refract,     &GlassParams::blurMix,     &GlassParams::blurLod,     &GlassParams::wideMix,
+          &GlassParams::wideLod,    &GlassParams::tintMix,     &GlassParams::tintR,       &GlassParams::tintG,       &GlassParams::tintB,
+          &GlassParams::vibrancy,   &GlassParams::shade,       &GlassParams::toneLinear,  &GlassParams::gain,        &GlassParams::gainSlope,
+          &GlassParams::clear,      &GlassParams::rimAmp,      &GlassParams::rimWidth,    &GlassParams::rimPower,    &GlassParams::rimScale,
+          &GlassParams::rimSide,    &GlassParams::glow,        &GlassParams::outlineSide, &GlassParams::outlineEnds, &GlassParams::outlineFar,
+          &GlassParams::shadow,     &GlassParams::shadowSigma, &GlassParams::shadowDy})
+        p.*field = std::lerp(dark.*field, light.*field, amount);
+    for (int c = 0; c < 3; ++c)
+        p.toneBase[c] = std::lerp(dark.toneBase[c], light.toneBase[c], amount);
+    return p;
+}
+
+// The popups' glass: the user's material with the optics of the interface it belongs to,
+// one set of parameters per piece of glass in the window.
+void PanelParams(const Settings& s, float scale, const GlassPanel& p, float light, std::vector<GlassParams>& out)
 {
     out.clear();
-    GlassParams baseParams = ParamsFor(s, scale, 14.f, p.material);
+    GlassParams baseParams = ParamsFor(s, scale, 14.f, p.material, p.scene, light < 1);
+    if (light > 0 && light < 1)
+        baseParams = BlendLook(baseParams, ParamsFor(s, scale, 14.f, p.material, p.scene, false), light);
     baseParams.inset = p.inset;
     const GlassParams& base = baseParams;
     if (p.shapes.empty()) {
@@ -401,22 +512,26 @@ PanelGlassHost::StepResult PanelGlassHost::AcquirePanelCaptures(const std::vecto
     return StepResult::Ok;
 }
 
+void PanelGlassHost::FinishBurst(PanelState& ps)
+{
+    if (ps.burstFrames >= 4) {
+        wchar_t title[64] = {};
+        InternalGetWindowText(ps.hwnd, title, 64);
+        const double span = ps.burstLast - ps.burstStart;
+        const wchar_t* action = ps.popPhase > 0 ? L"opening" : ps.popPhase < 0 ? L"closing" : L"animated";
+        Log(L"render: %s glass %s %d presents in %.0f ms (%.0f fps), longest gap %.1f ms (moved %d, desktop %d, under %d, params %d)", title, action,
+            ps.burstFrames, span, span > 0 ? 1000.0 * (ps.burstFrames - 1) / span : 0.0, ps.burstGap, ps.burstMoved, ps.burstDesktop, ps.burstReadback,
+            ps.burstParams);
+    }
+    ps.burstFrames = 0;
+    ps.burstMoved = ps.burstDesktop = ps.burstReadback = ps.burstParams = 0;
+}
+
 void PanelGlassHost::FlushIdleBursts(double now)
 {
-    for (auto& [hwnd, ps] : panels_) {
-        if (ps.burstFrames && now - ps.burstLast > 250) {
-            if (ps.burstFrames >= 4) {
-                wchar_t title[64] = {};
-                InternalGetWindowText(hwnd, title, 64); // no message to the UI thread (it may be waiting for this glass)
-                const double span = ps.burstLast - ps.burstStart;
-                Log(L"render: %s glass animated %d presents in %.0f ms (%.0f fps), longest gap %.1f ms (moved %d, desktop %d, under %d, params %d)", title,
-                    ps.burstFrames, span, span > 0 ? 1000.0 * (ps.burstFrames - 1) / span : 0.0, ps.burstGap, ps.burstMoved, ps.burstDesktop, ps.burstReadback,
-                    ps.burstParams);
-            }
-            ps.burstFrames = 0;
-            ps.burstMoved = ps.burstDesktop = ps.burstReadback = ps.burstParams = 0;
-        }
-    }
+    for (auto& entry : panels_)
+        if (entry.second.burstFrames && now - entry.second.burstLast > 250)
+            FinishBurst(entry.second);
 }
 
 void PanelGlassHost::UpdatePanelBackdrop(PanelState& ps, const GlassPanel& p, ID3D11Texture2D* source, float primarySdrWhiteScale, RECT monitorRect, double now,
@@ -484,26 +599,43 @@ void PanelGlassHost::UpdatePanelBackdrop(PanelState& ps, const GlassPanel& p, ID
     }
 }
 
-void PanelGlassHost::UpdatePanelInk(PanelState& ps, HWND hwnd, const Settings& settings, MaterialSurface surface, float panelScale, int w, int h, double now,
-                                    bool& changed, bool& under)
+void PanelGlassHost::UpdatePanelInk(PanelState& ps, const GlassPanel& p, const Settings& settings, float panelScale, int w, int h, double now, bool& changed,
+                                    bool& under)
 {
+    const Material material = settings.MaterialFor(p.material);
+    bool measure = ps.readback && (ps.inkTextColor != settings.textColor || !(ps.inkMaterial == material) || (!p.animating && ps.inkGen != p.gen));
     if (auto rb = ps.renderer->Poll()) {
         changed |= rb->changed;
         under = rb->changed;
         if (rb->changed)
             ps.inkSettleMs = now;
+        ps.readback = std::move(*rb);
+        measure = true;
+    }
+    if (measure) {
+        ps.inkTextColor = settings.textColor;
+        ps.inkMaterial = material;
+        ps.inkGen = p.gen;
         // The ink region by region (cells of about 20 DIP), from what
         // the glass shows there, each cell with the bar's hysteresis;
         // the popup's own ink is what most of it needs.
-        UpdatePanelInkGrid(*rb, settings, surface, panelScale, w, h, ps.grid, ps.dark, ps.inkOwed);
+        bool dark = GlassDark();
+        if (FollowsBackdrop(p.scene)) {
+            dark = settings.textColor == L"dark"    ? false
+                   : settings.textColor == L"light" ? true
+                                                    : DarkGlassOver(BackdropLuma(*ps.readback, p, w, h), ps.glassDark.value_or(dark));
+            ps.glassDark = dark;
+            ps.light.Target(dark ? 0.f : 1.f, now);
+        }
+        UpdatePanelInkGrid(*ps.readback, settings, p.material, p.scene, dark, panelScale, w, h, ps.grid, ps.dark, ps.inkOwed);
     }
     if (ShouldDeferPanelInk(ps.inkOwed, ps.ink, now, ps.inkSettleMs, kDesktopSettleMs)) {
         inkDue_ = true;
     } else if (ps.inkOwed) {
         ps.inkOwed = false;
-        PublishInk(hwnd, ps.grid);
+        PublishInk(p.hwnd, ps.grid);
         ps.ink = ps.dark ? 1 : 0;
-        PostMessageW(hwnd, WM_GLASS_INK, WPARAM(ps.ink), 0);
+        PostMessageW(p.hwnd, WM_GLASS_INK, WPARAM(ps.ink), 0);
     }
 }
 
@@ -553,15 +685,6 @@ PanelGlassHost::StepResult PanelGlassHost::RenderSinglePanel(const GlassPanel& p
         return StepResult::Ok;
     const float panelScale = float(GetDpiForWindow(p.hwnd)) / 96.f;
     PanelState& ps = panels_.try_emplace(p.hwnd, p.hwnd).first->second;
-    if (ps.renderer && !ps.popOpen && p.popOpen && p.pop == ps.pop) {
-        // Reopened without pop while a hide animation was running: recreate the visual to clear opacity=0.
-        ps.renderer = nullptr;
-        ps.popOpen = true;
-        ps.ready = false;
-        ps.ink = -1;
-        ps.inkOwed = false;
-        ps.inkSettleMs = -1e9;
-    }
     const int bufferW = std::max(w, p.bufferW), bufferH = std::max(h, p.bufferH);
     const double t0 = ClockMs();
     double created = 0;
@@ -590,13 +713,9 @@ PanelGlassHost::StepResult PanelGlassHost::RenderSinglePanel(const GlassPanel& p
         panelMovedMs_ = now;
     r.Resize(bufferW, bufferH);
     UpdatePanelBackdrop(ps, p, source, primarySdrWhiteScale, monitorRect, now, moved, changed, newDesktop, moving, gpuSubmitted);
-    PanelParams(settings, panelScale, p, gp_);
-    UpdatePanelInk(ps, p.hwnd, settings, p.material, panelScale, w, h, now, changed, under);
-    if (p.pop != ps.pop) {
-        r.Pop(p.popOpen, p.popX, p.popY);
-        ps.pop = p.pop;
-        ps.popOpen = p.popOpen;
-    }
+    UpdatePanelInk(ps, p, settings, panelScale, w, h, now, changed, under);
+    PanelParams(settings, panelScale, p, ps.glassDark ? ps.light.Value(now) : GlassDark() ? 0.f : 1.f, gp_);
+    moving |= ps.light.Moving(now);
     if (p.rippleMs > 0 && now - p.rippleMs < 720) {
         const float u = float((now - p.rippleMs) / 720);
         for (GlassParams& g : gp_) {
@@ -609,14 +728,17 @@ PanelGlassHost::StepResult PanelGlassHost::RenderSinglePanel(const GlassPanel& p
     }
     if (!r.HasBackdrop())
         return StepResult::Ok; // waits for the first capture frame under it
-    // During a geometry animation the content supplies each frame.
-    // A background-only present just before that update would consume
-    // this composition's slot and push the matching geometry a frame
-    // late. Keep the latest backdrop and draw it with the new geometry.
-    if (p.animating && r.HasPresented() && p.gen == ps.presentedGen)
-        return StepResult::Ok;
+    const bool popping = AnimatePanelGlass(p, now, gp_);
+    moving |= popping;
+    const int phase = popping ? (p.popOpen ? 1 : -1) : 0;
+    if (phase != ps.popPhase) {
+        FinishBurst(ps);
+        ps.popPhase = phase;
+    }
     const double t1 = ClockMs();
     const bool same = gp_.size() == ps.params.size() && std::memcmp(gp_.data(), ps.params.data(), gp_.size() * sizeof(GlassParams)) == 0;
+    if (p.animating && !popping && !changed && !ps.owed && same && r.HasPresented() && p.gen == ps.presentedGen)
+        return StepResult::Ok;
     if (!changed && !ps.owed && r.HasPresented() && same) {
         ps.presentedGen = p.gen;
         GlassPresented(p.hwnd, p.gen);
@@ -666,10 +788,14 @@ PanelGlassHost::RenderResult PanelGlassHost::Render(const std::vector<GlassPanel
                                                     ID3D11Texture2D* source, uint64_t tick, bool barKeepsOwnWindowsOut, float primarySdrWhiteScale)
 {
     inkDue_ = false;
+    const double began = ClockMs();
     if (const StepResult cap = SyncPanelCaptures(panels, barKeepsOwnWindowsOut, settings.widgetBackdrop); cap != StepResult::Ok)
         return {cap, false, false};
+    const double captured = ClockMs();
     for (auto it = panels_.begin(); it != panels_.end();) {
         const bool listed = std::ranges::any_of(panels, [&](const GlassPanel& p) { return p.hwnd == it->first; });
+        if (!listed)
+            FinishBurst(it->second);
         it = listed ? std::next(it) : panels_.erase(it);
     }
     const double now = ClockMs();
@@ -680,13 +806,30 @@ PanelGlassHost::RenderResult PanelGlassHost::Render(const std::vector<GlassPanel
     desktop_.SetPaused(desktopPaused_);
     const unsigned desktopBefore = desktop_.Version();
     desktop_.Update(widgets ? settings.widgetBackdrop : std::wstring(L"off"));
+    const double desktopDone = ClockMs();
     bool gpuSubmitted = desktop_.Version() != desktopBefore;
     FlushIdleBursts(now);
     bool moving = false;
+    double slowest = 0;
+    HWND slowestPanel = nullptr;
     for (const GlassPanel& p : panels) {
+        const double t = ClockMs();
         const StepResult res = RenderSinglePanel(p, settings, monitorRect, barScale, source, primarySdrWhiteScale, tick, now, moving, gpuSubmitted);
+        if (const double took = ClockMs() - t; took > slowest) {
+            slowest = took;
+            slowestPanel = p.hwnd;
+        }
         if (res != StepResult::Ok)
             return {res, moving, gpuSubmitted};
+    }
+    // 玻璃拖住渲染线程（Dock 同时停帧）时记下各阶段耗时，限频。
+    if (const double total = ClockMs() - began; total > 24 && ClockMs() - heldLogged_ > 2000) {
+        heldLogged_ = ClockMs();
+        wchar_t title[64] = {};
+        if (slowestPanel)
+            InternalGetWindowText(slowestPanel, title, 64);
+        Log(L"render: popups and widgets held the thread %.1f ms (other displays' captures %.1f, desktop backdrop %.1f, slowest panel %s %.1f)", total,
+            captured - began, desktopDone - captured, title[0] ? title : L"-", slowest);
     }
     return {StepResult::Ok, moving, gpuSubmitted};
 }

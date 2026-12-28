@@ -51,6 +51,7 @@ public:
     // Returns false if closed, replaced, or while a button press is in flight.
     bool UpdateEntries(uint64_t expectedSessionGen, std::vector<MenuEntry> entries);
     void Close();
+    void EnableReorder(std::function<void(int, int)> reorder) { reorder_ = std::move(reorder); }
     bool Visible() const { return surface_.Visible(); }
     HWND Hwnd() const { return surface_.Hwnd(); }
     uint64_t SessionGen() const { return sessionGen_; }
@@ -58,6 +59,7 @@ public:
 
 private:
     void Paint(Canvas& c);
+    void ReleaseButton(POINT pt, bool leftButton);
     bool Message(UINT m, WPARAM w, LPARAM l, LRESULT& result);
     int RowAtDip(float x, float y) const;
     int RowAt(POINT pt) const; // entry index, -1 for none
@@ -73,6 +75,9 @@ private:
     std::vector<D2D1_RECT_F> rows_; // DIP, by entry
     std::function<void(int)> onPick_;
     std::function<void()> onClosed_;
+    std::function<void(int, int)> reorder_;
+    POINT pressPoint_{};
+    bool dragging_ = false;
     POINT anchor_{};
     MenuPlace place_ = MenuPlace::Below;
     uint64_t sessionGen_ = 0;

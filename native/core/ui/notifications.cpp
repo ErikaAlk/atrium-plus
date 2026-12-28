@@ -66,6 +66,10 @@ Notifications::Notifications(HINSTANCE instance)
     popup_.surface = std::make_unique<Surface>(instance, L"Atrium Notification", false);
     center_.surface = std::make_unique<Surface>(instance, L"Atrium Notifications", true);
     quick_.surface = std::make_unique<Surface>(instance, L"Atrium Clear Notifications", false, 8.f);
+    popup_.surface->SetScene(GlassScene::Notification, kNotificationShadowDip);
+    popup_.surface->SetMarginClickThrough();
+    center_.surface->SetScene(GlassScene::Notification, kNotificationShadowDip);
+    quick_.surface->SetScene(GlassScene::Notification, 8);
     quick_.surface->SetRadius(16);
     quick_.surface->paint = [this](Canvas& c) { PaintQuickClear(c); };
     quick_.surface->message = [this](UINT m, WPARAM, LPARAM l, LRESULT& result) {
@@ -188,6 +192,9 @@ int Notifications::QuietState() const
 
 void Notifications::ResetView(View& v)
 {
+    v.hits.clear();
+    v.pressed.clear();
+    v.pressedNoticeId = 0;
     v.cards.clear();
     v.states.Clear();
     v.lastPaint = 0;
@@ -387,7 +394,6 @@ void Notifications::ShowQuickClear(RECT rect, POINT origin)
         return;
     ResetView(quick_);
     quick_.hover.clear();
-    quick_.pressed.clear();
     quick_.tracking = false;
     if (surface.Visible())
         surface.Move(rect);
@@ -584,10 +590,9 @@ void Notifications::Layout(Mode mode)
     }
 }
 
-void Notifications::Click(Mode mode, const std::wstring& id)
+void Notifications::Click(Mode mode, const Hit& hit)
 {
-    auto shown = Shown(mode);
-    auto index = [&](size_t prefix) { return size_t(std::stoul(id.substr(prefix))); };
+    const auto& id = hit.id;
     if (id == L"clear") {
         Clear();
     } else if (id == L"collapse") {
@@ -612,28 +617,31 @@ void Notifications::Click(Mode mode, const std::wstring& id)
             Layout(Mode::Center);
         }
         Log(L"notify: expanded");
-    } else if (id.starts_with(L"close:")) {
-        if (size_t i = index(6); i < shown.size()) {
-            Log(L"notify: closed %llu", shown[i]->id);
-            Remove(shown[i]->id);
+    } else if (hit.noticeId) {
+        // 数据可能已更新，命中区域仍来自上一次绘制。
+        if (leaving_.contains(hit.noticeId) || std::ranges::find(notices_, hit.noticeId, &Notice::id) == notices_.end() ||
+            (mode == Mode::Popup && std::ranges::find(popupIds_, hit.noticeId) == popupIds_.end()))
+            return;
+        if (id.starts_with(L"close:")) {
+            Log(L"notify: closed %llu", hit.noticeId);
+            Remove(hit.noticeId);
+        } else if (id.starts_with(L"card:")) {
+            Activate(hit.noticeId);
         }
-    } else if (id.starts_with(L"card:")) {
-        if (size_t i = index(5); i < shown.size())
-            Activate(shown[i]->id);
     }
 }
 
-std::wstring Notifications::HitAt(const View& v, POINT pt) const
+Notifications::Hit Notifications::HitAt(const View& v, POINT pt) const
 {
     const float s = v.surface->Scale(), x = float(pt.x) / s, y = float(pt.y) / s;
     // Close buttons sit on top of their cards: they are tested first.
     for (const Hit& h : v.hits) {
         if (h.id.starts_with(L"close:") && In(h.rect, x, y) && (v.hover == h.id || v.hover == L"card:" + h.id.substr(6)))
-            return h.id;
+            return h;
     }
     for (const Hit& h : v.hits) {
         if (!h.id.starts_with(L"close:") && In(h.rect, x, y))
-            return h.id;
+            return h;
     }
     return {};
 }
@@ -671,7 +679,7 @@ void Notifications::HandleMouseMove(Mode mode, View& v, POINT pt)
         if (mode == Mode::Popup)
             KillTimer(v.surface->Hwnd(), kPopupTimer); // reading: do not time out
     }
-    std::wstring h = HitAt(v, pt);
+    std::wstring h = HitAt(v, pt).id;
     // Hovering anywhere on a card shows its close button.
     if (h == L"stack")
         h = L"card:" + std::to_wstring(v.front);
@@ -686,6 +694,7 @@ void Notifications::HandleMouseLeave(Mode mode, View& v)
     v.tracking = false;
     v.hover.clear();
     v.pressed.clear();
+    v.pressedNoticeId = 0;
     if (mode == Mode::Popup && v.surface->Visible())
         ArmPopupTimer();
     v.surface->Invalidate();
@@ -693,7 +702,9 @@ void Notifications::HandleMouseLeave(Mode mode, View& v)
 
 void Notifications::HandleLButtonDown(View& v, POINT pt)
 {
-    v.pressed = HitAt(v, pt);
+    const Hit hit = HitAt(v, pt);
+    v.pressed = hit.id;
+    v.pressedNoticeId = hit.noticeId;
     if (!v.pressed.empty()) {
         // The glass under the card gives way, and a soft light spreads from the press.
         const float s = v.surface->Scale();
@@ -708,9 +719,10 @@ void Notifications::HandleLButtonDown(View& v, POINT pt)
 
 void Notifications::HandleLButtonUp(Mode mode, View& v, POINT pt)
 {
-    const std::wstring h = HitAt(v, pt);
-    const bool same = !h.empty() && h == v.pressed;
+    const Hit h = HitAt(v, pt);
+    const bool same = !h.id.empty() && h.id == v.pressed && h.noticeId == v.pressedNoticeId;
     v.pressed.clear();
+    v.pressedNoticeId = 0;
     if (same)
         Click(mode, h);
     else

@@ -12,8 +12,22 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+namespace atrium {
+
+struct GenieRendererTestAccess {
+    static UINT PresentCount(const GenieRenderer& renderer)
+    {
+        UINT count = 0;
+        winrt::check_hresult(renderer.swap_->GetLastPresentCount(&count));
+        return count;
+    }
+};
+
+} // namespace atrium
 
 namespace atrium::render_test {
 
@@ -236,8 +250,8 @@ GlassParams MakeTestGlassParams()
     gp.tintA = 1.0f;
     gp.highlight = 0.35f;
     gp.shadow = 0.25f;
-    gp.lightX = 0.0f;
-    gp.lightY = -1.0f;
+    gp.dip = 1.0f;
+    gp.vibrancy = 1.0f;
     gp.inset = 8.0f;
     gp.blurMix = 1.0f;
     gp.shapeL = 8.0f;
@@ -265,6 +279,40 @@ TEST(GenieRenderTest, FlightProgressionShrinksTowardTargetAllDirections)
     }};
     for (const DirectionCase& spec : cases)
         VerifyDirectionProgression(gpu, genie, target, icon, spec);
+}
+
+TEST(GenieRenderTest, PresentsFinalTransparentFrameOncePerAnimation)
+{
+    const Gpu gpu = Gpu::ForWarp();
+    ASSERT_NE(gpu.device.get(), nullptr);
+    const auto instance = GetModuleHandleW(nullptr);
+    const HWND hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, L"STATIC", L"", WS_POPUP, 0, 0, kTargetSize, kTargetSize, nullptr, nullptr, instance, nullptr);
+    const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> overlay(hwnd, &DestroyWindow);
+    ASSERT_NE(overlay.get(), nullptr);
+    for (const auto phase : {GenieFlightPhase::Dissolving, GenieFlightPhase::Flying}) {
+        SCOPED_TRACE(static_cast<int>(phase));
+        GenieRenderer genie(gpu);
+        auto scene = MakeSingleFlightScene(MakeQuadrantIconImage(), {48, 48, 208, 208}, {112, 216, 144, 248}, GenieDirection::Down, phase);
+        scene.overlayHwnd = overlay.get();
+        unsigned notifications = 0;
+        const auto notify = [&](uint64_t, double, bool) { ++notifications; };
+        ASSERT_TRUE(genie.Render(scene, 50.0, notify).active);
+        ASSERT_EQ(notifications, 1u);
+        const UINT before = GenieRendererTestAccess::PresentCount(genie);
+        EXPECT_FALSE(genie.Render(scene, 100.0, notify).active);
+        EXPECT_EQ(GenieRendererTestAccess::PresentCount(genie), before + 1);
+        EXPECT_FALSE(genie.Render(scene, 110.0, notify).active);
+        EXPECT_EQ(GenieRendererTestAccess::PresentCount(genie), before + 1);
+        EXPECT_EQ(notifications, 1u);
+
+        ++scene.seq;
+        ++scene.flights.front().flightId;
+        EXPECT_FALSE(genie.Render(scene, 120.0, notify).active);
+        const UINT completed = GenieRendererTestAccess::PresentCount(genie);
+        EXPECT_EQ(completed, before + 2);
+        EXPECT_FALSE(genie.Render(scene, 130.0, notify).active);
+        EXPECT_EQ(GenieRendererTestAccess::PresentCount(genie), completed);
+    }
 }
 
 TEST(GenieRenderTest, DissolvingFadeAndCompletedEmpty)

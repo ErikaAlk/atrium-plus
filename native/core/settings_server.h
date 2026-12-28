@@ -4,7 +4,7 @@
 #pragma once
 
 #include "host_messages.h"
-#include "settings.h"
+#include "settings_document.h"
 
 #include <windows.h>
 
@@ -27,6 +27,8 @@ class SettingsServer {
 public:
     SettingsServer(HWND host, const Settings& saved, std::wstring pipeName = {}, std::wstring settingsPath = {},
                    std::function<void(bool)> onAutoUpdateCommitted = {});
+    SettingsServer(HWND host, const SettingsDocument& initial, std::wstring pipeName = {}, std::wstring settingsPath = {},
+                   std::function<void(bool)> onAutoUpdateCommitted = {});
     ~SettingsServer();
     SettingsServer(const SettingsServer&) = delete;
     SettingsServer& operator=(const SettingsServer&) = delete;
@@ -37,22 +39,27 @@ public:
     // A change made by the core itself (e.g. pinning from the bar's menu):
     // applied to the saved settings and to the current preview, then written.
     bool Modify(const std::function<void(Settings&)>& change);
+    bool TryModify(const std::function<bool(Settings&, Settings&)>& change);
     // The apps Launchpad chose for a pick-apps request (`reply`: the pick-result answer). UI thread.
     void FinishPick(uint64_t id, std::string reply);
 
 private:
+    bool CommitModification(const std::function<bool(Settings&, Settings&)>& prepare, const std::function<void(Settings&)>& afterSave);
     void Run();
     void Serve(HANDLE pipe);
     std::string Handle(const std::string& request);
     std::optional<std::string> HandlePick(const std::wstring& op, const winrt::Windows::Data::Json::JsonObject& o);
     void SetCurrent(const Settings& s);
-    bool Save(const Settings& s, std::wstring* warning = nullptr, std::wstring* error = nullptr) const;
+    bool RefreshFromDisk(const SettingsDocument& file);
+    bool Save(const Settings& s, SettingsDocument& file, std::wstring* warning = nullptr, std::wstring* error = nullptr);
     std::wstring EffectiveSettingsPath() const;
 
     HWND host_;
     std::wstring pipeName_;
     std::wstring settingsPath_;
     std::wstring instanceId_;
+    std::wstring savedText_;
+    bool fileExisted_;
     // txn_: one change at a time, from reading the settings to writing the
     // file (the pipe's thread and the UI thread's Modify); lock_ guards the fields.
     std::mutex txn_, lock_;

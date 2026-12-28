@@ -182,7 +182,7 @@ public sealed partial class MainWindow
             links.Children.Add(new HyperlinkButton
             {
                 Content = text,
-                NavigateUri = new Uri("https://github.com/wynter-yaxley/atrium-desktop/blob/main/docs/" + file),
+                NavigateUri = new Uri("https://github.com/ErikaAlk/atrium-plus/blob/personal/docs/" + file),
                 Padding = new Thickness(0),
             });
         }

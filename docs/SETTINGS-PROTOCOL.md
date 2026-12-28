@@ -8,16 +8,16 @@
 
 | 键 | 类型 | 范围 | 默认（液态，参照 macOS Liquid Glass） | 说明 |
 | --- | --- | --- | --- | --- |
-| `version` | number | 1–2 | 2 | 架构版本。2（v0.6）：读取版本 1 的文件时忽略其中的 `notifyListener`（版本 1 保存的是旧默认值“关”），即迁移为开启；没有 `version` 的输入（管道的部分更新）不迁移 |
-| `preset` | string | `liquid` / `frosted` / `custom` | `liquid` | 仅用于界面显示 |
-| `transparency` | number | 0–1 | 0.95 | 1 = 完全不染色；着色混合 = 1 − transparency |
-| `blur` | number | 0–1 | 0.50 | 模糊强度：主要决定 mip 级别（1 + 4.5 × blur），低值时与清晰采样混合 |
-| `refraction` | number | 0–60 DIP | 30 | 边缘最大采样偏移 |
-| `edge` | number | 1–80 DIP | 24 | 发生折射的边缘宽度 |
-| `dispersion` | number | 0–0.5 | 0.30 | 通道分离比例 |
-| `highlight` | number | 0–1 | 0.80 | 边缘高光与玻璃下内容的鲜艳度 |
+| `version` | number | 1–3 | 3 | 读取版本 1 时将 `notifyListener` 迁移为开启。版本 1、2 的全局材质和明确指定预设的分区材质按各自的 `preset` 迁移，保留布局和内容。未提供版本号的部分更新跳过迁移 |
+| `preset` | string | `liquid` / `frosted` / `custom` | `liquid` | 迁移时，液态和磨砂使用当前预设值，自定义材质保留原值 |
+| `transparency` | number | 0–1 | 0.75 | 浅色染色比例为 1 − transparency，深色为 0.457 ×（1 − transparency） |
+| `blur` | number | 0–1 | 0.22 | 高斯模糊标准差为 32 × blur² DIP |
+| `refraction` | number | 0–60 DIP | 20 | 边缘最大采样偏移 |
+| `edge` | number | 1–80 DIP | 11 | 发生折射的边缘宽度 |
+| `dispersion` | number | 0–0.5 | 0 | 通道分离比例 |
+| `highlight` | number | 0–1 | 1.0 | 控制外缘约 1 DIP 的亮线和向内延伸的柔光 |
 | `shadow` | number | 0–1 | 0.30 | 投影浓度 |
-| `tint` | string | `#RRGGBB` | `#FFFFFF` | 染色 |
+| `tint` | string | `#RRGGBB` | `#979797` | 染色 |
 | `materialTaskbar` | object / null | 见说明 | null | 任务栏自己的材质。对象含 `preset`、`transparency`、`blur`、`refraction`、`edge`、`dispersion`、`highlight`、`shadow`、`tint` 九项，键名、范围与上面的全局材质相同，缺少的项取全局材质的值；`null` 表示跟随全局材质（设置中心“材质”页选“全局”时调节的就是上面那组）。其他类型的值忽略。保存时总是写出这一键。没有单独列出的弹窗（通知、控制中心、托盘、日历、菜单等）始终使用全局材质 |
 | `materialStart` | object / null | 同 `materialTaskbar` | null | 开始菜单自己的材质，格式同 `materialTaskbar` |
 | `materialLaunchpad` | object / null | 同 `materialTaskbar` | null | 启动台自己的材质，格式同 `materialTaskbar` |
@@ -125,6 +125,7 @@
 | `bar` | bool | | true | 玻璃任务栏模块：关闭时栏的窗口隐藏，开始菜单、托盘、控制中心、日历与通知中心随之关闭，通知来源停止接收（Windows 自己的横幅照常出现），`hideTaskbar` 与 `hideBanners` 不再生效；渲染线程继续为小组件与菜单绘制玻璃。与 `widgets`、`stageManager` 互不依赖 |
 | `widgets` | bool | | true | 桌面小组件；布局由 Core 存于 `widgets.json`（D35）。中号时钟和中号数字时钟的世界时钟城市可在小组件右键菜单“更改城市…”里逐个换，存为该小组件的 `cities`（城市名数组，按显示顺序；没有这一项时用北京、东京、伦敦、纽约，数字时钟用后三个） |
 | `widgetDisplayMode` | string | `all` / `desktop` | `all` | 桌面小组件的多显示器模式：`all`（默认，每个已连接显示器各自独立显示小组件，首次接入的显示器从桌面显示器复制初始布局与内容，之后独立维护，拔出隐藏保留、重连恢复）；`desktop`（仅在 `desktopDisplay` 指定的桌面显示器上显示，其余显示器的小组件隐藏保留） |
+| `finder` | bool | | false | 启用 Atrium Plus 访达和 Win+E 快捷键 |
 | `widgetsOnRight` | bool | | false | 小组件逻辑网格从右侧排布；切换时镜像现有列，不改写 `widgets.json` |
 | `widgetBackdrop` | string | `desktop` / `wallpaper` | `desktop` | 小组件玻璃的背景：实时抓取桌面窗口，或直接读取壁纸图片（省电）；都不含上层窗口（D38） |
 | `widgetMaterial` | string | `glass` / `dusk` / `color` | `glass` | 小组件的样子：玻璃（`materialWidgets`，没有时为全局材质；墨色随玻璃变化）；暮色（同一块玻璃压上 22% 的黑，文字与图标全白，单色）；原色（不渲染玻璃，不透明的白底与浅色模式强调色，天气小组件为随天气变化的天空渐变） |

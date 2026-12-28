@@ -135,6 +135,7 @@ internal sealed partial class BarSettings
             ["widgetLocationCoords"] = WidgetLocationCoords,
             ["widgetLocationTimezone"] = WidgetLocationTimezone,
             ["hideTaskbar"] = HideTaskbar,
+            ["finder"] = Finder,
             ["hideTaskbarKeepWindow"] = HideTaskbarKeepWindow,
             ["genieMinimize"] = GenieMinimize,
             ["genieSpeed"] = GenieSpeed,
@@ -198,7 +199,7 @@ internal sealed partial class BarSettings
 
     // A surface's own material: an object (its missing values the global material's), null (none: the
     // global one), anything else or no key keeps `fallback`'s. Clamped to the global material's ranges.
-    private static void ReadMaterialsJson(JsonObject? o, BarSettings s, BarSettings f)
+    private static void ReadMaterialsJson(JsonObject? o, BarSettings s, BarSettings f, bool migrate)
     {
         for (int i = 1; i < MaterialKeys.Length; i++)
         {
@@ -210,6 +211,11 @@ internal sealed partial class BarSettings
             var g = s.GlobalMaterial;
             double Num(string k, double d) => m[k] is JsonValue v && v.TryGetValue(out double x) && double.IsFinite(x) ? x : d;
             string preset = m["preset"] is JsonValue pv && pv.TryGetValue(out string? p) && p != null ? p : g.Preset;
+            if (migrate && m.ContainsKey("preset") && preset is "liquid" or "frosted")
+            {
+                s.Materials[i] = (preset == "liquid" ? Liquid() : Frosted()).GlobalMaterial;
+                continue;
+            }
             s.Materials[i] = new GlassMaterial(
                 preset is "liquid" or "frosted" ? preset : "custom",
                 Math.Clamp(Num("transparency", g.Transparency), 0, 1),
@@ -274,7 +280,10 @@ internal sealed partial class BarSettings
         s.IconSpacing = Math.Clamp(Num("iconSpacing", f.IconSpacing), 2, 40);
         s.Magnify = Math.Clamp(Num("magnify", f.Magnify), 1, 2);
         s.Tint = (TryReadTint(o, out uint tint) ? tint : f.Tint) & 0xFFFFFFu;
-        ReadMaterialsJson(o, s, f); // after the global material: theirs start from it
+        bool migrate = o?["version"] is JsonValue version && version.TryGetValue(out double number) && number < 3;
+        if (migrate && s.Preset is "liquid" or "frosted")
+            s.ApplyMaterial(s.Preset == "liquid" ? Liquid() : Frosted());
+        ReadMaterialsJson(o, s, f, migrate); // after the global material: theirs start from it
 
         bool Flag(string k, bool d) => o?[k] is JsonValue v && v.TryGetValue(out bool b) ? b : d;
         s.HoverRise = Flag("hoverRise", f.HoverRise);
@@ -358,6 +367,7 @@ internal sealed partial class BarSettings
         s.WidgetLocationCoords = Str("widgetLocationCoords", f.WidgetLocationCoords);
         s.WidgetLocationTimezone = Str("widgetLocationTimezone", f.WidgetLocationTimezone);
         s.HideTaskbar = Flag("hideTaskbar", f.HideTaskbar);
+        s.Finder = Flag("finder", f.Finder);
         s.HideTaskbarKeepWindow = Flag("hideTaskbarKeepWindow", f.HideTaskbarKeepWindow);
         s.GenieMinimize = Flag("genieMinimize", f.GenieMinimize);
         s.GenieSpeed = NormalizeGenieSpeed(Str("genieSpeed", f.GenieSpeed));

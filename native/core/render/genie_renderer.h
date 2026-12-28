@@ -167,6 +167,8 @@ public:
     void ReleaseSurfaceResources();
 
 private:
+    friend struct GenieRendererTestAccess;
+
     struct CachedTexture {
         winrt::com_ptr<ID3D11Texture2D> texture;
         winrt::com_ptr<ID3D11ShaderResourceView> srv;
@@ -219,7 +221,8 @@ private:
 
     uint64_t presentedSeq_ = 0;
     GenieCutoutPack presentedCutouts_;
-    bool hasPresentedNonEmpty_ = false;
+    enum class PresentedFrame { Empty, Animating, Settled };
+    PresentedFrame presentedFrame_ = PresentedFrame::Empty;
     double idleSinceMs_ = 0.0;
 };
 

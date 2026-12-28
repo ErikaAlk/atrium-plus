@@ -26,7 +26,7 @@ namespace atrium {
 namespace {
 namespace json = winrt::Windows::Data::Json;
 constexpr int64_t kIntervalSeconds = 6 * 60 * 60;
-constexpr wchar_t kLatest[] = L"https://api.github.com/repos/wynter-yaxley/atrium-desktop/releases/latest";
+constexpr wchar_t kLatest[] = L"https://api.github.com/repos/ErikaAlk/atrium-plus/releases/latest";
 using Version = std::array<unsigned, 4>;
 
 std::optional<Version> ParseVersion(std::wstring_view tag)
@@ -71,13 +71,6 @@ DWORD Delay(int64_t last, int64_t now)
 {
     // A clock correction must not postpone checks indefinitely.
     return last > 0 && last <= now && now - last < kIntervalSeconds ? DWORD((kIntervalSeconds - (now - last)) * 1000) : 0;
-}
-
-std::wstring ExeDirectory()
-{
-    const std::wstring path = ModulePath();
-    const size_t slash = path.find_last_of(L'\\');
-    return slash == std::wstring::npos ? std::wstring{} : path.substr(0, slash);
 }
 
 std::wstring UpdateCache()
@@ -335,7 +328,7 @@ void UpdateChecker::NotifyPrepared(const std::function<bool(std::optional<Notice
         Notice notice;
         notice.source = L"atrium-update";
         notice.externalId = 1; // one current update card, independent of ordinary notices
-        notice.app = L"Atrium";
+        notice.app = L"Atrium Plus";
         notice.title = Tr(L"Update ready");
         notice.body = TrFormat(L"%s has been downloaded. Restart from About to install it.", tag.c_str());
         notice.action = L"settings:updates";

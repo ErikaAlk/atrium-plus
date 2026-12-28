@@ -184,6 +184,7 @@ std::pair<float, float> PaintNowPlayingTrack(Canvas& c, const NowPlayingLayout& 
 
 NowPlayingCard::NowPlayingCard(HINSTANCE instance) : surface_(instance, L"Atrium Now Playing", true)
 {
+    surface_.SetScene(GlassScene::Menu, kMenuShadowDip);
     surface_.paint = [this](Canvas& c) { Paint(c); };
     surface_.message = [this](UINT m, WPARAM w, LPARAM l, LRESULT& r) { return Message(m, w, l, r); };
     surface_.onDismiss = [this] { Close(); };
@@ -265,10 +266,10 @@ void NowPlayingCard::Update(const MediaSnapshot& snapshot)
         ReleaseDrag(true);
         pressed_ = keepPressed;
     }
-    // The session agrees with the press (or never answered): its state shows again.
-    if (playingShown_ && (*playingShown_ == (media_.state == MediaPlaybackState::Playing) || now - playingAt_ > 1500))
+    ExpireCommands(now);
+    if (playingShown_ && *playingShown_ == (media_.state == MediaPlaybackState::Playing))
         playingShown_.reset();
-    if (seekTo_ && (std::llabs(media_.timeline.PositionUs(now) - *seekTo_) < 1500000 || now - seekAt_ > 2500))
+    if (seekTo_ && std::llabs(media_.timeline.PositionUs(now) - *seekTo_) < 1500000)
         seekTo_.reset();
     if (media_.artworkVersion != artVersion_)
         TakeArtwork();
@@ -297,6 +298,17 @@ void NowPlayingCard::TakeArtwork()
     artMs_ = ClockMs();
     art_ = RoundCorners(*art, kArtRadius / kArt);
     tint_ = Tint(*art);
+}
+
+bool NowPlayingCard::ExpireCommands(double now)
+{
+    const bool playExpired = playingShown_ && now - playingAt_ > 1500;
+    const bool seekExpired = seekTo_ && now - seekAt_ > 2500;
+    if (playExpired)
+        playingShown_.reset();
+    if (seekExpired)
+        seekTo_.reset();
+    return playExpired || seekExpired;
 }
 
 bool NowPlayingCard::Playing() const { return playingShown_ ? *playingShown_ : media_.state == MediaPlaybackState::Playing; }
@@ -518,7 +530,7 @@ bool NowPlayingCard::Message(UINT m, WPARAM w, LPARAM l, LRESULT&)
     case WM_TIMER:
         if (w != kTickTimer)
             return false;
-        if (Playing())
+        if (ExpireCommands(ClockMs()) || Playing())
             surface_.Invalidate(); // the progress bar and the time move on
         return true;
     case WM_ACTIVATE:

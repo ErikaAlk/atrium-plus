@@ -246,8 +246,7 @@ void StartMenu::OpenFolder(int tile)
     naming_ = false;
     sel_ = -1;
     hover_.clear();
-    tipText_.clear();
-    tipRect_ = {};
+    nameTips_.clear();
     std::erase_if(tilePos_, [](const auto& p) { return p.first.starts_with(L"f|"); });
     surface_.Invalidate();
     Log(L"start: folder '%s' opened (%zu apps)", tiles_[size_t(tile)].name.c_str(), tiles_[size_t(tile)].apps.size());
@@ -272,8 +271,7 @@ void StartMenu::CloseFolder()
     folderClosing_ = true;
     sel_ = -1;
     hover_.clear();
-    tipText_.clear();
-    tipRect_ = {};
+    nameTips_.clear();
     surface_.Invalidate();
 }
 
@@ -382,8 +380,7 @@ void StartMenu::BeginDrag()
     drag_ = d;
     pressed_.clear();
     hover_.clear();
-    tipText_.clear();
-    tipRect_ = {};
+    nameTips_.clear();
     sel_ = -1;
     SetTimer(surface_.Hwnd(), kDragTimer, 50, nullptr);
     surface_.Invalidate();

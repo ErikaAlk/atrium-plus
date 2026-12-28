@@ -959,14 +959,16 @@ bool ParseStartLayoutCache(std::wstring_view cached, bool expectedWin11, FILETIM
 
 bool AppCatalog::StartMenuUsesXml() const { return !IsWindows11(); }
 
-bool AppCatalog::RefreshStartLayout(bool force)
+bool AppCatalog::RefreshStartLayout(bool force, bool& changed)
 {
+    changed = false;
     const bool win11 = IsWindows11();
     FILETIME stamp{};
     const bool hasStamp = StartLayoutStamp(win11, stamp);
     if (layoutLoaded_ && !force && (!hasStamp || CompareFileTime(&stamp, &layoutTime_) == 0))
         return true;
     auto applyLayout = [&](const std::wstring& payload) {
+        changed = true;
         if (win11)
             layout_ = JsonStringPairs(payload);
         else

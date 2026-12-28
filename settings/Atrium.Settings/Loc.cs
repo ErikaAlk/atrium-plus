@@ -22,6 +22,8 @@ internal static class Loc
     private static readonly Lock Sync = new();
 
     public static string Tag { get; private set; } = "en";
+    private static string _requestedTag = "en";
+    public static bool UsesLanguage(string setting) => _requestedTag == NormalizeTag(setting);
     // Date and lunar layouts are Chinese or Latin; the Latin branch is also
     // the fallback for a language whose dates are not translated yet.
     public static bool English => !Chinese;
@@ -38,7 +40,7 @@ internal static class Loc
     {
         lock (Sync)
         {
-            Tag = NormalizeTag(setting);
+            Tag = _requestedTag = NormalizeTag(setting);
             Strings.Clear();
             Plurals.Clear();
             if (Tag != "en" && !LoadLocale(Tag))

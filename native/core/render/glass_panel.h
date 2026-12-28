@@ -4,6 +4,7 @@
 // content into the upper one (D25).
 #pragma once
 
+#include "glass_tone.h"
 #include "settings.h"
 
 #include <windows.h>
@@ -47,8 +48,9 @@ struct GlassPanel {
     bool visible = false;     // false removes the layer
     bool desktop = false;     // a widget: its backdrop is the desktop (DesktopBackdrop), not the screen
     MaterialSurface material = MaterialSurface::Global; // whose material it is drawn with
+    GlassScene scene = GlassScene::Menu; // the kind of interface it is, for its optics
     bool animating = false;   // content publishes this panel's geometry on each animation frame
-    unsigned pop = 0;         // bumped to play a pop animation
+    double popStartMs = 0;    // shared clock with the content's pop animation
     bool popOpen = true;
     float popX = 0, popY = 0; // fixed point of the pop, window px
     float rippleX = 0, rippleY = 0; // press ripple centre, window px

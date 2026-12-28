@@ -5,6 +5,7 @@
 #include "render/continuous_corners.h"
 #include "log.h"
 #include "render/glass_renderer.h"
+#include "shell/shell_taskbar.h"
 
 #include <windowsx.h>
 
@@ -17,7 +18,12 @@ namespace atrium {
 namespace {
 
 constexpr wchar_t kClass[] = L"AtriumSurface";
-constexpr UINT_PTR kHideTimer = 0x5A01, kGlassWaitTimer = 0x5A03, kPresentFallbackTimer = 0x5A04;
+// What the shared Direct2D device may keep in its caches (layers, effects' intermediates, glyph atlases;
+// system memory on WARP) before it purges them. Its default follows the adapter's memory, and with the
+// desktop widgets keeping the device alive the caches grew by megabytes for each popup opened.
+constexpr UINT64 kTextureCacheBytes = 32ull << 20;
+constexpr UINT_PTR kHideTimer = 0x5A01, kGlassWaitTimer = 0x5A03, kPresentFallbackTimer = 0x5A04, kMarginTimer = 0x5A05;
+constexpr UINT kMarginPollMs = 10; // how soon a window that lets the pointer through takes it back
 constexpr UINT kHideMs = 140;            // the closing pop (PopVisual) lasts 130 ms
 constexpr UINT kPresentFallbackMs = 150; // force Present() if glass presentation does not arrive
 constexpr double kGlassWaitMs = 300;     // then a plain panel stands in for missing glass
@@ -30,6 +36,24 @@ bool HasPendingUserInput()
 {
     MSG msg{};
     return PeekMessageW(&msg, nullptr, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) || PeekMessageW(&msg, nullptr, WM_MOUSEFIRST, WM_MOUSELAST, PM_NOREMOVE);
+}
+
+// Another window of this thread (the bar, another popup) takes the pointer at `p` right below `above`.
+bool OwnWindowBelow(HWND above, POINT p)
+{
+    for (HWND w = GetWindow(above, GW_HWNDNEXT); w; w = GetWindow(w, GW_HWNDNEXT)) {
+        RECT r{};
+        if (!IsWindowVisible(w) || (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TRANSPARENT) || !GetWindowRect(w, &r) || !PtInRect(&r, p))
+            continue;
+        const HRGN region = CreateRectRgn(0, 0, 0, 0);
+        const bool shaped = GetWindowRgn(w, region) != ERROR;
+        const bool hit = !shaped || PtInRegion(region, p.x - r.left, p.y - r.top);
+        DeleteObject(region);
+        if (!hit)
+            continue;
+        return GetWindowThreadProcessId(w, nullptr) == GetCurrentThreadId();
+    }
+    return false;
 }
 
 } // namespace
@@ -50,6 +74,12 @@ struct Surface::Shared {
     {
         if (d2d)
             ForgetContinuousMaskDomain(d2d.as<IUnknown>().get());
+    }
+    // Gives back what a closed popup left behind: the device's cached textures and the driver's scratch memory.
+    void Trim() const
+    {
+        d2d->ClearResources();
+        d3d.as<IDXGIDevice3>()->Trim();
     }
 };
 
@@ -80,6 +110,7 @@ std::shared_ptr<Surface::Shared> Surface::SharedDevice()
         Log(L"surface: device setup failed");
         return nullptr;
     }
+    s->d2d->SetMaximumTextureMemory(kTextureCacheBytes);
     cache = s;
     return s;
 }
@@ -154,7 +185,15 @@ void Surface::SetGlassHost(GlassHost* host)
         FramePump::Get().Shutdown();
 }
 void Surface::SetCapturable(bool capturable) { g_capturable = capturable; }
-void Surface::ApplyCaptureExclusion() { SetCaptureExclusion(hwnd_, (g_capturable || g_captureVisible) && !private_); }
+void Surface::ApplyCaptureExclusion()
+{
+    // 小组件的玻璃只取桌面画面，留在屏幕取景中不会拍到自己；浮在上面的通知、菜单和程序坞因此能透出小组件。
+    if (desktopLayer_ && !private_) {
+        ClearCaptureExclusion(hwnd_);
+        return;
+    }
+    SetCaptureExclusion(hwnd_, (g_capturable || g_captureVisible) && !private_);
+}
 
 void Surface::SetCaptureVisible(bool visible)
 {
@@ -243,10 +282,11 @@ void Surface::PublishPanel()
     p.visible = visible_ || hiding_;
     p.desktop = desktopLayer_;
     p.material = material_;
+    p.scene = scene_;
     if (desktopLayer_)
         p.offset = POINT{window_.left - nativeWindow_.left, window_.top - nativeWindow_.top};
     p.animating = shapesAnimating_;
-    p.pop = pop_;
+    p.popStartMs = popStartMs_;
     p.popOpen = popOpen_;
     p.popX = float(PopOrigin(anchor_).x);
     p.popY = float(PopOrigin(anchor_).y);
@@ -272,6 +312,65 @@ void Surface::SetMaterial(MaterialSurface material)
     material_ = material;
     if (visible_ || hiding_)
         PublishPanel();
+}
+
+void Surface::SetScene(GlassScene scene, float insetDip)
+{
+    scene_ = scene;
+    insetDip_ = insetDip;
+    if (visible_ || hiding_)
+        Move(rect_);
+}
+
+void Surface::SetMarginClickThrough()
+{
+    marginClickThrough_ = true;
+    SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) | WS_EX_LAYERED);
+    SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
+}
+
+bool Surface::OnMargin(POINT screen) const
+{
+    RECT content = rect_;
+    if (region_.right > region_.left && region_.bottom > region_.top)
+        content = RECT{rect_.left + LONG(std::floor(region_.left * scale_)), rect_.top + LONG(std::floor(region_.top * scale_)),
+                       rect_.left + LONG(std::ceil(region_.right * scale_)), rect_.top + LONG(std::ceil(region_.bottom * scale_))};
+    if (!PtInRect(&window_, screen))
+        return false;
+    // 通知窗口为动画预留了空间，只有可见的卡片和按钮接收点击。
+    if (marginClickThrough_ && !shapes_.empty())
+        return std::ranges::none_of(shapes_, [&](const ShapeDip& s) {
+            const RECT card{rect_.left + LONG(std::floor(s.rect.left * scale_)), rect_.top + LONG(std::floor(s.rect.top * scale_)),
+                            rect_.left + LONG(std::ceil(s.rect.right * scale_)), rect_.top + LONG(std::ceil(s.rect.bottom * scale_))};
+            return s.fade < 1 && PtInRect(&card, screen);
+        });
+    return !PtInRect(&content, screen);
+}
+
+void Surface::SetMarginOpen(bool open)
+{
+    if (open == marginOpen_)
+        return;
+    marginOpen_ = open;
+    const LONG_PTR style = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, open ? style | WS_EX_TRANSPARENT : style & ~LONG_PTR(WS_EX_TRANSPARENT));
+    if (open)
+        SetTimer(hwnd_, kMarginTimer, kMarginPollMs, nullptr);
+    else
+        KillTimer(hwnd_, kMarginTimer);
+}
+
+// The margin only holds the glass's shadow: the bar and other popups under it keep the pointer.
+bool Surface::MarginPassesThrough(POINT screen)
+{
+    if (desktopLayer_ || GetCapture() == hwnd_ || !OnMargin(screen))
+        return false;
+    if (OwnWindowBelow(hwnd_, screen))
+        return true;
+    if (!marginClickThrough_)
+        return false;
+    SetMarginOpen(true);
+    return true;
 }
 
 void Surface::SetGlassless(bool on)
@@ -398,6 +497,13 @@ bool Surface::HandleFrameMessage(UINT m, WPARAM w)
             }
             return true;
         }
+        if (w == kMarginTimer) {
+            POINT cursor{};
+            GetCursorPos(&cursor);
+            if (!visible_ || !OnMargin(cursor))
+                SetMarginOpen(false);
+            return true;
+        }
         if (w == kPresentFallbackTimer) {
             KillTimer(hwnd_, kPresentFallbackTimer);
             if (presentPending_)
@@ -442,6 +548,8 @@ LRESULT CALLBACK Surface::Proc(HWND h, UINT m, WPARAM w, LPARAM l)
         return DefWindowProcW(h, m, w, l);
     if (self->clickThrough_ && m == WM_NCHITTEST)
         return HTTRANSPARENT;
+    if (m == WM_NCHITTEST && self->MarginPassesThrough(POINT{GET_X_LPARAM(l), GET_Y_LPARAM(l)}))
+        return HTTRANSPARENT;
     if (self->HandleFrameMessage(m, w))
         return 0;
     if (self->HandleTouchPan(m, w, l))
@@ -482,16 +590,16 @@ LRESULT CALLBACK Surface::Proc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
 }
 
-void Surface::Place(RECT rect, bool keepZOrder)
+void Surface::Place(RECT rect, bool keepZOrder, HWND behind)
 {
     rect_ = rect;
     scale_ = PopupScale(rect);
     int inset = InsetPx();
     window_ = RECT{rect.left - inset, rect.top - inset, rect.right + inset, rect.bottom + inset};
-    ApplyPlacement(keepZOrder);
+    ApplyPlacement(keepZOrder, behind);
 }
 
-void Surface::ApplyPlacement(bool keepZOrder)
+void Surface::ApplyPlacement(bool keepZOrder, HWND behind)
 {
     if (desktopLayer_) {
         HMONITOR mon = MonitorFromRect(&rect_, MONITOR_DEFAULTTONEAREST);
@@ -530,7 +638,7 @@ void Surface::ApplyPlacement(bool keepZOrder)
     const bool noZOrder = keepZOrder;
     const UINT flags = SWP_NOACTIVATE | (noZOrder ? SWP_NOZORDER : 0u);
     const bool prevApplying = std::exchange(applyingPlacement_, true);
-    SetWindowPos(hwnd_, noZOrder ? nullptr : HWND_TOPMOST, window_.left, window_.top, window_.right - window_.left, window_.bottom - window_.top, flags);
+    SetWindowPos(hwnd_, behind ? behind : HWND_TOPMOST, window_.left, window_.top, window_.right - window_.left, window_.bottom - window_.top, flags);
     applyingPlacement_ = prevApplying;
     ApplyRegion();
 }
@@ -569,10 +677,10 @@ void Surface::ApplyRegion()
         DeleteObject(shape);
 }
 
-void Surface::Show(RECT rect, bool activate, POINT anchor, bool pop, bool raiseTopmost)
+void Surface::Show(RECT rect, bool activate, POINT anchor, bool pop, bool raiseTopmost, HWND behind)
 {
     KillTimer(hwnd_, kHideTimer);
-    Place(rect, !raiseTopmost);
+    Place(rect, !raiseTopmost && !behind, behind);
     anchor_ = anchor;
     const bool wasVisible = visible_;
     bool wasHiding = hiding_;
@@ -588,19 +696,20 @@ void Surface::Show(RECT rect, bool activate, POINT anchor, bool pop, bool raiseT
             SetWindowDisplayAffinity(hwnd_, WDA_NONE);
             ApplyCaptureExclusion();
         }
-        ShowWindow(hwnd_, activate && activatable_ ? SW_SHOW : SW_SHOWNOACTIVATE);
+        if (behind)
+            SetWindowPos(hwnd_, behind, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        else
+            ShowWindow(hwnd_, activate && activatable_ ? SW_SHOW : SW_SHOWNOACTIVATE);
         if (!wasVisible)
             ApplyCaptureExclusion();
     }
-    if (!desktopLayer_ && raiseTopmost)
+    if (!desktopLayer_ && raiseTopmost && !behind)
         SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | (activate && activatable_ ? 0 : SWP_NOACTIVATE));
     if (activate && activatable_ && !SetForegroundWindow(hwnd_))
         SwitchToThisWindow(hwnd_, TRUE);
-    // Content and glass pop out of the anchor together (DWM runs both
-    // animations). The animation is in place before the first frame shows.
+    // The content and glass use the same origin and opening curve.
     popOpen_ = true;
-    if (pop)
-        ++pop_;
+    popStartMs_ = pop ? ClockMs() : 0;
     if (EnsureDevice()) {
         if (pop) {
             PopVisual(shared_->dcomp.get(), visual_.get(), true, float(PopOrigin(anchor).x), float(PopOrigin(anchor).y));
@@ -614,6 +723,16 @@ void Surface::Show(RECT rect, bool activate, POINT anchor, bool pop, bool raiseT
     Paint();
     if (!wasVisible && glassReady_ && onReady)
         onReady();
+}
+
+void Surface::TakeKeyboard()
+{
+    const HWND fg = GetForegroundWindow();
+    if (fg == hwnd_)
+        return;
+    ForegroundAttach attach(fg);
+    SetForegroundWindow(hwnd_);
+    SetFocus(hwnd_);
 }
 
 void Surface::Move(RECT rect, bool keepZOrder)
@@ -686,7 +805,7 @@ void Surface::Hide(bool animate)
         return;
     }
     hiding_ = true;
-    ++pop_;
+    popStartMs_ = ClockMs();
     popOpen_ = false;
     PopVisual(shared_->dcomp.get(), visual_.get(), false, float(PopOrigin(anchor_).x), float(PopOrigin(anchor_).y));
     PublishPanel();
@@ -703,7 +822,11 @@ void Surface::FinishHide()
     glassReady_ = false;
     ShowWindow(hwnd_, SW_HIDE);
     PublishPanel(); // not visible: the glass layer goes too
-    ResetDevice();  // the swap chain is recreated on the next Show
+    const std::shared_ptr<Shared> shared = shared_;
+    ResetDevice(); // the swap chain is recreated on the next Show
+    // Not while another popup is between BeginDraw and EndDraw on the same device (a paint that hides one).
+    if (shared && std::ranges::none_of(g_all, [](const Surface* s) { return s->painting_; }))
+        shared->Trim();
 }
 
 void Surface::SetInk(bool dark, const InkGrid& grid)

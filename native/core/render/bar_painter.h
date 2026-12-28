@@ -6,6 +6,7 @@
 // On any edge the scene is laid out as at the bottom (BarEdge): EdgeFrame{edge, window}
 // places each finished rect on the real window, upright.
 #pragma once
+#include "../motion.h"
 
 #include "../bar_edge.h"
 #include "../icon_image.h"
@@ -162,7 +163,7 @@ private:
     float MapX(float u) const; // base x -> displayed x under the magnification
 
     struct Motion {
-        float hover = 0;   // 0..1
+        motion::Follow hover;
         float press = 0;   // 0..1
         float appear = 0;  // 0..1, fades new items in
         float lift = 0;    // 0..1, while dragged
@@ -227,6 +228,10 @@ private:
     float barL_ = 0, barR_ = 0, sepX_ = -1, clockX_ = 0;
     std::map<std::wstring, SceneItem> lastApps_; // the apps of the previous frame (for their exit)
     HoverWave wave_;
+    motion::Follow appHover_;
+    D2D1_RECT_F appHoverPlate_{};
+    float appHoverX_ = 0;
+    std::wstring appHoverKey_;
     // The status ring: its fill springs to the battery, the volume or the
     // brightness. A changed level shows for a while (the latest change wins);
     // `volumeMix` and `brightMix` (0..1) fade the speaker and the sun in.

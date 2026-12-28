@@ -1,4 +1,5 @@
 #include "near_hover.h"
+#include "motion.h"
 #include "render/bar_painter.h"
 #include "render/hover_wave.h"
 
@@ -137,6 +138,41 @@ TEST(HoverWaveTest, Dragging)
     Settle(wave, scene);
     EXPECT_EQ(wave.Height(20), 0) << "dragging does not become ordinary hover rise in the shared wave consumer";
     EXPECT_EQ(wave.Scale(120, 40), 1) << "dragging does not become ordinary hover magnification in the shared wave consumer";
+}
+
+TEST(HoverWaveTest, Retarget)
+{
+    BarScene scene = Scene();
+    HoverWave wave;
+    Settle(wave, scene);
+    const float start = wave.Centre();
+    scene.pointerX += 100;
+    ASSERT_TRUE(wave.Update(scene, 16));
+    EXPECT_GT(wave.Centre(), start);
+    EXPECT_LT(wave.Centre(), scene.pointerX);
+    const float intermediate = wave.Centre();
+    scene.pointerX = start;
+    ASSERT_TRUE(wave.Update(scene, 16));
+    EXPECT_LT(wave.Centre(), intermediate);
+    EXPECT_GT(wave.Centre(), start);
+    Settle(wave, scene);
+    EXPECT_EQ(wave.Centre(), start);
+    EXPECT_FALSE(wave.Update(scene, 16));
+}
+
+TEST(HoverWaveTest, IdleHover)
+{
+    motion::Follow hover;
+    hover.Step(false, 100);
+    EXPECT_EQ(hover.Step(true, 5000), 0);
+    EXPECT_TRUE(hover.moving);
+    const float entered = hover.Step(true, 5050);
+    EXPECT_NEAR(entered, 1 - std::exp(-1.f), 0.001f);
+    EXPECT_EQ(hover.Step(false, 5055), entered);
+    const float leaving = hover.Step(false, 5105);
+    EXPECT_NEAR(leaving, entered * std::exp(-0.55f), 0.001f);
+    EXPECT_EQ(hover.Step(true, 5110), leaving);
+    EXPECT_GT(hover.Step(true, 5160), leaving);
 }
 
 } // namespace

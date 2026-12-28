@@ -36,7 +36,8 @@ GlassParams MakeDefaultParams()
     p.edge = 12.0f;
     p.tintA = 1.0f;
     p.shadow = 0.4f;
-    p.lightY = -1.0f;
+    p.dip = 1.0f;
+    p.vibrancy = 1.0f;
     p.inset = 12.0f;
     return p;
 }
@@ -296,8 +297,8 @@ TEST(GlassRenderTest, TintMixAndDirectionalRimHighlight)
     params.tintB = 0.1f;
     params.tintA = 1.0f;
     params.highlight = 0.8f;
-    params.lightX = 0.0f;
-    params.lightY = -1.0f;
+    params.dip = 1.0f;
+    params.vibrancy = 1.0f;
 
     const BgraImage img = RenderOffscreen(gpu, glass, darkBg.get(), 64, 64, params);
     EXPECT_TRUE(img.AllPremultipliedValid());

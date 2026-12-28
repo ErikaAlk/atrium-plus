@@ -1,10 +1,16 @@
 #include "shell/app_processes.h"
+#include "shell/app_version.h"
 #include "shell/task_model.h"
 #include "shell/task_rules.h"
+#include "ui/stage_state.h"
 
 #include <gtest/gtest.h>
 #include <windows.h>
+#include <propkey.h>
+#include <propvarutil.h>
+#include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <tlhelp32.h>
 
 #include <filesystem>

@@ -64,7 +64,7 @@
                 <local:ResponsiveGrid Margin="0,12,0,0" MinCellWidth="280" Gap="12" StretchLastRow="True">
                     <local:ToggleTile x:Name="HideTaskbarSwitch" Title="Hide the system taskbar" SwitchName="Hide the system taskbar"
                                       Toggled="OnHideTaskbarToggled"
-                                      Note="Keep only the Atrium bar. Windows' taskbar returns when this is turned off or Atrium quits; system shortcuts such as the Windows key keep working." />
+                                      Note="Keep only the Atrium Plus bar. Windows' taskbar returns when this is turned off or Atrium Plus quits; system shortcuts such as the Windows key keep working." />
                     <local:ToggleTile x:Name="KeepTaskbarWindowSwitch" Title="Keep the taskbar window" SwitchName="Keep the taskbar window"
                                       Toggled="OnKeepTaskbarWindowToggled"
                                       Note="Hide Windows' taskbar by making it transparent and click-through instead of hiding its window. Turn this on if floating tools such as an input method's status bar or a speed-up ball disappear while Atrium runs." />
@@ -73,7 +73,7 @@
                                       Note="Rest the pointer on a window's picture in the bar's preview to see that window where it is, with the other windows faded." />
                     <local:ToggleTile x:Name="HideBannersSwitch" Title="Hide system banners" SwitchName="Hide system banners"
                                       Toggled="OnHideBannersToggled"
-                                      Note="Turns on Windows' Do Not Disturb; notifications still appear as Atrium cards. Restored when turned off or Atrium quits." />
+                                      Note="Turns on Windows' Do Not Disturb; notifications still appear as Atrium Plus cards. Restored when turned off or Atrium Plus quits." />
                     <local:ToggleTile x:Name="WinKeySwitch" Title="Win key opens Start menu" SwitchName="Win key opens Start menu"
                                       Toggled="OnWinKeyToggled" />
                     <local:ToggleTile x:Name="WinNumbersSwitch" Title="Win + number opens apps" SwitchName="Win + number opens apps"

@@ -19,13 +19,13 @@
 
 namespace atrium {
 
-// Mirrors cbuffer GlassParams in shaders/glass.hlsl (528 bytes). Lengths in px.
+// Mirrors cbuffer GlassParams in shaders/glass.hlsl (624 bytes). Lengths in px.
 struct GlassParams {
     float sizeX, sizeY, roiOriginX, roiOriginY;
     float roiSizeX, roiSizeY, radius, edge;
     float refract, dispersion, blurLod, tintMix;
     float tintR, tintG, tintB, tintA;
-    float highlight, shadow, lightX, lightY;
+    float highlight, shadow, dip, vibrancy;
     float inset, blurMix, fade, rotate; // fade: 0 = as is, 1 = gone; rotate: radians, clockwise about the shape's centre
     // The shape in window px; all zero: the window minus `inset` on every side.
     float shapeL, shapeT, shapeR, shapeB;
@@ -34,13 +34,20 @@ struct GlassParams {
     // Melting parts (GlassShape::parts), window px; partCount 0: the shape above.
     float parts[10][4];
     float partRadii[10][4];
-    float partCount, melt, partMix, pad1; // partMix: 0 the parts, 1 the rectangle above (Shape, Radius)
+    float partCount, melt, partMix, flatFace; // flatFace suppresses broad surface lighting on shallow controls
     float tailX, tailHalfWidth, tailHeight, tailInset; // optional Dock label pointer
     float waveX, waveWidth, waveHeight, wavePad; // optional upward Dock hover wave
     D2D1_MATRIX_3X2_F fromArea{1, 0, 0, 1, 0, 0}; // window px to layout px (EdgeFrame::FromAreaMatrix)
-    float fromAreaPad[2]{};
+    float shade, layer; // layer: 0 = shadow and glass, 1 = the shadow alone, 2 = the glass alone
+    float toneBase[3], toneCurve; // toneCurve 1: GlassTone's measured curve instead of vibrancy, tint and shade
+    float toneLinear, gain, gainSlope, clear;
+    float wideLod, wideMix;                       // the second, wider blur and its share
+    float rimPower = 0, rimScale = 1;             // the rim's light over a bright glass
+    float rimAmp = 0.30f, rimWidth = 1, rimSide = 1, glow = 0.082f; // rimWidth in DIP; rimSide: the left and right sides' share
+    float shadowSigma, shadowDy, outlineSide, outlineEnds; // shadowSigma 0: a shadow as wide as `inset` allows
+    float outlineFar, lookPad[3];
 };
-static_assert(sizeof(GlassParams) == 528);
+static_assert(sizeof(GlassParams) == 624);
 constexpr int kMaxGlassParts = 10;
 
 // Scale and fade of a composition visual, run by DWM so it stays smooth
@@ -93,6 +100,7 @@ inline bool IsPresentReadyStalled(bool ready, double nowMs, double& stalledSince
 
 class GlassRenderer {
 public:
+    void Pop(bool open, float cx, float cy);
     static constexpr int kPad = 64; // backdrop margin for refraction and blur
     struct Offscreen {};
 
@@ -112,6 +120,7 @@ public:
     void SetOffset(POINT offset);
     int Width() const { return w_; }
     int Height() const { return h_; }
+    IDXGISwapChain1* SwapChain() const { return swap_.get(); }
 
     // Copies the backdrop under the surface (monitor-relative px) into the ROI
     // and queues its comparison with the ROI used for the last present (D04).
@@ -119,8 +128,6 @@ public:
     void UpdateBackdrop(ID3D11Texture2D* monitorFrame, int x, int y, float sdrWhiteScale = 1.0f);
     bool HasPresented() const { return hasPresented_; }
     bool HasBackdrop() const { return hasBackdrop_; }
-    // Runs PopVisual on this surface's visual.
-    void Pop(bool open, float cx, float cy);
     // Completed comparisons since the last call, merged (changed = any changed,
     // colour = newest), or nullopt if none finished yet. Never waits.
     std::optional<Readback> Poll();
@@ -175,6 +182,12 @@ private:
     winrt::com_ptr<ID3D11VertexShader> vs_;
     winrt::com_ptr<ID3D11PixelShader> ps_, basicPs_;
     winrt::com_ptr<ID3D11PixelShader> edgePs_;
+    winrt::com_ptr<ID3D11PixelShader> reducePs_;
+    struct ReductionLevel {
+        winrt::com_ptr<ID3D11ShaderResourceView> source;
+        winrt::com_ptr<ID3D11RenderTargetView> target;
+    };
+    std::vector<ReductionLevel> reductionLevels_;
     winrt::com_ptr<ID3D11Buffer> edgeCb_;
     winrt::com_ptr<ID3D11RenderTargetView> roiRtv_;
     winrt::com_ptr<ID3D11Texture2D> edgeSource_;
@@ -185,7 +198,7 @@ private:
     winrt::com_ptr<ID3D11ShaderResourceView> hdrSourceSrv_;
     bool hdrFormatWarned_ = false;
     winrt::com_ptr<ID3D11ComputeShader> cs_;
-    // Readback ring: comparison counters and a small mip (luminance grid).
+    // 每一项包含一份变化标记和一张亮度采样图。
     struct Slot {
         winrt::com_ptr<ID3D11Buffer> counters;
         winrt::com_ptr<ID3D11Texture2D> grid;
@@ -216,6 +229,7 @@ private:
     bool lastGlassDrawn_ = false;
     bool lastPresentBusy_ = false;
     bool hasPresented_ = false;
+    bool presentedDirty_ = false;
     // The bar waits for the display between frames; a popup's glass is shown
     // at once, as its content is (Surface presents without waiting), so a
     // frame of the two lands in the same composition.

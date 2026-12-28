@@ -90,7 +90,8 @@ void StartMenu::PaintFolderCard(Canvas& c, std::vector<ShapeDip>& shapes, float 
 
 void StartMenu::Paint(Canvas& c)
 {
-    visibleIcons_.clear(), tipText_.clear(), tipRect_ = {};
+    visibleIcons_.clear();
+    nameTips_.clear();
     const Theme& t = c.theme;
     const double now = c.now;
     hits_.clear();
@@ -147,7 +148,7 @@ void StartMenu::Paint(Canvas& c)
         c.EndBlur(6 * open);
     if (folder_ >= 0)
         PaintFolder(c, t, card, open);
-    PaintHoverTip(c, t);
+    PaintHoverTip(c, t, shapes);
     PaintShelf(c, t);
     PaintGrip(c, t);
     if (drag_.on)
@@ -284,22 +285,19 @@ void StartMenu::PaintTileFace(Canvas& c, const Theme& t, const Tile& tile, D2D1_
     const bool allowTip = !drag_.on && !menuOpen_ && !powerOpen_ && !sizing_ && !naming_ && !folderClosing_ && std::fabs(pageShown_ - float(page_)) <= 0.01f &&
                           (folder_ < 0 || (folderGrow_ >= 0.99f && std::fabs(folderPageShown_ - float(folderPage_)) <= 0.01f));
     const bool tileCanTip = allowTip && hover_ == id && id != L"#carried" && (folder_ < 0 || id.starts_with(L"fapp:")) && !tile.name.empty();
+    const float tip = states_.Hover(c, L"#tip:" + id, tileCanTip);
     if (hideLabel) {
-        if (tileCanTip) {
-            tipText_ = tile.name;
-            tipRect_ = D2D1::RectF(r.left, ir.bottom + 4, r.right, r.bottom);
-        }
+        if (allowTip && tip > 0)
+            nameTips_.push_back({tile.name, D2D1::RectF(r.left, ir.bottom + 4, r.right, r.bottom), tip});
         return;
     }
     const bool twoLines = 2.f * (c.Caret(L"A", lr, LabelSize(), DWRITE_FONT_WEIGHT_NORMAL, 0).bottom - lr.top) <= (lr.bottom - lr.top) + 0.5f;
-    const bool showTip = tileCanTip && c.TextWidth(tile.name, LabelSize()) > (lr.right - lr.left) &&
+    const bool showTip = allowTip && tip > 0 && c.TextWidth(tile.name, LabelSize()) > (lr.right - lr.left) &&
                          (!twoLines || c.Caret(tile.name, lr, LabelSize(), DWRITE_FONT_WEIGHT_NORMAL, tile.name.size()).bottom > lr.bottom + 0.5f);
-    if (showTip) {
-        tipText_ = tile.name;
-        tipRect_ = lr;
-        return;
-    }
-    c.Text(tile.name, lr, LabelSize(), t.text, DWRITE_FONT_WEIGHT_NORMAL, 1, twoLines);
+    if (showTip)
+        nameTips_.push_back({tile.name, lr, tip});
+    if (!showTip || tip < 1)
+        c.Text(tile.name, lr, LabelSize(), Alpha(t.text, showTip ? 1 - tip : 1), DWRITE_FONT_WEIGHT_NORMAL, 1, twoLines);
 }
 
 // The tiles, cols x rows per page; pages slide sideways. Tiles glide to new
@@ -454,7 +452,7 @@ void StartMenu::PaintRows(Canvas& c, const Theme& t, const std::vector<Row>& row
     if (shown <= 0.01f)
         return;
     const int rowPx = int(std::lround(kRowIcon * c.scale * 1.1f));
-    const bool firstIsDefault = !query_.empty() && sel_ < 0;
+    const bool firstIsDefault = !query_.empty() && sel_ == -1;
     c.Clip(D2D1::RectF(0, kListTop, w, bottom));
     int staged = 0;
     float y = kListTop - scroll_;

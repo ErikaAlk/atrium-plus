@@ -33,6 +33,9 @@
 
 namespace atrium {
 
+struct TaskItem;
+struct GenieThumbnailHost;
+
 struct GenieBarCandidate {
     HMONITOR monitor = nullptr;
     bool visible = false, seen = false, hasWindow = false;
@@ -100,6 +103,7 @@ public:
 
     void SetHardwareHost(GenieHost* host);
     void SetEnabled(bool on);
+    void UpdateTasks(const std::vector<TaskItem>& items);
     void SetTiming(double flightMs, double dissolveMs);
     void Minimizing(HWND window); // EVENT_SYSTEM_MINIMIZESTART
     void Foreground() // EVENT_SYSTEM_FOREGROUND: the new front window held at once, not on the next watch
@@ -163,6 +167,9 @@ private:
     void Watch();                                              // kWatchTimer: the window in front, its picture, its animations
     HWND ResolveWatchTarget() const;
     void PruneWatchMeta(HWND root);
+    void WarmBackground(HWND root, ULONGLONG now);
+    void WarmMinimized(const WindowSnapshotKey& key, ULONGLONG now);
+    void TakeThumbnail(WindowSnapshots::Result& result);
     void Release(HWND window, bool restoreTransitions = true); // its own animations back (unless another owner took it)
     void Hold(HWND window);                                    // its own animations off
     void AcquireTransitions(HWND window);
@@ -206,6 +213,10 @@ private:
     HWND front_ = nullptr, held_ = nullptr; // the window in front; the one whose animations are off
     ULONGLONG frontSince_ = 0;
     WindowPictureCache pictureCache_;
+    std::vector<HWND> backgroundWindows_;
+    size_t backgroundIndex_ = 0;
+    std::unique_ptr<GenieThumbnailHost> thumbnailHost_;
+    std::unordered_map<HWND, ULONGLONG> thumbnailAttempts_;
     std::unordered_map<HWND, PictureMeta> pictureMeta_;
     uint64_t nextPictureGen_ = 0;
     uint64_t nextPictureId_ = 0;

@@ -15,7 +15,8 @@ cbuffer GlassParams : register(b0)
     float4 Tint;
     float Highlight;
     float Shadow;
-    float2 LightDir;    // unit vector pointing towards the light
+    float Dip;
+    float Vibrancy;
     float Inset;       // shadow room around the shape (sets the shadow's softness)
     float BlurMix;     // 0 = sharp backdrop, 1 = fully blurred
     float Fade;        // 0 = the glass as is, 1 = gone (a piece of glass fading out)
@@ -27,12 +28,33 @@ cbuffer GlassParams : register(b0)
     float PartCount;
     float Melt;        // width of the smooth union in px
     float PartMix;     // 0: the parts, 1: the rounded rectangle Shape (the parts' union has seams inside where they meet)
-    float Pad1;
+    float FlatFace;
     float4 Tail;        // Dock label pointer: tip x, base half width, height below Shape.w, overlap inside the body
     float4 Wave;        // Dock hover: centre x, support half width, upward height, unused (px)
     float4 FromArea;    // EdgeFrame::FromAreaMatrix: _11, _12, _21, _22
     float2 FromAreaOffset; // _31, _32
-    float2 Pad2;
+    float Shade;
+    float Layer;       // 0 = shadow and glass, 1 = the shadow alone, 2 = the glass alone
+    float3 ToneBase;
+    float ToneCurve;   // 1 = the measured curve of glass_tone.h
+    float ToneLinear;
+    float Gain;
+    float GainSlope;
+    float Clear;       // 1 = the backdrop's own colour
+    float WideLod;     // second, wider blur
+    float WideMix;     // its share
+    float RimPower;
+    float RimScale;
+    float RimAmp;
+    float RimWidth;    // DIP
+    float RimSide;     // the rim light's share on the left and right sides
+    float Glow;
+    float ShadowSigma; // px; 0 = the shadow fills Inset
+    float ShadowDy;
+    float OutlineSide; // dark hairline just outside: left and right
+    float OutlineEnds; // top and bottom
+    float OutlineFar;  // the next half DIP outwards
+    float3 LookPad;
 };
 
 Texture2D Bg : register(t0);
@@ -197,16 +219,67 @@ float Dist(float2 px, bool basic) { return ShapeDistance(px, false, basic); }
 
 float3 bg(float2 px, float lod) { return Bg.SampleLevel(Linear, (px + RoiOrigin) / RoiSize, lod).rgb; }
 
+// Cubic B-spline reconstruction grouped into two linear samples per axis.
+void cubicAxis(float pixel, out float2 locations, out float blend)
+{
+    float t = frac(pixel), u = 1 - t;
+    blend = (1 + 3 * t + 3 * t * t - 2 * t * t * t) / 6;
+    locations = floor(pixel) + float2(-u * u * u / (6 * (1 - blend)), 1 + t * t * t / (6 * blend)) + 0.5;
+}
+
+float3 cubicBackdrop(float2 uv, uint level)
+{
+    uint w, h, levels;
+    Bg.GetDimensions(level, w, h, levels);
+    float2 size = float2(w, h), pixel = uv * size - 0.5;
+    float2 x, y;
+    float tx, ty;
+    cubicAxis(pixel.x, x, tx);
+    cubicAxis(pixel.y, y, ty);
+    x /= size.x;
+    y /= size.y;
+    return lerp(lerp(Bg.SampleLevel(Linear, float2(x.x, y.x), level).rgb, Bg.SampleLevel(Linear, float2(x.y, y.x), level).rgb, tx),
+                lerp(Bg.SampleLevel(Linear, float2(x.x, y.y), level).rgb, Bg.SampleLevel(Linear, float2(x.y, y.y), level).rgb, tx), ty);
+}
+
+float3 blurredAt(float2 px, float wanted)
+{
+    float2 uv = (px + RoiOrigin) / RoiSize;
+    float lod = clamp(wanted, 0, floor(log2(max(RoiSize.x, RoiSize.y))));
+    return lerp(cubicBackdrop(uv, (uint)floor(lod)), cubicBackdrop(uv, (uint)ceil(lod)), frac(lod));
+}
+
 float3 blurred(float2 px)
 {
-    // A few taps at a coarse mip hide the mip's box filter structure.
-    float s = exp2(BlurLod) * 0.75;
-    float3 c = bg(px, BlurLod) * 0.4;
-    c += bg(px + float2(s, 0), BlurLod) * 0.15;
-    c += bg(px - float2(s, 0), BlurLod) * 0.15;
-    c += bg(px + float2(0, s), BlurLod) * 0.15;
-    c += bg(px - float2(0, s), BlurLod) * 0.15;
-    return c;
+    float3 col = blurredAt(px, BlurLod);
+    if (WideMix > 0)
+        col = lerp(col, blurredAt(px, WideLod), WideMix);
+    return col;
+}
+
+float2 outward(float2 px, bool basic)
+{
+    const float e = 1.0;
+    float2 g = float2(Dist(px + float2(e, 0), basic) - Dist(px - float2(e, 0), basic), Dist(px + float2(0, e), basic) - Dist(px - float2(0, e), basic));
+    float gl = length(g);
+    return gl > 1e-5 ? g / gl : float2(0, 0);
+}
+
+float shadowAt(float2 px, float d, bool basic)
+{
+    float a = 0;
+    if (ShadowSigma > 0) {
+        // Gaussian edge of the shape moved down by ShadowDy, gone before the window ends.
+        float x = clamp(Dist(px - float2(0, ShadowDy), basic) / ShadowSigma, -6, 6);
+        float gone = smoothstep(Inset * 0.55, max(Inset - 0.5, 1.0), d);
+        a = Shadow / (1 + exp(x * (1.5976 + 0.07056 * x * x))) * (1 - gone);
+    } else {
+        float ds = Dist(px - float2(0, Inset * 0.16), basic);
+        float edgeFade = 1 - smoothstep(Inset * 0.50, max(Inset - 0.5, 1.0), d);
+        float dist = (max(ds, 0) * 0.75 + d * 0.25) / max(Inset * 0.34, 1.0);
+        a = Shadow * exp(-dist * (0.85 + 0.30 * dist)) * edgeFade;
+    }
+    return a;
 }
 
 float3 sharpBackdrop(float2 px, float2 off)
@@ -223,14 +296,10 @@ float4 PSImpl(VSOut i, bool basic)
     float2 px = i.uv * Size;
     float d = Dist(px, basic);
 
-    // Soft drop shadow outside the shape, fading smoothly to zero before the window inset boundary.
+    // Soft drop shadow outside the shape.
     float shadowA = 0;
-    if (d >= 0) {
-        float ds = Dist(px - float2(0, Inset * 0.16), basic);
-        float edgeFade = 1 - smoothstep(Inset * 0.50, max(Inset - 0.5, 1.0), d);
-        float dist = (max(ds, 0) * 0.75 + d * 0.25) / max(Inset * 0.34, 1.0);
-        shadowA = Shadow * exp(-dist * (0.85 + 0.30 * dist)) * edgeFade;
-    }
+    if (Shadow > 0 && Layer < 1.5 && d >= (Layer > 0.5 ? -2 : 0))
+        shadowA = shadowAt(px, max(d, 0), basic);
 
     // The implicit edge distance is exact only near the outline: where a corner
     // meets a straight side, deep inside, it jumps by hundreds of px between
@@ -241,18 +310,27 @@ float4 PSImpl(VSOut i, bool basic)
     float cov = d < -2 ? 1 : saturate(0.5 - edgeDistance / aa);
     float keep = saturate(1 - Fade);
     shadowA *= keep;
-    if (cov <= 0)
+    if (Layer > 0.5 && Layer < 1.5)
+        return float4(0, 0, 0, shadowA);
+    float hair = 0.5 * Dip;
+    bool lined = max(OutlineSide, OutlineEnds) > 0 && d > -2 && d < 2 * hair + 1;
+    if (cov <= 0 && !lined)
         return float4(0, 0, 0, shadowA);
 
-    float e = 1.0;
-    float2 g = float2(Dist(px + float2(e, 0), basic) - Dist(px - float2(e, 0), basic), Dist(px + float2(0, e), basic) - Dist(px - float2(0, e), basic));
-    float gl = length(g);
-    float2 n = gl > 1e-5 ? g / gl : float2(0, 0);
+    float2 n = outward(px, basic);
+    if (lined) {
+        // The part of this pixel within half a DIP of the outline, then within the next half.
+        float inner = saturate(0.5 + hair - d), both = saturate(0.5 + 2 * hair - d);
+        float strength = lerp(OutlineSide, OutlineEnds, n.y * n.y);
+        float lineA = saturate(inner * strength + (both - inner) * OutlineFar) * keep;
+        shadowA = 1 - (1 - shadowA) * (1 - lineA);
+        if (cov <= 0)
+            return float4(0, 0, 0, shadowA);
+    }
 
     float depth = max(-d, 0);
     float t = saturate(1 - depth / max(Edge, 1));
-    float profile = 1 - sqrt(saturate(1 - t * t)); // circular lens cross-section
-    float2 off = -n * Refract * profile;
+    float2 off = -n * Refract * t * t;
 
     // Press ripple: a ring of displacement running outwards from the point that
     // was pressed, as if the glass gave way under the finger and sprang back.
@@ -271,36 +349,32 @@ float4 PSImpl(VSOut i, bool basic)
     float3 col;
     if (BlurMix <= 0)
         col = sharpBackdrop(px, off);
-    else if (BlurMix >= 1)
-        col = blurred(px + off);
-    else
-        col = lerp(sharpBackdrop(px, off), blurred(px + off), BlurMix);
+    else {
+        float2 centre = px + off, spread = off * Dispersion;
+        col = blurred(centre);
+        if (any(spread != 0)) {
+            col.r = blurred(centre + spread).r;
+            col.b = blurred(centre - spread).b;
+        }
+        if (BlurMix < 1)
+            col = lerp(sharpBackdrop(px, off), col, BlurMix);
+    }
 
-    // Vibrancy: content under the glass reads a little richer and brighter,
-    // as on macOS, before the tint is mixed in.
+    // 与 glass_tone.h 的深浅色曲线一致。
     float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
-    col = lerp(luma.xxx, col, 1.0 + 0.22 * Highlight) * (1.0 + 0.04 * Highlight);
+    if (ToneCurve > 0.5) {
+        float3 tone = ToneBase + ToneLinear * luma - Shade * luma * luma;
+        float3 toned = saturate(tone + max(0, Gain - GainSlope * luma) * (col - luma));
+        col = lerp(lerp(toned, Tint.rgb, TintMix), col, Clear);
+    } else {
+        col = saturate(lerp(luma.xxx, col, Vibrancy));
+        col = lerp(col, Tint.rgb, TintMix);
+        col -= Shade * col * col;
+    }
 
-    col = lerp(col, Tint.rgb, TintMix);
-
-    // Light: a crisp specular line along the rim, strongest facing the light,
-    // a softer glow just inside it, and a faint sheen from the top.
-    float lit = saturate(dot(n, LightDir));
-    float back = saturate(dot(n, -LightDir));
-    float rimLine = 1 - smoothstep(0.0, 1.6, depth);
-    float glow = saturate(1 - depth / (Edge * 1.6));
-    col += Highlight * rimLine * (0.22 + 0.78 * lit + 0.35 * back);
-    col += Highlight * glow * glow * lit * 0.16;
-    float2 shapeA = toArea(Shape.xy), shapeB = toArea(Shape.zw);
-    float shapeTop = min(shapeA.y, shapeB.y), shapeBottom = max(shapeA.y, shapeB.y);
-    float sheen = saturate(1 - (px.y - shapeTop) / max(shapeBottom - shapeTop, 1));
-    col += Highlight * 0.045 * sheen * sheen;
-
-    // Depth: subtle bevel shade on dark/translucent glass, faded out on light or high-tint panels to avoid a muddy rim.
-    float band = smoothstep(0.0, Edge * 0.5, depth) * (1 - smoothstep(Edge * 0.5, Edge * 1.3, depth));
-    float colLuma = dot(saturate(col), float3(0.2126, 0.7152, 0.0722));
-    float shadeWeight = 0.025 * (1 - smoothstep(0.50, 0.88, colLuma)) * (1 - 0.75 * TintMix);
-    col *= 1 - shadeWeight * band * (1 - lit);
+    float rimLine = RimAmp * saturate(1 - depth / max(RimWidth * Dip, 1e-3));
+    float glow = Glow * (t * t) * (t * t) * (1 - FlatFace);
+    col += Highlight * (rimLine + glow) * lerp(RimSide, 1, n.y * n.y) * RimScale * pow(max(1 - col, 1e-4), RimPower);
     col += ring * 0.10 * (0.4 + Highlight);
 
     float4 glass = float4(saturate(col) * cov, cov) * keep;

@@ -1,4 +1,6 @@
 #include "app_handlers.h"
+#include "render/glass_tone.h"
+#include <shlobj.h>
 
 #include "app_launch.h"
 #include "app_runtime.h"
@@ -43,6 +45,14 @@
 #include <tuple>
 
 namespace atrium {
+
+void SyncGlassAppearance()
+{
+    DWORD light = 1, size = sizeof(light);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr,
+                 &light, &size);
+    SetGlassDark(light == 0);
+}
 
 namespace {
 
@@ -157,6 +167,14 @@ void HandleTrayCallback(WPARAM w, LPARAM l)
 
 void HandleWinKeyMessage(WPARAM w)
 {
+    if (w == 11) {
+        PWSTR profile = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &profile))) {
+            ShellExecuteW(nullptr, nullptr, profile, nullptr, nullptr, SW_SHOWNORMAL);
+            CoTaskMemFree(profile);
+        }
+        return;
+    }
     Bar* bar = WinKeyBar();
     if (!bar)
         return;
@@ -475,11 +493,15 @@ void HandleStatusMessage(LPARAM l)
 LRESULT HandleAddWidgetMessage(WPARAM w, LPARAM l)
 {
     const bool valid = w <= WPARAM(WidgetKind::DeskApps) && l >= 0 && l <= LPARAM(WidgetSize::Large);
-    return valid && g_app.widgetsOn && g_app.widgets->Add(WidgetKind(w), WidgetSize(l)) ? 1 : 0;
+    if (!valid || !g_app.widgetsOn)
+        return LRESULT(WidgetAddResult::Disabled);
+    return LRESULT(g_app.widgets->Add(WidgetKind(w), WidgetSize(l)));
 }
 
 void HandleCatalogMessage(bool listChanged)
 {
+    if (listChanged && g_app.tray)
+        g_app.tray->CatalogChanged();
     if (listChanged && g_app.tasks)
         g_app.tasks->OnCatalogLoaded();
     if (g_app.start)
@@ -514,7 +536,7 @@ void HandleTrayIconsMessage(HWND h, WPARAM w)
             lastTrayNotice = now;
             Notice notice;
             notice.source = L"atrium";
-            notice.app = L"Atrium";
+            notice.app = L"Atrium Plus";
             notice.countUnread = false;
             notice.title = Tr(w == 2 ? L"Use the Windows notification area" : L"Windows notification area is unavailable");
             notice.body = Tr(w == 2 ? L"Select the icon in the Windows hidden icons panel." :
@@ -608,7 +630,7 @@ void HandleUsbMessage()
     }
     Notice notice;
     notice.source = L"usb";
-    notice.app = L"Atrium";
+    notice.app = L"Atrium Plus";
     const std::wstring list = JoinNames(names);
     if (ejected) {
         notice.title = Tr(L"Safe to remove hardware");
@@ -809,6 +831,8 @@ void MessengerFlashed(const std::wstring& program, DWORD pid, const std::wstring
     const ULONGLONG now = GetTickCount64();
     if (m == Messenger::QQ && pid != 0)
         RecentQqFlashes()[pid] = now;
+    if (g_app.listener)
+        g_app.listener->OnFlash();
     auto& meta = g_app.messengerSources[{m, pid}];
     meta.program = FoldCase(program);
     if (!hostKey.empty())
@@ -964,7 +988,15 @@ bool HandleSystemAndLifecycleMessage(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT
     case WM_TIMER: return HandleHostTimer(h, w);
     case WM_DISPLAYCHANGE:
     case WM_DPICHANGED: HandleDisplayOrDpiMessage(h); return true;
-    case WM_SETTINGCHANGE: HandleSettingChangeMessage(w); return true;
+    case WM_SETTINGCHANGE:
+        if (l && !wcscmp(reinterpret_cast<const wchar_t*>(l), L"ImmersiveColorSet")) {
+            const bool dark = GlassDark();
+            SyncGlassAppearance();
+            if (GlassDark() != dark && g_app.server)
+                ApplySettings(g_app.server->Current());
+        }
+        HandleSettingChangeMessage(w);
+        return true;
     case WM_CLOSE: HandleCloseMessage(h); return true;
     case WM_ENDSESSION: HandleEndSessionMessage(w); return true;
     case WM_DESTROY: HandleDestroyMessage(); return true;

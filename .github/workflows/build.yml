@@ -228,7 +228,7 @@ jobs:
           $junitDir = Join-Path $env:GITHUB_WORKSPACE 'test-results'
           $junitPath = Join-Path $junitDir 'release-ctest.xml'
           New-Item -ItemType Directory -Path $junitDir -Force | Out-Null
-          ctest --test-dir native/build/win-x64 -j 4 --output-on-failure --timeout 60 --output-junit $junitPath
+          ctest --test-dir native/build/win-x64-ninja -j 4 --output-on-failure --timeout 60 --output-junit $junitPath
           $ctestExit = $LASTEXITCODE
           if (-not (Test-Path -LiteralPath $junitPath -PathType Leaf)) {
             throw "Expected CTest JUnit XML at $junitPath"
@@ -237,7 +237,7 @@ jobs:
       - name: Run settings and localization checks
         shell: pwsh
         run: |
-          dotnet run --project tests/SettingsChecks/SettingsChecks.csproj -c Release -- --core-normalizer native/build/win-x64/tests/display_settings_tests.exe
+          dotnet run --project tests/SettingsChecks/SettingsChecks.csproj -c Release -- --core-normalizer native/build/win-x64-ninja/tests/display_settings_tests.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet run --project tests/LocalizationChecks/LocalizationChecks.csproj -c Release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -248,6 +248,8 @@ jobs:
           $zips = @(Get-ChildItem -LiteralPath dist -Filter 'Atrium-*-win-x64.zip')
           if ($zips.Count -ne 1) { throw "Expected 1 package zip in dist/, found $($zips.Count)." }
           ./tools/tests/update.tests.ps1 -CandidateZipPath $zips[0].FullName
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tools/tests/update-cache.tests.ps1 -Source (Resolve-Path -LiteralPath dist/Atrium).Path
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./tools/tests/uninstall.tests.ps1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -283,8 +285,8 @@ jobs:
         with:
           name: Atrium-symbols-win-x64
           path: |
-            native/build/win-x64/Atrium.pdb
-            native/build/win-x64/AtriumIndexer.pdb
+            native/build/win-x64-ninja/Atrium.pdb
+            native/build/win-x64-ninja/AtriumIndexer.pdb
           if-no-files-found: error
 
   asan:
