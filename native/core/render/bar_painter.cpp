@@ -848,7 +848,8 @@ void BarPainter::DrawItem(ID2D1DeviceContext2* d2d, const BarScene& scene, const
         DrawStatusBacking(d2d, brush, plateArea, scene.plateRadius, m.backing * m.appear);
     }
     const float individualWash = it.key.starts_with(L"#") ? hover : 0.f;
-    DrawItemPlates(d2d, scene, brush, wash, plateArea, plateAnchor, plateShift, grow, magnifying, individualWash, lift, m.alert, m.appear, m.alertSince, lastMs_);
+    DrawItemPlates(d2d, scene, brush, wash, plateArea, plateAnchor, plateShift, grow, magnifying, individualWash, lift, m.alert, m.appear, m.alertSince,
+                   lastMs_);
 
     const float k = grow * (magnifying ? 1.f : 1 + 0.06f * hover) * (1 + 0.08f * lift) * (1 - 0.08f * m.press) * (0.85f + 0.15f * m.appear) *
                     (m.leaving ? 0.45f + 0.55f * m.appear : 1.f);

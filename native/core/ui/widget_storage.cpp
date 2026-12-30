@@ -783,9 +783,8 @@ void DesktopWidgets::Load()
         draftText_ = *draft;
         if (!draftText_.empty()) {
             json::JsonObject data{nullptr};
-            if (!json::JsonObject::TryParse(draftText_, data) || data.Size() != 3 ||
-                data.GetNamedString(L"format", L"") != L"Atrium.WidgetDraft.1" || !data.HasKey(L"original") ||
-                data.GetNamedValue(L"original").ValueType() != json::JsonValueType::String)
+            if (!json::JsonObject::TryParse(draftText_, data) || data.Size() != 3 || data.GetNamedString(L"format", L"") != L"Atrium.WidgetDraft.1" ||
+                !data.HasKey(L"original") || data.GetNamedValue(L"original").ValueType() != json::JsonValueType::String)
                 return;
             const std::wstring layout(data.GetNamedString(L"layout", L""));
             if (layout.empty() || (savedLayout_ != layout && savedLayout_ != std::wstring(data.GetNamedString(L"original"))))

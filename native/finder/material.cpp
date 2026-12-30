@@ -194,7 +194,8 @@ void Update(HWND window, std::unique_ptr<Surface>& slot, bool toolbar, int margi
         MONITORINFO info{sizeof(info)};
         GetMonitorInfoW(display, &info);
         const int x=rect.left-info.rcMonitor.left, y=rect.top-info.rcMonitor.top;
-        if (toolbar) s.backdrop->Update(s.gpu,s.glass,frame,x,y,float(atrium::BlurSigmaDip(settings.blur))*scale,atrium::ToneFor(settings,atrium::GlassDark()),contentColor);
+        if (toolbar) s.backdrop->Update(s.gpu, s.glass, frame, x, y, float(atrium::BlurSigmaDip(settings.blur)) * scale,
+                                        atrium::ToneFor(settings, atrium::GlassDark()), contentColor);
         else s.glass.UpdateBackdrop(frame,x,y);
         s.source->Release();
         s.dirty |= !EqualRect(&s.previous, &rect);

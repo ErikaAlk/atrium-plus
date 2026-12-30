@@ -88,6 +88,7 @@ public sealed partial class MainWindow
     private void ShowPage(int index)
     {
         if (_page == 8 && index != 8) StopDesignAnimations();
+        if (_page == FinderPage && index != FinderPage) _finderCache = null;
         if (index != MaterialPage) ReturnLent(); // its page shows the stage lent to the material page
         _page = index;
         CenterScroll.IsEnabled = _settingsLoaded || _mains[index] == MainAbout;

@@ -196,8 +196,8 @@ TEST(WindowSnapshotTest, SmallerPaddedRoundTrip)
     // 4. Smaller() round-trip on a padded WindowPicture (200x120 -> largeMax=100).
     constexpr int kSrcW = 200, kSrcH = 120, kStride = kSrcW * 4;
     const auto src = MakePatternBgra(kSrcW, kSrcH, kStride);
-    WindowPicture large = BuildWindowPictureFromBgra(src.data(), kSrcW, kSrcH, kStride, kSrcW, kSrcH, 12.f, false);
-    large.corner = 12.f;
+    const WindowPicture large = BuildWindowPictureFromBgra(src.data(), kSrcW, kSrcH, kStride, kSrcW, kSrcH, 12.f, false);
+    ASSERT_TRUE(large.ok);
 
     const WindowPicture smaller = Smaller(large, 100);
     ASSERT_TRUE(smaller.ok) << "Smaller() dimensions mismatch";
@@ -206,10 +206,23 @@ TEST(WindowSnapshotTest, SmallerPaddedRoundTrip)
     EXPECT_LT(std::fabs(smaller.corner - 6.f), 1e-5f) << "Smaller() corner scale mismatch";
     EXPECT_TRUE(smaller.shadow.Empty()) << "Smaller() must not attach a shadow";
 
-    const int padStride = large.image.width * 4;
-    const uint8_t* paddedSrc = large.image.Data() + size_t(kPicturePad) * padStride + size_t(kPicturePad) * 4;
-    const WindowPicture ref = LegacyReference(paddedSrc, large.width, large.height, padStride, 100, 60, 6.f, false);
-    ExpectMatch(smaller, ref, "Smaller() padded round-trip byte equivalence");
+    // 圆角已经包含在预乘像素中，每个 2×2 区域的四个通道分别取平均值。
+    constexpr int kOutW = kSrcW / 2 + 2 * kPicturePad, kOutH = kSrcH / 2 + 2 * kPicturePad;
+    ASSERT_EQ(smaller.image.width, kOutW);
+    ASSERT_EQ(smaller.image.height, kOutH);
+    const WindowPicture ref = LegacyReference(src.data(), kSrcW, kSrcH, kStride, kSrcW, kSrcH, 12.f, false);
+    const int stride = ref.image.width * 4;
+    std::vector<uint8_t> expected(size_t(kOutW) * kOutH * 4, 0);
+    for (int y = 0; y < kSrcH / 2; ++y) {
+        const uint8_t* row = ref.image.Data() + size_t(2 * y + kPicturePad) * stride + kPicturePad * 4;
+        for (int x = 0; x < kSrcW / 2; ++x) {
+            const uint8_t* pixel = row + x * 8;
+            const size_t dst = (size_t(y + kPicturePad) * kOutW + x + kPicturePad) * 4;
+            for (int c = 0; c < 4; ++c)
+                expected[dst + c] = uint8_t((pixel[c] + pixel[c + 4] + pixel[stride + c] + pixel[stride + c + 4]) / 4);
+        }
+    }
+    EXPECT_EQ(smaller.image.Bytes(), expected);
 }
 
 TEST(WindowSnapshotTest, InvalidInputsReturnNotOk)

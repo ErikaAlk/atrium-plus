@@ -279,6 +279,12 @@ void Spotlight::SetQuery(std::wstring query)
     if (query == query_)
         return;
     query_ = std::move(query);
+    RestartSearch();
+    PlaceIme();
+}
+
+void Spotlight::RestartSearch()
+{
     scroll_ = scrollTarget_ = 0;
     sel_ = hover_ = headerActionHover_ = -1;
     files_.clear();
@@ -287,10 +293,9 @@ void Spotlight::SetQuery(std::wstring query)
     fileQuery_ = 0;
     Search();
     KillTimer(surface_.Hwnd(), kQueryTimer);
-    if (fileSearch_ && !query_.empty())
+    if (WantsFiles())
         SetTimer(surface_.Hwnd(), kQueryTimer, kQueryDelayMs, nullptr);
     surface_.Invalidate();
-    PlaceIme();
 }
 
 void Spotlight::Search()
@@ -299,28 +304,35 @@ void Spotlight::Search()
     answers_ = scope_ == Scope::All ? quick::Answers(query_) : std::vector<quick::Answer>{};
     // With nothing typed, the apps or the settings asked for are all listed, by name.
     const bool listAll = query_.empty() && (scope_ == Scope::Apps || scope_ == Scope::Settings);
-    if (!query_.empty() || listAll) {
+    if (scope_ != Scope::Files && (!query_.empty() || listAll)) {
         const AppCatalog::PreparedQuery q = AppCatalog::PrepareQuery(query_);
         std::vector<CatalogApp> found;
-        for (const CatalogApp& a : catalog_.StartApps())
-            if (listAll ? a.searchOnly == (scope_ == Scope::Settings) : AppCatalog::MatchesPrepared(a, q))
+        for (const CatalogApp& a : catalog_.StartApps()) {
+            if (scope_ != Scope::All && a.searchOnly != (scope_ == Scope::Settings))
+                continue;
+            if (listAll || AppCatalog::MatchesPrepared(a, q))
                 found.push_back(a);
+        }
         if (listAll)
             std::ranges::sort(found, [](const CatalogApp& a, const CatalogApp& b) {
                 return CompareStringEx(LOCALE_NAME_USER_DEFAULT, LINGUISTIC_IGNORECASE, a.name.c_str(), -1, b.name.c_str(), -1, nullptr, nullptr, 0) ==
                        CSTR_LESS_THAN;
             });
-        std::ranges::stable_partition(found, [&](const CatalogApp& a) { return StartsWith(a.name, query_); });
-        DeduplicateSystemSearchResults(found);
+        else
+            std::ranges::stable_partition(found, [&](const CatalogApp& a) { return StartsWith(a.name, query_); });
+        if (scope_ != Scope::Apps)
+            DeduplicateSystemSearchResults(found);
         for (CatalogApp& a : found)
             apps_.push_back({a.searchOnly ? Kind::Setting : Kind::App, a.name, {}, std::move(a), {}});
     }
     BuildRows();
 }
 
+bool Spotlight::WantsFiles() const { return fileSearch_ && !query_.empty() && ((scope_ == Scope::All && answers_.empty()) || scope_ == Scope::Files); }
+
 void Spotlight::AskFiles()
 {
-    if (fileSearch_ && !query_.empty() && Visible() && ((scope_ == Scope::All && answers_.empty()) || scope_ == Scope::Files))
+    if (WantsFiles() && Visible())
         fileQuery_ = fileSearch_->Query(query_, kFilesMax);
 }
 
@@ -554,17 +566,7 @@ void Spotlight::CopyAnswer(const std::wstring& value)
 void Spotlight::SetScope(Scope scope)
 {
     scope_ = scope_ == scope ? Scope::All : scope;
-    scroll_ = scrollTarget_ = 0;
-    sel_ = hover_ = headerActionHover_ = -1;
-    files_.clear();
-    fileTotalMatches_ = 0;
-    expandedSections_ = 0;
-    fileQuery_ = 0;
-    Search();
-    KillTimer(surface_.Hwnd(), kQueryTimer);
-    if (fileSearch_ && !query_.empty())
-        SetTimer(surface_.Hwnd(), kQueryTimer, kQueryDelayMs, nullptr);
-    surface_.Invalidate();
+    RestartSearch();
 }
 
 D2D1_RECT_F Spotlight::ScopeButton(int i) const

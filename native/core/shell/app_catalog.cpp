@@ -478,8 +478,8 @@ void AppCatalog::RunIconJob(const IconKey& job)
     bool notify = false;
     {
         std::lock_guard g(mutex_);
-        notify = std::ranges::any_of(cache_.visibleIcons, [&](const auto& icons) { return icons.contains(job); }) ||
-                 cache_.aheadIcons.contains(job) || cache_.startIds.contains(job.first);
+        notify = std::ranges::any_of(cache_.visibleIcons, [&](const auto& icons) { return icons.contains(job); }) || cache_.aheadIcons.contains(job) ||
+                 cache_.startIds.contains(job.first);
         cache_.activeJob.reset();
         if (!img.Empty()) {
             cache_.InsertIcon(job, std::move(img));

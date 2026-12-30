@@ -107,11 +107,14 @@ std::wstring SettingsPipeName()
 
 SettingsServer::SettingsServer(HWND host, const Settings& saved, std::wstring pipeName, std::wstring settingsPath,
                                std::function<void(bool)> onAutoUpdateCommitted)
-    : SettingsServer(host, [&] {
-          auto initial = ReadSettingsDocument(settingsPath.empty() ? SettingsPath() : settingsPath);
-          initial.settings = saved;
-          return initial;
-      }(), std::move(pipeName), settingsPath, std::move(onAutoUpdateCommitted))
+    : SettingsServer(
+          host,
+          [&] {
+              auto initial = ReadSettingsDocument(settingsPath.empty() ? SettingsPath() : settingsPath);
+              initial.settings = saved;
+              return initial;
+          }(),
+          std::move(pipeName), settingsPath, std::move(onAutoUpdateCommitted))
 {
 }
 

@@ -20,9 +20,14 @@ target_link_libraries(atrium_finder PRIVATE atrium_core_lib ktmw32 "${finder_met
 add_custom_command(TARGET atrium_finder POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory
     "${CMAKE_CURRENT_SOURCE_DIR}/icons" "$<TARGET_FILE_DIR:atrium_finder>/icons")
 target_compile_options(atrium_finder PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W3;/WX-;/permissive>")
+if(ATRIUM_ASAN)
+    target_compile_options(atrium_finder PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/bigobj>")
+endif()
 set_target_properties(atrium_finder PROPERTIES OUTPUT_NAME AtriumFinder RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
 if(ATRIUM_BUILD_TESTS)
+    add_executable(finder_storage_tests tests/storage_usage.cpp)
+    add_test(NAME finder_storage COMMAND finder_storage_tests)
     add_executable(finder_file_tests tests/file_operations.cpp src/menu/shell_selection.cpp src/finder/search.cpp)
     target_compile_options(finder_file_tests PRIVATE /W3 /WX- /permissive)
     target_link_libraries(finder_file_tests PRIVATE shlwapi d2d1 windowscodecs)

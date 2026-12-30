@@ -175,6 +175,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    ShutdownApp(mutex.detach(), startupThread);
+    ShutdownApp(mutex.get(), startupThread);
     return 0;
 }

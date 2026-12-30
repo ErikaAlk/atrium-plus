@@ -806,8 +806,8 @@ struct BarRender {
             return false;
         if (const double total = ElapsedMs(t0); total > 24 && frameNowMs - slowFrameLoggedMs > 2000) {
             slowFrameLoggedMs = frameNowMs;
-            Log(L"render: frame %.1f ms (capture and backdrop %.1f, panels and flush %.1f, bar and genie %.1f)", total, backdropMs,
-                panelsDoneMs - backdropMs, total - panelsDoneMs);
+            Log(L"render: frame %.1f ms (capture and backdrop %.1f, panels and flush %.1f, bar and genie %.1f)", total, backdropMs, panelsDoneMs - backdropMs,
+                total - panelsDoneMs);
         }
         return true;
     }

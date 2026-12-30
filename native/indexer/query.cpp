@@ -392,8 +392,10 @@ SearchResult ExecuteQuery(const std::vector<const VolumeStore*>& stores, const P
         return result;
 
     const PreparedContext prep = PrepareContext(context, query);
-    const size_t keepLimit = prep.isBroadQuery ? std::clamp<size_t>(std::max<size_t>(prep.maxResults * 2, 400), prep.maxResults, 1024) :
-                                                 std::clamp<size_t>(prep.maxResults * 2, prep.maxResults, 512);
+    // 纠错查询需要排除全部精确命中，候选数量也必须覆盖调用方要求的结果数。
+    const size_t minimum = prep.isBroadQuery ? 400 : kTypoFallbackTriggerMaxHits - 1;
+    const size_t budget = prep.isBroadQuery ? 1024 : 512;
+    const size_t keepLimit = std::max(prep.maxResults, std::clamp(prep.maxResults * 2, minimum, budget));
 
     size_t numThreads = 1;
     if (totalRecords >= kParallelThreshold) {

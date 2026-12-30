@@ -1,3 +1,4 @@
+// 从玻璃材质设置计算深浅色模式的颜色和亮度。
 #pragma once
 
 #include "../settings.h"

@@ -500,8 +500,10 @@ var cases = new List<(string Label, JsonObject? BaseObj, BarSettings BaseSetting
     ("empty:default", null, new(), new(), null), ("empty:alt", altBase, altBaseSettings, new(), null),
     ("v1:migration", null, new(), JsonNode.Parse("""{"version":1,"notifyListener":false}""")!.AsObject(), null),
     ("v2:no-migration", null, new(), JsonNode.Parse("""{"version":2,"notifyListener":false}""")!.AsObject(), null),
-    ("v2:liquid-migration", null, new(), JsonNode.Parse("""{"version":2,"preset":"liquid","transparency":0.95,"blur":0.5,"tint":"#FFFFFF","cornerRadius":23}""")!.AsObject(), null),
-    ("v2:frosted-migration", null, new(), JsonNode.Parse("""{"version":2,"preset":"frosted","transparency":0.8,"blur":1,"tint":"#F5F5FA"}""")!.AsObject(), null),
+    ("v2:liquid-migration", null, new(), JsonNode.Parse(
+        """{"version":2,"preset":"liquid","transparency":0.95,"blur":0.5,"tint":"#FFFFFF","cornerRadius":23}""")!.AsObject(), null),
+    ("v2:frosted-migration", null, new(), JsonNode.Parse(
+        """{"version":2,"preset":"frosted","transparency":0.8,"blur":1,"tint":"#F5F5FA"}""")!.AsObject(), null),
     ("v2:custom-kept", null, new(), JsonNode.Parse("""{"version":2,"preset":"custom","transparency":0.8,"blur":1,"tint":"#F5F5FA"}""")!.AsObject(), null),
     ("v3:liquid-kept", null, new(), JsonNode.Parse("""{"version":3,"preset":"liquid","transparency":0.95,"tint":"#FFFFFF"}""")!.AsObject(), null),
     ("v2:surfaces", null, new(), JsonNode.Parse("""

@@ -740,9 +740,7 @@ bool StartMenu::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
             surface_.Invalidate();
         }
         return false;
-    case WM_RBUTTONDOWN:
-        contextPress_ = HitAt(pt);
-        return true;
+    case WM_RBUTTONDOWN: contextPress_ = HitAt(pt); return true;
     case WM_RBUTTONUP:
         if (const auto pressed = std::exchange(contextPress_, std::nullopt); pressed && *pressed == HitAt(pt) && !drag_.on && !sizing_ && !scrubbing_)
             ContextMenu(*pressed, surface_.ContentToScreen(content));

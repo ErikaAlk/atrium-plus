@@ -579,8 +579,8 @@ void FillTaskMetaFromRecord(TaskMeta& m, const std::wstring& key, const TaskScan
 
 void TaskModel::Impl::RecordWindowInGroup(const TaskScanRec& r, size_t pinCount, HWND fg, std::vector<TaskItem>& out,
                                           std::unordered_map<std::wstring, TaskMeta>& newMeta, std::unordered_map<std::wstring, size_t>& at,
-                                          std::unordered_map<std::wstring, ULONGLONG>& firstSeen, std::unordered_map<std::wstring, std::wstring>& firstTitle,
-                                          std::unordered_set<std::wstring>& running) const
+                                          std::unordered_map<std::wstring, ULONGLONG>& firstSeen,
+                                          std::unordered_map<std::wstring, std::wstring>& firstTitle) const
 {
     const int pin = MatchPin(r.info);
     std::wstring key = InstanceTaskKey(r.info.key, r.info.pid);
@@ -609,10 +609,9 @@ void TaskModel::Impl::RecordWindowInGroup(const TaskScanRec& r, size_t pinCount,
     t.badge = std::max(t.badge, ParseTitleBadge(r.title, r.info.webApp, r.info.exePath, r.info.aumid));
     FillTaskMetaFromRecord(newMeta[key], key, r);
     if (it->second >= pinCount) {
-        running.insert(key);
-        auto f = firstSeen.find(key);
-        if (f == firstSeen.end() || (r.info.created && r.info.created < f->second))
-            firstSeen[key] = r.info.created;
+        auto [f, inserted] = firstSeen.try_emplace(key, r.info.created);
+        if (!inserted && r.info.created && (!f->second || r.info.created < f->second))
+            f->second = r.info.created;
     }
 }
 
@@ -628,18 +627,23 @@ void TaskModel::Impl::RetainHiddenProcessTargets(std::unordered_map<std::wstring
 
 // Unpinned groups: keep first-seen order, append new ones by process start.
 std::vector<TaskItem> TaskModel::Impl::AssembleOrderedItems(std::vector<TaskItem>& out, std::unordered_map<std::wstring, size_t>& at,
-                                                            const std::unordered_set<std::wstring>& running,
                                                             std::unordered_map<std::wstring, ULONGLONG>& firstSeen, size_t pinCount)
 {
-    std::erase_if(order, [&](const std::wstring& k) { return !running.contains(k); });
+    // 保留已有分组的相对位置，剩余的键只包含本轮新出现的分组。
+    std::erase_if(order, [&](const std::wstring& k) { return firstSeen.erase(k) == 0; });
     std::vector<std::wstring> fresh;
-    for (const auto& k : running)
-        if (std::ranges::find(order, k) == order.end())
-            fresh.push_back(k);
-    std::ranges::sort(fresh, [&](const std::wstring& a, const std::wstring& b) { return firstSeen[a] != firstSeen[b] ? firstSeen[a] < firstSeen[b] : a < b; });
-    order.insert(order.end(), fresh.begin(), fresh.end());
+    fresh.reserve(firstSeen.size());
+    for (const auto& entry : firstSeen)
+        fresh.push_back(entry.first);
+    std::ranges::sort(fresh, [&](const std::wstring& a, const std::wstring& b) {
+        const auto x = firstSeen.at(a), y = firstSeen.at(b);
+        return x != y ? x < y : a < b;
+    });
+    order.insert(order.end(), std::make_move_iterator(fresh.begin()), std::make_move_iterator(fresh.end()));
 
-    std::vector<TaskItem> result(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(pinCount));
+    std::vector<TaskItem> result;
+    result.reserve(pinCount + order.size());
+    std::move(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(pinCount), std::back_inserter(result));
     for (const auto& k : order)
         result.push_back(std::move(out[at[k]]));
     return result;
@@ -686,14 +690,13 @@ bool TaskModel::Impl::Rebuild()
 
     const std::vector<const TaskScanRec*> sorted = SortScanByActivity();
     const HWND fg = ForegroundRoot();
-    std::unordered_set<std::wstring> running;
     for (const TaskScanRec* r : sorted)
-        RecordWindowInGroup(*r, pinCount, fg, out, newMeta, at, firstSeen, firstTitle, running);
+        RecordWindowInGroup(*r, pinCount, fg, out, newMeta, at, firstSeen, firstTitle);
 
     ApplyHiddenAttention(out, newMeta);
     RetainHiddenProcessTargets(newMeta);
 
-    std::vector<TaskItem> result = AssembleOrderedItems(out, at, running, firstSeen, pinCount);
+    std::vector<TaskItem> result = AssembleOrderedItems(out, at, firstSeen, pinCount);
     for (const auto& [key, nextMeta] : newMeta) {
         if (const auto prev = meta.find(key); prev != meta.end() && prev->second.source.Signature() != nextMeta.source.Signature())
             ++iconVersion[key];

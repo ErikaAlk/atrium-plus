@@ -298,9 +298,9 @@ void Launchpad::Refresh(bool listChanged)
         }
         auto apps = LaunchableApps();
         const bool changed = apps.size() != apps_.size() || !std::equal(apps.begin(), apps.end(), apps_.begin(), [](const CatalogApp& a, const CatalogApp& b) {
-                                 return a.id == b.id && a.name == b.name && a.system == b.system && a.microsoft == b.microsoft &&
-                                        a.target == b.target && a.aumid == b.aumid && a.args == b.args && a.workDir == b.workDir &&
-                                        a.installed == b.installed && a.searchAliases == b.searchAliases;
+                                 return a.id == b.id && a.name == b.name && a.system == b.system && a.microsoft == b.microsoft && a.target == b.target &&
+                                        a.aumid == b.aumid && a.args == b.args && a.workDir == b.workDir && a.installed == b.installed &&
+                                        a.searchAliases == b.searchAliases;
                              });
         if (changed) {
             const bool initial = apps_.empty();
@@ -334,10 +334,12 @@ void Launchpad::Refresh(bool listChanged)
 void Launchpad::Filter(bool resetSelection)
 {
     shown_.clear();
-    const AppCatalog::PreparedQuery q = AppCatalog::PrepareQuery(query_);
-    for (const auto& app : apps_)
-        if (!Hidden(app.id) && AppCatalog::MatchesPrepared(app, q))
-            shown_.push_back(app);
+    if (!query_.empty()) {
+        const AppCatalog::PreparedQuery q = AppCatalog::PrepareQuery(query_);
+        for (const auto& app : apps_)
+            if (!Hidden(app.id) && AppCatalog::MatchesPrepared(app, q))
+                shown_.push_back(app);
+    }
     if (!resetSelection)
         return;
     page_ = 0;

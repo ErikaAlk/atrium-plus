@@ -105,7 +105,9 @@ private:
     bool Key(WPARAM key);
     void Type(wchar_t ch);
     void SetQuery(std::wstring query);
+    void RestartSearch();
     void Search();          // the catalog's matches now, the files' after a pause in the typing
+    bool WantsFiles() const;
     void AskFiles();
     void SetScope(Scope scope); // that one, or all again when it already is
     D2D1_RECT_F ScopeButton(int i) const; // i: Apps, Files, Settings less one

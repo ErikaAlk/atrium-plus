@@ -25,6 +25,8 @@ static_assert(sizeof(GenieParamsCb) == 80);
 
 bool IsDeviceRemovedHr(HRESULT hr) { return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG; }
 
+bool CanDrawFlight(const GenieFlightDraw& f, const GenieFlightEval& ev) { return f.image && !f.image->Empty() && ev.opacity > 0.002f; }
+
 bool HasValidImageBytes(const IconImage& image)
 {
     if (image.Empty() || image.width <= 0 || image.height <= 0)
@@ -66,7 +68,7 @@ void GenieRenderer::ReleaseSurfaceResources()
     swapH_ = 0;
     textures_.clear();
     presentedCutouts_ = {};
-    hasPresentedNonEmpty_ = false;
+    presentedFrame_ = PresentedFrame::Empty;
 }
 
 bool GenieRenderer::EnsurePipeline()
@@ -342,7 +344,7 @@ GenieRenderer::RenderResult GenieRenderer::RenderIdle(const GenieSceneSnapshot& 
     reportedFirstFrames_.clear();
     reportedPourDone_.clear();
     const bool validTarget = scene.overlayHwnd && IsWindow(scene.overlayHwnd);
-    if (validTarget && hasPresentedNonEmpty_ && swap_ && rtv_ && dcomp_ && overlayHwnd_ && IsWindow(overlayHwnd_)) {
+    if (validTarget && presentedFrame_ != PresentedFrame::Empty && swap_ && rtv_ && dcomp_ && overlayHwnd_ && IsWindow(overlayHwnd_)) {
         const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         gpu_.context->ClearRenderTargetView(rtv_.get(), clear);
         HRESULT hr = swap_->Present(0, 0);
@@ -350,7 +352,7 @@ GenieRenderer::RenderResult GenieRenderer::RenderIdle(const GenieSceneSnapshot& 
             hr = dcomp_->Commit();
         if (FAILED(hr) && IsDeviceRemoved(hr))
             return {RenderStatus::DeviceLost, false};
-        hasPresentedNonEmpty_ = false;
+        presentedFrame_ = PresentedFrame::Empty;
         presentedSeq_ = scene.seq;
         presentedCutouts_ = {};
         idleSinceMs_ = nowMs;
@@ -397,7 +399,7 @@ GenieRenderer::RenderResult GenieRenderer::RenderPrime(const GenieSceneSnapshot&
         ReleaseSurfaceResources();
         return {RenderStatus::Ok, false};
     }
-    hasPresentedNonEmpty_ = false;
+    presentedFrame_ = PresentedFrame::Empty;
     presentedSeq_ = scene.seq;
     presentedCutouts_ = {};
     return {RenderStatus::Ok, false};
@@ -430,7 +432,7 @@ bool GenieRenderer::DrawFlight(const GenieFlightDraw& f, const GenieFlightEval& 
 {
     drewFlight = false;
     deviceLost = false;
-    if (!f.image || f.image->Empty() || ev.opacity <= 0.002f)
+    if (!CanDrawFlight(f, ev))
         return true;
 
     GenieMeshInput in;
@@ -509,7 +511,7 @@ bool GenieRenderer::DrawIntoTarget(const GenieSceneSnapshot& scene, double nowMs
     intersecting.reserve(scene.flights.size());
     for (const GenieFlightDraw& f : scene.flights) {
         const GenieFlightEval ev = EvaluateGenieFlightAt(f, nowMs);
-        if (!f.image || f.image->Empty() || ev.opacity <= 0.002f)
+        if (!CanDrawFlight(f, ev))
             continue;
         const RECT flightBounds{std::min(f.fromRect.left, f.toRect.left), std::min(f.fromRect.top, f.toRect.top), std::max(f.fromRect.right, f.toRect.right),
                                 std::max(f.fromRect.bottom, f.toRect.bottom)};
@@ -563,7 +565,8 @@ GenieRenderer::RenderResult GenieRenderer::Render(const GenieSceneSnapshot& scen
     for (const GenieFlightDraw& f : scene.flights) {
         const GenieFlightEval ev = EvaluateGenieFlightAt(f, nowMs);
         anyAnimating |= ev.animating;
-        anyPendingNotify |= !reportedFirstFrames_.contains(f.flightId) || (ev.pourFinished && !reportedPourDone_.contains(f.flightId));
+        const bool needsFirstFrame = CanDrawFlight(f, ev) && !reportedFirstFrames_.contains(f.flightId);
+        anyPendingNotify |= needsFirstFrame || (ev.pourFinished && !reportedPourDone_.contains(f.flightId));
         evals.push_back(ev);
     }
 
@@ -578,7 +581,8 @@ GenieRenderer::RenderResult GenieRenderer::Render(const GenieSceneSnapshot& scen
     allCutouts.insert(allCutouts.end(), extraCutouts.begin(), extraCutouts.end());
     const GenieCutoutPack cutouts = BuildGenieCutoutPack(allCutouts, scene.overlayBounds);
 
-    if (scene.seq == presentedSeq_ && cutouts == presentedCutouts_ && !anyAnimating && !anyPendingNotify)
+    // 动画结束时场景序号可能保持不变，仍需提交最后一帧。
+    if (presentedFrame_ == PresentedFrame::Settled && scene.seq == presentedSeq_ && cutouts == presentedCutouts_ && !anyAnimating && !anyPendingNotify)
         return {RenderStatus::Ok, false};
 
     if (!EnsurePipeline())
@@ -621,7 +625,7 @@ GenieRenderer::RenderResult GenieRenderer::Render(const GenieSceneSnapshot& scen
 
     presentedSeq_ = scene.seq;
     presentedCutouts_ = cutouts;
-    hasPresentedNonEmpty_ = true;
+    presentedFrame_ = anyAnimating ? PresentedFrame::Animating : PresentedFrame::Settled;
 
     for (size_t i = 0; i < scene.flights.size(); ++i) {
         const GenieFlightDraw& f = scene.flights[i];
